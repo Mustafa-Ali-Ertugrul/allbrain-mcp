@@ -11,10 +11,12 @@ from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
+from allbrain.config import canonicalize_project_path
 from allbrain.domains.memory.foundations.versioning import current_payload_version
 from allbrain.events import EventType
 from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash, verify_hash_chain
-from allbrain.events.relations import KnowledgeRelation
+from allbrain.events.relations import KnowledgeRelation, KnowledgeRelationRetraction
+from allbrain.events.schemas import normalize_event_type_name
 from allbrain.models.entities import Event, Project, utc_now
 from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import EventRead, UserInputError
@@ -26,6 +28,13 @@ from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.event_read import event_to_read
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
+
+
+def _canonical_event_type(value: str) -> str:
+    try:
+        return normalize_event_type_name(value)
+    except ValueError:
+        return value
 
 
 class EventRepository:
@@ -161,6 +170,7 @@ class EventRepository:
         caused_by: str | None = None,
         branch: str | None = None,
     ) -> Event:
+        type = _canonical_event_type(type)
         session = self.sessions.get_session(db, session_id)
         if session is None:
             raise UserInputError(f"session_id {session_id} does not exist")
@@ -175,6 +185,17 @@ class EventRepository:
         payload = sanitize_payload(payload)
         if type == EventType.KNOWLEDGE_RELATION_ASSERTED.value:
             KnowledgeRelation.model_validate(payload)
+        if type == EventType.KNOWLEDGE_RELATION_RETRACTED.value:
+            retraction = KnowledgeRelationRetraction.model_validate(payload)
+            target = db.get(Event, retraction.source_event_id)
+            if (
+                target is None
+                or target.project_id != project.id
+                or _canonical_event_type(target.type) != EventType.KNOWLEDGE_RELATION_ASSERTED.value
+            ):
+                raise UserInputError(
+                    "source_event_id must reference a knowledge relation assertion in the same project"
+                )
         if not isinstance(payload, dict):
             payload = {"value": payload}
 
@@ -402,6 +423,48 @@ class EventRepository:
                 if len(rows) < batch_size:
                     break
         return list(reversed(visible))
+
+    def list_graph_events(
+        self, *, project_path: str | Path | None, batch_size: int = 500
+    ) -> tuple[list[EventRead], int]:
+        if type(batch_size) is not int or not 1 <= batch_size <= 5000:
+            raise UserInputError("batch_size must be an integer between 1 and 5000")
+        events: list[EventRead] = []
+        scanned = 0
+        canonical_path = canonicalize_project_path(project_path)
+        with open_session(self.engine) as db:
+            if self.engine.dialect.name == "sqlite":
+                db.connection().exec_driver_sql("BEGIN")
+            else:
+                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+            if project is None:
+                return [], 0
+            position: int | None = None
+            while True:
+                statement = select(Event).where(Event.project_id == project.id)
+                if position is not None:
+                    statement = statement.where(col(Event.stream_position) > position)
+                rows = db.exec(statement.order_by(col(Event.stream_position)).limit(batch_size)).all()
+                if not rows:
+                    break
+                scanned += len(rows)
+                events.extend(
+                    event_to_read(row) for row in rows
+                    if _canonical_event_type(row.type) in (
+                        EventType.KNOWLEDGE_RELATION_ASSERTED.value, EventType.KNOWLEDGE_RELATION_RETRACTED.value,
+                        EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED",
+                    )
+                )
+                position = rows[-1].stream_position
+                if len(rows) < batch_size:
+                    break
+            promoted = {
+                event.caused_by for event in events
+                if event.type in (EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED")
+                and not event.quarantined and event.caused_by
+            }
+            return [event for event in events if not event.quarantined or event.id in promoted], scanned
 
     def list_events_paginated(
         self,

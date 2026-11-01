@@ -5,15 +5,21 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from allbrain.domains.analysis.graph.knowledge_graph import build_knowledge_graph
+from pydantic import Field
+
 from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.knowledge_graph import capture_knowledge_graph
 from allbrain.server.tools.memory import retrieve_memory_impl
 from allbrain.server.tools.sessions import build_session_report
 from allbrain.server.tools.snapshots import resume_project_impl
 from allbrain.server.tools.tasks import get_task_graph_impl
+
+
+class GraphContextPackInput(ContextPackInput):
+    full_history: bool = Field(default=False, strict=True)
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -120,12 +126,10 @@ def _memory_query(*, explicit: str | None, task: dict[str, Any] | None, project:
 
 @handle_tool_errors
 def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    data = ContextPackInput.model_validate(kwargs)
+    data = GraphContextPackInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     cutoff = datetime.now(UTC) - timedelta(hours=data.window_hours)
-    graph_events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
-    knowledge_graph = build_knowledge_graph(graph_events)
-    knowledge_graph.update(event_limit=data.limit, window_full=len(graph_events) == data.limit)
+    knowledge_graph = capture_knowledge_graph(context, limit=data.limit, full_history=data.full_history)
     events = context.repository.list_visible_events(
         project_path=context.project_path, since=cutoff, limit=data.event_limit
     )
@@ -187,6 +191,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         event_limit: int = 30,
         session_limit: int = 20,
         session_detail_limit: int = 8,
+        full_history: bool = False,
     ) -> dict[str, Any]:
         """Build a compact multi-source context pack for agent work.
 
@@ -205,6 +210,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             event_limit: Max recent events in pack (default 30).
             session_limit: Max sessions to scan (default 20).
             session_detail_limit: Max session detail rows (default 8).
+            full_history: Scan complete relation history in one snapshot (default False).
         """
         result = get_context_pack_impl(
             context,
@@ -217,5 +223,6 @@ def register_tools(mcp, context: BrainContext) -> None:
             event_limit=event_limit,
             session_limit=session_limit,
             session_detail_limit=session_detail_limit,
+            full_history=full_history,
         )
         return result.model_dump(mode="json")
