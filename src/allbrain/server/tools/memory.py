@@ -153,7 +153,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         top_k: int = 5,
         all_projects: bool = False,
     ) -> dict[str, Any]:
-        """Semantic search over stored memories to find similar workflows and patterns.
+        """Search stored memories for similar workflows and patterns.
 
         Use this to discover relevant past work when facing a new task. Returns
         matching workflows, session summaries, goals, and failure patterns.
@@ -163,7 +163,8 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Args:
             query: Search query string describing the problem or goal.
-                Results require a shared normalized word; synonyms are not expanded.
+                Default lexical mode requires a shared normalized word. Optional
+                dense mode uses a locally provisioned trained embedding model.
             limit: Maximum number of latest visible events to index (default 5000).
             top_k: Number of top results to return (default 5, max 50).
             all_projects: Search every project in the shared database, not only
@@ -172,10 +173,11 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Returns:
             Dict with similar_workflows and failure_patterns lists, each containing
-            matched items with metadata. ``similar_workflows`` is ordered by
+            matched items with metadata. In lexical mode, ``similar_workflows`` is ordered by
             ``match_coverage``, then workflow/goal/session priority, then
             similarity; ``score`` remains the cosine similarity and is not the
-            sort key. ``failure_patterns`` remains similarity-ordered. Session
+            sort key. Dense mode ranks by cosine similarity. ``failure_patterns``
+            remains similarity-ordered. Session
             file/tool inventories are eligibility-only, so a file-only query can
             return a session with ``match_coverage`` 0. When a matching workflow
             lacks ``root_cause``, ``solution``, or ``verification``, the response

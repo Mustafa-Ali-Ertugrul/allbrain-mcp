@@ -31,6 +31,12 @@ def test_lexical_default_still_requires_shared_word():
     assert MemoryRetriever([item]).retrieve_similar_workflows("automobile") == []
 
 
+def test_dense_ranking_without_encoder_fails_explicitly():
+    item = SemanticMemory().make_item(id="car", content="car repair", tags={"kind": "workflow"})
+    with pytest.raises(ValueError, match="requires an encoder"):
+        MemoryRetriever([item])._rank_dense("car", kinds={"workflow"}, top_k=1, include_coverage=True)
+
+
 @pytest.mark.parametrize("vectors", [[], [[1.0]], [[float("nan"), 1.0]], [[0.0, 0.0]]])
 def test_invalid_dense_vectors_rejected(vectors):
     class InvalidEncoder:
@@ -68,3 +74,42 @@ def test_invalid_backend_fails_explicitly(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ALLBRAIN_MEMORY_BACKEND", "unknown")
     result = retrieve_memory_impl(make_context(tmp_path), query="car")
     assert not result.ok
+
+
+def test_local_loader_requires_explicit_model_directory(monkeypatch):
+    from allbrain.domains.memory.memory.dense import load_local_encoder
+    from allbrain.models.schemas import UserInputError
+
+    monkeypatch.delenv("ALLBRAIN_EMBEDDING_MODEL_PATH", raising=False)
+    with pytest.raises(UserInputError):
+        load_local_encoder()
+
+
+def test_local_loader_disables_network_and_remote_code(tmp_path: Path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from allbrain.domains.memory.memory.dense import _load_encoder, load_local_encoder
+
+    calls = []
+
+    class Model:
+        def __init__(self, path, **kwargs):
+            calls.append((path, kwargs))
+
+        def encode(self, texts, **kwargs):
+            assert kwargs["normalize_embeddings"] is True
+            return SimpleNamespace(tolist=lambda: [[1.0, 0.0] for _ in texts])
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model))
+    monkeypatch.setenv("ALLBRAIN_EMBEDDING_MODEL_PATH", str(tmp_path))
+    _load_encoder.cache_clear()
+    try:
+        encoder = load_local_encoder()
+        assert encoder.encode(["car"]) == [[1.0, 0.0]]
+        assert load_local_encoder() is encoder
+        assert calls == [(str(tmp_path.resolve()), {
+            "local_files_only": True, "trust_remote_code": False, "device": "cpu",
+        })]
+    finally:
+        _load_encoder.cache_clear()

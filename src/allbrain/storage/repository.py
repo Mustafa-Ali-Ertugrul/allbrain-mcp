@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.engine import Engine
 from sqlmodel import Session as DbSession
@@ -230,7 +230,7 @@ class BrainRepository:
         until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 50,
-        order: str = "asc",
+        order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[EventRead], bool]:
         return self.events.list_events_paginated(
             project_path=project_path,

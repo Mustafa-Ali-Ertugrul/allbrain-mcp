@@ -81,7 +81,8 @@ class MemoryRetriever:
         items = [item for item in self.items if item.tags.get("kind") in kinds]
         if not items or not query.strip():
             return []
-        assert self.encoder is not None
+        if self.encoder is None:
+            raise ValueError("Dense ranking requires an encoder")
         vectors = self.encoder.encode([query, *(item.content for item in items)])
         if len(vectors) != len(items) + 1:
             raise ValueError("Encoder returned an invalid vector count")

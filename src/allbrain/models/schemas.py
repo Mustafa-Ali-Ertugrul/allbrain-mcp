@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -255,7 +255,7 @@ class ListEventsInput(BaseInputModel):
     # §1 Security: exclude quarantined events from default context
     include_quarantined: bool = False
     # Ordering: "asc" (oldest first, cursor-paginated) or "desc" (newest first).
-    order: str = Field(default="asc", pattern="^(asc|desc)$")
+    order: Literal["asc", "desc"] = "asc"
 
     @field_validator("since", "until", mode="before")
     @classmethod

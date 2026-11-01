@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol
 
@@ -15,10 +16,10 @@ class TextEncoder(Protocol):
 class LocalSentenceEncoder:
     def __init__(self, model_path: str):
         try:
-            from sentence_transformers import SentenceTransformer
+            sentence_transformer = import_module("sentence_transformers").SentenceTransformer
         except ImportError as exc:
             raise UserInputError("Dense memory requires the 'semantic' extra") from exc
-        self.model = SentenceTransformer(model_path, local_files_only=True, trust_remote_code=False, device="cpu")
+        self.model = sentence_transformer(model_path, local_files_only=True, trust_remote_code=False, device="cpu")
 
     def encode(self, texts: list[str]) -> list[list[float]]:
         return self.model.encode(
