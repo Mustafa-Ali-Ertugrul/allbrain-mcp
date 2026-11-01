@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import replace
 from typing import Any
 
 from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
+from allbrain.domains.memory.memory.dense import load_local_encoder
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem
 from allbrain.models.schemas import (
     ToolResult,
@@ -59,12 +61,17 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             project_path=context.project_path, limit=limit, exclude_unsafe_summaries=True
         )
         items = MemoryBuilder().build(events)
-    retriever = MemoryRetriever(items)
+    backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
+    if backend not in {"lexical", "dense"}:
+        raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
+    retriever = MemoryRetriever(items, encoder=load_local_encoder() if backend == "dense" else None)
     workflows = retriever.retrieve_similar_workflows(query, top_k=top_k)
     result: dict[str, object] = {
         "similar_workflows": workflows,
         "failure_patterns": retriever.retrieve_failure_patterns(query, top_k=top_k),
     }
+    if backend == "dense":
+        result["retrieval_backend"] = backend
     hints = _outcome_hints(workflows)
     if hints:
         result["outcome_hints"] = hints

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from math import isfinite, sqrt
+
+from allbrain.domains.memory.memory.dense import TextEncoder
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 
 
 class MemoryRetriever:
-    def __init__(self, items: list[MemoryItem]):
+    def __init__(self, items: list[MemoryItem], *, encoder: TextEncoder | None = None):
         self.items = items
         self.semantic = SemanticMemory()
+        self.encoder = encoder
 
     def retrieve_similar_workflows(self, query: str, *, top_k: int = 5) -> list[dict[str, object]]:
         """Rank by query coverage, then kind, then similarity.
@@ -36,6 +40,8 @@ class MemoryRetriever:
         top_k: int,
         prefer_experience: bool = False,
     ) -> list[dict[str, object]]:
+        if self.encoder is not None:
+            return self._rank_dense(query, kinds=kinds, top_k=top_k, include_coverage=prefer_experience)
         query_tokens = self.semantic.tokens(query)
         if not query_tokens:
             return []
@@ -68,6 +74,47 @@ class MemoryRetriever:
             ]
         ranked.sort(key=lambda match: (-match[2], match[3].id))
         return [self._result(item, similarity) for _, _, similarity, item in ranked[:top_k]]
+
+    def _rank_dense(
+        self, query: str, *, kinds: set[str], top_k: int, include_coverage: bool
+    ) -> list[dict[str, object]]:
+        items = [item for item in self.items if item.tags.get("kind") in kinds]
+        if not items or not query.strip():
+            return []
+        assert self.encoder is not None
+        vectors = self.encoder.encode([query, *(item.content for item in items)])
+        if len(vectors) != len(items) + 1:
+            raise ValueError("Encoder returned an invalid vector count")
+        dimension = len(vectors[0])
+        if not dimension:
+            raise ValueError("Encoder returned empty vectors")
+        normalized = []
+        for vector in vectors:
+            if len(vector) != dimension or not all(isfinite(value) for value in vector):
+                raise ValueError("Encoder returned inconsistent or non-finite vectors")
+            norm = sqrt(sum(value * value for value in vector))
+            if not isfinite(norm) or norm == 0:
+                raise ValueError("Encoder returned an invalid vector norm")
+            normalized.append([value / norm for value in vector])
+        ranked = sorted(
+            (
+                (self.semantic.similarity(normalized[0], vector), item)
+                for vector, item in zip(normalized[1:], items, strict=True)
+            ),
+            key=lambda match: (-match[0], match[1].id),
+        )
+        tokens = self.semantic.tokens(query)
+        return [
+            self._result(
+                item,
+                score,
+                match_coverage=len(tokens & self.semantic.tokens(item.match_content or item.content)) / len(tokens)
+                if include_coverage and tokens
+                else None,
+            )
+            for score, item in ranked[:top_k]
+            if score > 0
+        ]
 
     def _result(self, item: MemoryItem, score: float, *, match_coverage: float | None = None) -> dict[str, object]:
         data = item.to_dict()
