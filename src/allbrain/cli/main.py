@@ -473,6 +473,51 @@ def status(
 
 
 @app.command()
+def events(
+    project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max events to show.")] = 20,
+    event_type: Annotated[str | None, typer.Option("--type", help="Filter by event type.")] = None,
+    agent: Annotated[str | None, typer.Option("--agent", "-a", help="Filter by agent id.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
+) -> None:
+    """List recent events from project memory (latest first)."""
+    resolved_db = _resolve_db(db_path)
+    project_path = canonicalize_project_path(project)
+
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found: {resolved_db}[/red]")
+        raise typer.Exit(code=1)
+
+    from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+
+    engine = create_engine_for_path(resolved_db)
+    init_db(engine)
+    repository = BrainRepository(engine)
+    try:
+        rows = repository.list_events(
+            project_path=project_path,
+            type=event_type,
+            agent_id=agent,
+            limit=limit,
+        )
+    finally:
+        engine.dispose()
+
+    if json_output:
+        console.print_json(data=[r.model_dump(mode="json") for r in rows])
+        return
+
+    if not rows:
+        console.print("[yellow]No events found.[/yellow]")
+        return
+
+    for ev in rows:
+        when = str(ev.created_at)[:19] if ev.created_at else "-"
+        console.print(f"[dim]{when}[/dim]  [bold]{ev.type:<24}[/bold]  agent={ev.agent_id or '-'}  id={str(ev.id)[:8]}")
+
+
+@app.command()
 def backup(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Backup output path.")] = None,
