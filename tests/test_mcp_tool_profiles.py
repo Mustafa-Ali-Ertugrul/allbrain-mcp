@@ -28,6 +28,7 @@ async def test_full_tool_profile_has_no_duplicate_pipeline_tool(tmp_path) -> Non
         names = [tool.name for tool in await server.list_tools()]
         assert len(names) == len(set(names))
         assert names.count("run_decision_pipeline") == 1
+        assert names.count("save_events") == 1
         assert CORE_TOOL_NAMES.issubset(names)
     finally:
         context.repository.close()

@@ -9,6 +9,7 @@ from uuid6 import uuid7
 
 from allbrain.events import EventType
 from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
+from allbrain.server.call_context import tool_call_id
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_session import ensure_session_started, record_git_changes
 
@@ -32,21 +33,23 @@ class AllBrainMiddleware(Middleware):
         call_id = str(uuid7())
         started = perf_counter()
         try:
-            self.brain.repository.append_event(
-                project_path=self.brain.project_path,
-                session_id=session.id or 0,
-                type=EventType.TOOL_CALL.value,
-                source="allbrain",
-                payload={
-                    "call_id": call_id,
-                    "tool_name": tool_name,
-                    "tool_args": tool_args,
-                    "status": "started",
-                    "server_instance_id": self.brain.server_instance_id,
-                },
-            )
+            if tool_name != "save_events":
+                self.brain.repository.append_event(
+                    project_path=self.brain.project_path,
+                    session_id=session.id or 0,
+                    type=EventType.TOOL_CALL.value,
+                    source="allbrain",
+                    payload={
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "tool_args": tool_args,
+                        "status": "started",
+                        "server_instance_id": self.brain.server_instance_id,
+                    },
+                )
         except Exception:
             logger.debug("audit write failed (tool_call_started)", exc_info=True)
+        call_token = tool_call_id.set(call_id)
         try:
             result = await call_next(context)
         except BaseException as exc:
@@ -59,11 +62,13 @@ class AllBrainMiddleware(Middleware):
                     ok=False,
                     duration_ms=int((perf_counter() - started) * 1000),
                     error_type=type(exc).__name__,
-                    error=str(exc),
+                    error=None if tool_name == "save_events" else str(exc),
                 )
             except Exception:
                 logger.debug("audit write failed (tool_call_outcome_error)", exc_info=True)
             raise
+        finally:
+            tool_call_id.reset(call_token)
         ok, error = _result_outcome(result)
         try:
             _record_outcome(
@@ -74,7 +79,7 @@ class AllBrainMiddleware(Middleware):
                 ok=ok,
                 duration_ms=int((perf_counter() - started) * 1000),
                 error_type=None if ok else "tool_error",
-                error=error,
+                error=None if tool_name == "save_events" else error,
             )
         except Exception:
             logger.debug("audit write failed (tool_call_outcome)", exc_info=True)

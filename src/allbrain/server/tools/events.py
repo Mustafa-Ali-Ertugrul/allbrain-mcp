@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterator
+from itertools import chain
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from allbrain.models.schemas import (
     ListEventsInput,
@@ -11,6 +16,7 @@ from allbrain.models.schemas import (
     ListEventsSummary,
     SaveEventInput,
     ToolResult,
+    UserInputError,
 )
 from allbrain.security.quarantine import (
     mark_quarantined,
@@ -28,6 +34,77 @@ from allbrain.storage.database import open_write_session
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
+
+
+class SaveEventsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    events: list[dict[str, Any]] = Field(min_length=1, max_length=100)
+
+
+@handle_tool_errors
+def save_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    check_tool_rate("save_events")
+    request = SaveEventsInput.model_validate(kwargs)
+    lower_bound = 0
+    pending: list[Iterator[Any]] = [iter((kwargs,))]
+    while pending:
+        value = next(pending[-1], pending)
+        if value is pending:
+            pending.pop()
+            continue
+        lower_bound += 1 + (len(value) if isinstance(value, str) else 0)
+        if lower_bound > 1_000_000:
+            raise UserInputError("Batch exceeds maximum size of 1000000 bytes")
+        if isinstance(value, dict):
+            pending.append(iter(chain(value.keys(), value.values())))
+        elif isinstance(value, (list, tuple)):
+            pending.append(iter(value))
+    encoded_bytes = 0
+    for chunk in json.JSONEncoder(ensure_ascii=False).iterencode(kwargs):
+        encoded_bytes += len(chunk.encode("utf-8"))
+        if encoded_bytes > 1_000_000:
+            raise UserInputError("Batch exceeds maximum size of 1000000 bytes")
+    prepared = []
+    for raw in request.events:
+        candidate = dict(raw)
+        payload = candidate.get("payload", {})
+        if scan_prompt_injection(payload):
+            candidate["payload"] = mark_quarantined(payload)
+        data = SaveEventInput.model_validate(candidate)
+        if data.type == "knowledge_relation_asserted":
+            from allbrain.events.relations import KnowledgeRelation
+
+            KnowledgeRelation.model_validate(data.payload)
+        elif data.type == "knowledge_relation_retracted":
+            from allbrain.events.relations import KnowledgeRelationRetraction
+
+            KnowledgeRelationRetraction.model_validate(data.payload)
+        prepared.append((data, bind_session_id(context, data.session_id)))
+    with open_write_session(context.repository.engine) as db:
+        saved = []
+        for data, session_id in prepared:
+            fields = data.model_dump()
+            fields["session_id"] = session_id
+            event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
+            saved.append(event_to_read(event).model_dump(mode="json"))
+        audit_tool_call(
+            context,
+            tool_name="save_events",
+            tool_args={"count": len(saved)},
+            session_id=bind_session_id(context, None),
+            _session=db,
+            transactional=True,
+        )
+        db.commit()
+    context.invalidate_promoted_ids_cache()
+    result_data: dict[str, Any] = {"events": saved, "count": len(saved)}
+    try:
+        maybe_auto_snapshot(context, project_path=context.project_path)
+    except Exception:
+        logger.warning("Auto snapshot failed after committed batch", exc_info=True)
+        result_data["warnings"] = ["auto_snapshot_failed"]
+    return ToolResult(ok=True, data=result_data)
 
 
 @handle_tool_errors
@@ -64,6 +141,10 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         from allbrain.events.relations import KnowledgeRelation
 
         KnowledgeRelation.model_validate(data.payload)
+    elif data.type == "knowledge_relation_retracted":
+        from allbrain.events.relations import KnowledgeRelationRetraction
+
+        KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
 
     with open_write_session(context.repository.engine) as db:
@@ -416,6 +497,16 @@ def _register_promote_event(mcp, context: BrainContext) -> None:
 
 
 def register_tools(mcp, context: BrainContext) -> None:
+    @mcp.tool
+    def save_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Atomically append 1–100 events, at most 1 MB total, with save_event validation.
+
+        Invalid input or a storage failure rolls back the complete batch.
+        Returns events in input order. Each item accepts save_event fields.
+        Retries are not idempotent: inspect history before retrying an uncertain response.
+        """
+        return save_events_impl(context, events=events).model_dump(mode="json")
+
     _register_save_event(mcp, context)
     _register_list_events(mcp, context)
     _register_review_quarantined(mcp, context)
