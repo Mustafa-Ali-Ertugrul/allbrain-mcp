@@ -60,6 +60,10 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         kwargs["payload"] = mark_quarantined(raw_payload)
 
     data = SaveEventInput.model_validate(kwargs)
+    if data.type == "knowledge_relation_asserted":
+        from allbrain.events.relations import KnowledgeRelation
+
+        KnowledgeRelation.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
 
     with open_write_session(context.repository.engine) as db:

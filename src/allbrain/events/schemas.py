@@ -33,6 +33,7 @@ def normalize_event_type_name(value: str) -> str:
 
 
 class EventType(StrEnum):
+    KNOWLEDGE_RELATION_ASSERTED = "knowledge_relation_asserted"
     GOAL_SET = "goal_set"
     TASK_CREATED = "task_created"
     TASK_ASSIGNED = "task_assigned"

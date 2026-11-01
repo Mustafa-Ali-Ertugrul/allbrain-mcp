@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from allbrain.domains.analysis.graph.knowledge_graph import build_knowledge_graph
 from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
@@ -94,8 +95,12 @@ def _resolve_task_focus(context: BrainContext, task_id: str | None, limit: int) 
     graph = get_task_graph_impl(context, limit=limit)
     if not graph.ok or not isinstance(graph.data, dict):
         return None
-    task_view = graph.data.get("task_view") if isinstance(graph.data.get("task_view"), dict) else {}
-    tasks = task_view.get("tasks") if isinstance(task_view.get("tasks"), dict) else {}
+    task_view = graph.data.get("task_view")
+    if not isinstance(task_view, dict):
+        return None
+    tasks = task_view.get("tasks")
+    if not isinstance(tasks, dict):
+        return None
     task = tasks.get(task_id)
     return task if isinstance(task, dict) else None
 
@@ -118,6 +123,9 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ContextPackInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     cutoff = datetime.now(UTC) - timedelta(hours=data.window_hours)
+    graph_events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
+    knowledge_graph = build_knowledge_graph(graph_events)
+    knowledge_graph.update(event_limit=data.limit, window_full=len(graph_events) == data.limit)
     events = context.repository.list_visible_events(
         project_path=context.project_path, since=cutoff, limit=data.event_limit
     )
@@ -154,6 +162,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             "details": _filter_session_details(sessions.get("details"), cutoff=cutoff),
         },
         "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
+        "knowledge_graph": knowledge_graph,
         "recent_events": _filter_events(
             [event.model_dump(mode="json") for event in events], cutoff=cutoff, limit=data.event_limit
         ),

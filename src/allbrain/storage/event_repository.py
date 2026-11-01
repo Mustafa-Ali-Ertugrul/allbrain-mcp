@@ -14,6 +14,7 @@ from uuid6 import uuid7
 from allbrain.domains.memory.foundations.versioning import current_payload_version
 from allbrain.events import EventType
 from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash, verify_hash_chain
+from allbrain.events.relations import KnowledgeRelation
 from allbrain.models.entities import Event, Project, utc_now
 from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import EventRead, UserInputError
@@ -172,6 +173,8 @@ class EventRepository:
 
         # Defense-in-depth: always redact secrets from payload at storage layer
         payload = sanitize_payload(payload)
+        if type == EventType.KNOWLEDGE_RELATION_ASSERTED.value:
+            KnowledgeRelation.model_validate(payload)
         if not isinstance(payload, dict):
             payload = {"value": payload}
 
@@ -186,9 +189,9 @@ class EventRepository:
         next_position = (
             db.execute(
                 update(Project)
-                .where(Project.id == project.id)
-                .values(next_event_position=Project.next_event_position + 1)
-                .returning(Project.next_event_position)
+                .where(col(Project.id) == project.id)
+                .values(next_event_position=col(Project.next_event_position) + 1)
+                .returning(col(Project.next_event_position))
             ).scalar_one()
             - 1
         )
@@ -577,7 +580,7 @@ class EventRepository:
         if project is None:
             return 0
         with open_session(self.engine) as db:
-            statement = select(func.count(Event.id)).where(Event.project_id == project.id)
+            statement = select(func.count(col(Event.id))).where(Event.project_id == project.id)
             if event_cursor is not None:
                 cursor_position = self._cursor_stream_position(
                     db,
@@ -647,8 +650,8 @@ class EventRepository:
         with open_session(self.engine) as db:
             rows = db.exec(
                 select(Event.session_id, func.count())
-                .where(Event.session_id.in_(session_ids))
-                .group_by(Event.session_id)
+                .where(col(Event.session_id).in_(session_ids))
+                .group_by(col(Event.session_id))
             ).all()
             return {int(session_id): int(count) for session_id, count in rows}
 
@@ -660,7 +663,7 @@ class EventRepository:
             statement = (
                 select(Event)
                 .where(
-                    Event.session_id.in_(session_ids),
+                    col(Event.session_id).in_(session_ids),
                     Event.type == EventType.SESSION_SUMMARY.value,
                 )
                 .order_by(col(Event.stream_position).desc(), col(Event.id).desc())

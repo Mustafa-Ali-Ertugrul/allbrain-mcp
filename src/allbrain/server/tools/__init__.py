@@ -38,7 +38,7 @@ MINIMAL_TOOL_NAMES = frozenset(
     }
 )
 
-MEMORY_TOOL_NAMES = MINIMAL_TOOL_NAMES | {"retrieve_memory", "get_context_pack"}
+MEMORY_TOOL_NAMES = MINIMAL_TOOL_NAMES | {"retrieve_memory", "get_context_pack", "query_knowledge_graph"}
 
 COLLABORATION_TOOL_NAMES = MEMORY_TOOL_NAMES | {
     "create_task",
