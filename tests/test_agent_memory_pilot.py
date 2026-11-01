@@ -30,7 +30,9 @@ def test_grade_rejects_boolean_number_substitution(tmp_path, actual, expected):
 
 
 def test_grade_accepts_equivalent_json_numbers(tmp_path):
-    (tmp_path / "solution.py").write_text("def solve(request):\n    return {'n': [1.0, True, None]}\n", encoding="utf-8")
+    (tmp_path / "solution.py").write_text(
+        "def solve(request):\n    return {'n': [1.0, True, None]}\n", encoding="utf-8"
+    )
     task = {"id": "typed", "cases": [{"input": {}, "expected": {"n": [1, True, None]}}]}
     assert harness().grade(task, tmp_path)["passed"]
 
