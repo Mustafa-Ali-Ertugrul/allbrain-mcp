@@ -168,18 +168,33 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             )
         result_data: Any = ListEventsSummary.model_validate(summary).model_dump(mode="json")
     else:
-        events, has_more = context.repository.list_events_paginated(
-            project_path=context.project_path,
-            session_id=data.session_id,
-            agent_id=data.agent_id,
-            type=data.type,
-            branch=data.branch,
-            since=data.since,
-            until=data.until,
-            cursor=data.cursor,  # None for the backward-compatible default path
-            limit=data.limit,
-        )
-        next_cursor = events[-1].id if (has_more and events) else None
+        if getattr(data, "order", "asc") == "desc":
+            rows = context.repository.list_events(
+                project_path=context.project_path,
+                session_id=data.session_id,
+                agent_id=data.agent_id,
+                type=data.type,
+                branch=data.branch,
+                since=data.since,
+                until=data.until,
+                limit=data.limit,
+            )
+            events = list(reversed(rows))
+            has_more = False
+            next_cursor = None
+        else:
+            events, has_more = context.repository.list_events_paginated(
+                project_path=context.project_path,
+                session_id=data.session_id,
+                agent_id=data.agent_id,
+                type=data.type,
+                branch=data.branch,
+                since=data.since,
+                until=data.until,
+                cursor=data.cursor,  # None for the backward-compatible default path
+                limit=data.limit,
+            )
+            next_cursor = events[-1].id if (has_more and events) else None
         if not data.include_quarantined and promoted_ids is not None:
             events = [e for e in events if not e.quarantined or e.id in promoted_ids]
         page = ListEventsPage(
@@ -267,6 +282,7 @@ def _register_list_events(mcp, context: BrainContext) -> None:
         cursor: str | None = None,
         summary: bool = False,
         include_quarantined: bool = False,
+        order: str = "asc",
     ) -> dict[str, Any]:
         """Query and filter recorded events from the append-only event log.
 
@@ -309,6 +325,7 @@ def _register_list_events(mcp, context: BrainContext) -> None:
             cursor=cursor,
             summary=summary,
             include_quarantined=include_quarantined,
+            order=order,
         )
         return result.model_dump(mode="json")
 

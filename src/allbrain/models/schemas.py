@@ -254,6 +254,8 @@ class ListEventsInput(BaseInputModel):
     summary: bool = False
     # §1 Security: exclude quarantined events from default context
     include_quarantined: bool = False
+    # Ordering: "asc" (oldest first, cursor-paginated) or "desc" (newest first).
+    order: str = Field(default="asc", pattern="^(asc|desc)$")
 
     @field_validator("since", "until", mode="before")
     @classmethod
