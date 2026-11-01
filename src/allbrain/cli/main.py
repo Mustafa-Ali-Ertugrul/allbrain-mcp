@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
+from allbrain import __version__
 from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
 from allbrain.config import canonicalize_project_path, default_db_path
 from allbrain.server import BrainContext, create_mcp_server
@@ -30,8 +31,19 @@ def _open_repository(db_path: Path) -> BrainRepository:
     return BrainRepository(engine)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"allbrain {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main() -> None:
+def main(
+    version: Annotated[
+        bool,
+        typer.Option("--version", callback=_version_callback, is_eager=True, help="Show version and exit."),
+    ] = False,
+) -> None:
     """AllBrain MCP command line interface."""
 
 
@@ -129,11 +141,12 @@ def _pick_clients(
     return list(CLIENTS)
 
 
-def _save_demo_event(project: Path = Path(".")) -> None:
+def _save_demo_event(project: Path = Path("."), db_path: Path | None = None) -> None:
     """Prompt user and append a demo event via BrainRepository.append_event."""
     from allbrain.events.schemas import normalize_event_type_name
 
-    engine = create_engine_for_path(default_db_path())
+    resolved_db = (db_path or default_db_path()).expanduser().resolve()
+    engine = create_engine_for_path(resolved_db)
     init_db(engine)
     repo = BrainRepository(engine)
     try:
@@ -162,6 +175,7 @@ def _save_demo_event(project: Path = Path(".")) -> None:
 @app.command()
 def onboard(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
     codex: Annotated[bool, typer.Option("--codex", help="Configure Codex")] = False,
     claude: Annotated[bool, typer.Option("--claude", help="Configure Claude Code")] = False,
     claude_desktop: Annotated[bool, typer.Option("--claude-desktop", help="Configure Claude Desktop")] = False,
@@ -221,7 +235,7 @@ def onboard(
     # Step 4: first event
     console.print("[bold]Step 4/4 — Save your first event[/bold]")
     if Confirm.ask("Save a demo event to confirm shared memory is working?", default=True):
-        _save_demo_event(project)
+        _save_demo_event(project, db_path)
 
     console.print("\n[bold green]✔ AllBrain MCP is ready![/bold green]")
     console.print("  Next: open your MCP client and start using the tools.")
@@ -825,6 +839,7 @@ def uninstall(
     zed: Annotated[bool, typer.Option("--zed", help="Unconfigure Zed")] = False,
     kiro: Annotated[bool, typer.Option("--kiro", help="Unconfigure Kiro")] = False,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="Database to delete with --delete-data.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show changes without writing")] = False,
     delete_data: Annotated[bool, typer.Option("--delete-data", help="Also delete the database")] = False,
 ) -> None:
@@ -860,10 +875,12 @@ def uninstall(
     console.print("Uninstalling AllBrain from MCP clients:")
     for name in selected:
         print(f"  [{name}]")
-        _uninstall_client(name, project, dry_run)
+        from allbrain.install import uninstall_client
+
+        uninstall_client(name, project, dry_run)
 
     if delete_data:
-        db = _resolve_db(None)
+        db = _resolve_db(db_path)
         if db.exists():
             if dry_run:
                 console.print(f"  Would delete database: {db}")

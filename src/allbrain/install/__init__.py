@@ -457,3 +457,115 @@ def main(argv: list[str] | None = None) -> None:
         else:
             verify(repo, project, db_path=shared_db)
     print("Done. Restart open clients and approve the AllBrain server when prompted.")
+
+
+def _strip_codex_allbrain(text: str) -> str:
+    """Remove every ``[mcp_servers.allbrain*]`` table from *text*."""
+    if not text.strip():
+        return ""
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Cannot safely update invalid TOML: {exc}") from exc
+    retained: list[str] = []
+    removing = False
+    for line in text.splitlines(keepends=True):
+        header = re.fullmatch(r"\s*(\[.*\])\s*(?:#.*)?", line.rstrip("\r\n"))
+        if header:
+            try:
+                table = tomllib.loads(header.group(1))
+            except tomllib.TOMLDecodeError:
+                table = None
+            removing = False
+            if isinstance(table, dict):
+                servers = table.get("mcp_servers")
+                if isinstance(servers, dict) and "allbrain" in servers:
+                    removing = True
+        if not removing:
+            retained.append(line)
+    cleaned = "".join(retained).rstrip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    if cleaned.strip():
+        try:
+            tomllib.loads(cleaned)
+        except tomllib.TOMLDecodeError as exc:
+            raise SystemExit(f"Cannot safely update TOML: {exc}") from exc
+    return cleaned
+
+
+def uninstall_codex(project: Path, dry_run: bool, *, force: bool = True) -> bool:
+    path = project / ".codex" / "config.toml"
+    if not path.exists():
+        print(f"  Skipped codex: config not found ({path})")
+        return False
+    old = path.read_text(encoding="utf-8-sig")
+    cleaned = _strip_codex_allbrain(old)
+    if cleaned.strip() == old.strip():
+        print(f"  Skipped codex: no allbrain entry ({path})")
+        return False
+    backup_config_file(path, dry_run)
+    print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cleaned, encoding="utf-8")
+    return True
+
+
+def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = True) -> bool:
+    if not path.exists():
+        print(f"  Skipped: config not found ({path})")
+        return False
+    config = load_json(path)
+    servers = config.get(container)
+    if not isinstance(servers, dict) or "allbrain" not in servers:
+        print(f"  Skipped: no allbrain entry ({path})")
+        return False
+    backup_config_file(path, dry_run)
+    del servers["allbrain"]
+    if not servers:
+        config.pop(container, None)
+    write_json(path, config, dry_run)
+    if path.name == ".mcp.json":
+        write_mcp_json_hash(path.parent, config, dry_run)
+    return True
+
+
+def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = True) -> bool:
+    if name == "codex":
+        return uninstall_codex(project, dry_run, force=force)
+    if name == "claude":
+        return remove_server(project / ".mcp.json", "mcpServers", dry_run, force=force)
+    if name == "claude-desktop":
+        base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
+        return remove_server(base / "Claude" / "claude_desktop_config.json", "mcpServers", dry_run, force=force)
+    if name == "opencode":
+        return remove_server(project / ".opencode" / "opencode.json", "mcp", dry_run, force=force)
+    if name == "gemini":
+        return remove_server(project / ".gemini" / "settings.json", "mcpServers", dry_run, force=force)
+    if name == "antigravity":
+        return remove_server(
+            home_config(".gemini", "antigravity", "mcp_config.json"),
+            "mcpServers",
+            dry_run,
+            force=force,
+        )
+    if name == "vscode":
+        return remove_server(project / ".vscode" / "mcp.json", "servers", dry_run, force=force)
+    if name == "cursor":
+        return remove_server(project / ".cursor" / "mcp.json", "mcpServers", dry_run, force=force)
+    if name == "windsurf":
+        return remove_server(home_config(".codeium", "windsurf", "mcp_config.json"), "mcpServers", dry_run, force=force)
+    if name == "zed":
+        if sys.platform == "darwin":
+            path = home_config(".config", "zed", "settings.json")
+        elif os.name == "nt":
+            path = Path(os.environ.get("APPDATA", Path.home())) / "Zed" / "settings.json"
+        else:
+            path = home_config(".config", "zed", "settings.json")
+        return remove_server(path, "context_servers", dry_run, force=force)
+    if name == "kiro":
+        return remove_server(project / ".kiro" / "settings" / "mcp.json", "mcpServers", dry_run, force=force)
+    print(f"  Skipped {name}: unknown client")
+    return False
