@@ -417,9 +417,10 @@ def status(
     project_path = canonicalize_project_path(project)
     backups = sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
 
-    console.print(f"Project:  {project_path}")
-    console.print(f"Database: {resolved_db}")
-    console.print(f"Exists:   {resolved_db.exists()}")
+    if not json_output:
+        console.print(f"Project:  {project_path}")
+        console.print(f"Database: {resolved_db}")
+        console.print(f"Exists:   {resolved_db.exists()}")
     if not resolved_db.exists():
         if json_output:
             console.print_json(
