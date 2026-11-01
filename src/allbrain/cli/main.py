@@ -52,6 +52,10 @@ def install(
     kiro: Annotated[bool, typer.Option("--kiro", help="Configure Kiro")] = False,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root to bind.")] = Path("."),
     isolate: Annotated[bool, typer.Option("--isolate", help="Use separate DB per client")] = False,
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Shared SQLite DB for every selected client (default: ~/.allbrain/allbrain.db)"),
+    ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show changes without writing")] = False,
     verify: Annotated[bool, typer.Option("--verify", help="Run MCP handshake after config")] = False,
     force: Annotated[
@@ -83,6 +87,8 @@ def install(
     args = ["--project", str(project)]
     if isolate:
         args.append("--isolate")
+    if db_path is not None:
+        args.extend(["--db-path", str(db_path)])
     if dry_run:
         args.append("--dry-run")
     if verify:
@@ -170,6 +176,7 @@ def onboard(
 ) -> None:
     """Interactive onboarding wizard — configure, verify, and run your first event."""
     from allbrain.install import main as installer_main
+    from allbrain.install import package_repo_root
     from allbrain.install import verify as _verify
 
     console.print("[bold]🚀 AllBrain MCP — Guided Setup[/bold]\n")
@@ -201,15 +208,14 @@ def onboard(
 
     # Step 2: install
     console.print("[bold]Step 2/4 — Installing AllBrain...[/bold]")
-    installer_main(["--project", str(project), "--verify", *selected])
+    installer_main(["--project", str(project), *selected])
     console.print()
 
     # Step 3: verify
     console.print("[bold]Step 3/4 — Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        repo = Path(__file__).resolve().parents[2]
-        _verify(repo, project.resolve())
+        _verify(package_repo_root(), project.resolve())
     console.print("[green]✔ Verification passed[/green]\n")
 
     # Step 4: first event
@@ -366,13 +372,13 @@ def verify(
     agent: Annotated[str, typer.Option("--agent", "-a", help="Agent name for the session.")] = "cli-verify",
 ) -> None:
     """Run product-level verification: handshake, save_event, list_events, resume_project."""
+    from allbrain.install import package_repo_root
     from allbrain.install import verify as _verify
 
     resolved_db = _resolve_db(db_path)
-    repo = Path(__file__).resolve().parents[2]
     project_path = project.resolve()
     console.log(f"Verifying AllBrain at {project_path} (db: {resolved_db})")
-    _verify(repo, project_path)
+    _verify(package_repo_root(), project_path, agent=agent, db_path=resolved_db)
 
 
 @app.command()
@@ -641,14 +647,25 @@ def restart(
     verify_after: Annotated[
         bool, typer.Option("--verify/--no-verify", help="Run MCP handshake after restart.")
     ] = False,
+    db_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--db-path", help="Shared SQLite DB for rewritten configs (default: the one clients already use)."
+        ),
+    ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show actions without killing/writing.")] = False,
 ) -> None:
     """Restart AllBrain MCP server processes (and optionally reinstall client configs)."""
+    from allbrain.install import resolve_shared_database
     from allbrain.ops import kill_allbrain_processes, list_allbrain_processes
 
     if not all_clients:
         console.print("Specify --all to restart AllBrain MCP across clients.")
         raise typer.Exit(code=2)
+
+    shared_db = resolve_shared_database(project.resolve(), db_path) if reinstall or verify_after else None
+    if shared_db is not None:
+        console.print(f"Shared DB: {shared_db}")
 
     procs = list_allbrain_processes()
     console.print(f"Found {len(procs)} AllBrain MCP process(es)")
@@ -671,13 +688,13 @@ def restart(
         console.print(f"Refreshing client configs under {project_path}")
         for name in CLIENTS:
             console.print(f"[{name}]")
-            install_client(name, repo, project_path, isolate=False, dry_run=False)
+            install_client(name, repo, project_path, isolate=False, dry_run=False, db_path=shared_db)
 
     if verify_after:
         from allbrain.install import package_repo_root
         from allbrain.install import verify as _verify
 
-        _verify(package_repo_root(), project.resolve())
+        _verify(package_repo_root(), project.resolve(), db_path=shared_db)
 
     console.print("Done. Re-open or reconnect MCP clients so they spawn a fresh AllBrain process.")
 

@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import json
+import os
+import tomllib
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import allbrain.install as installer
+from allbrain.cli.main import app
+from allbrain.ops import clients
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+
+
+def write_entry(path: Path, entry: dict, container: str = "mcpServers") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({container: {"allbrain": entry}}), encoding="utf-8")
+
+
+def test_database_usage_includes_server_default(tmp_path: Path) -> None:
+    write_entry(tmp_path / ".mcp.json", {"command": "allbrain", "args": ["start"]})
+
+    groups = clients.database_usage(tmp_path)
+
+    assert len(groups) == 1
+    assert groups[0]["key"] == clients.database_key(Path.home() / ".allbrain" / "allbrain.db")
+    assert groups[0]["clients"] == ["claude"]
+
+
+def test_equals_options_preserve_database_and_project(tmp_path: Path) -> None:
+    database = tmp_path / "shared.db"
+    parsed = clients._extract_from_args(
+        ["start", f"--db-path={database}", f"--project={tmp_path}", "--agent=claude-code"]
+    )
+
+    assert parsed == {"db_path": str(database), "project": str(tmp_path), "agent": "claude-code"}
+    write_entry(tmp_path / ".mcp.json", {"command": "allbrain", "args": ["start", f"--db-path={database}"]})
+    assert installer.resolve_shared_database(tmp_path, None) == database
+
+
+def test_restart_refuses_different_equals_databases_before_process_lookup(monkeypatch, tmp_path: Path) -> None:
+    import allbrain.ops
+
+    for config, filename in [(tmp_path / ".mcp.json", "a.db"), (tmp_path / ".gemini" / "settings.json", "b.db")]:
+        write_entry(config, {"command": "allbrain", "args": ["start", f"--db-path={tmp_path / filename}"]})
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("process lookup must not run for split databases")
+
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", forbidden)
+    result = CliRunner().invoke(app, ["restart", "--all", "--project", str(tmp_path)])
+
+    assert result.exit_code != 0
+    assert "Clients use different databases" in str(result.exception)
+
+
+def test_database_usage_resolves_relative_database_from_cwd(tmp_path: Path) -> None:
+    cwd = tmp_path / "workspace"
+    write_entry(
+        tmp_path / ".mcp.json",
+        {"command": "allbrain", "args": ["start", "--db-path", "memory.db"], "cwd": str(cwd)},
+    )
+
+    assert clients.database_usage(tmp_path)[0]["key"] == clients.database_key(cwd / "memory.db")
+
+
+def test_codex_toml_decodes_unicode_paths(tmp_path: Path) -> None:
+    database = tmp_path / "Masaüstü" / "shared.db"
+    installer.install_codex(tmp_path, tmp_path, False, False, force=True, db_path=database)
+
+    report = clients.inspect_client("codex", tmp_path)
+
+    assert report["db_path"] == str(database)
+    assert clients.database_usage(tmp_path)[0]["key"] == clients.database_key(database)
+
+
+@pytest.mark.parametrize("text", ['model = "gpt-5"\n', '[mcp_servers.other]\ncommand = "other"\n'])
+def test_codex_without_allbrain_does_not_create_database_group(tmp_path: Path, text: str) -> None:
+    database = tmp_path / "shared.db"
+    config = Path.home() / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_text(text, encoding="utf-8")
+    write_entry(tmp_path / ".mcp.json", {"command": "allbrain", "args": ["start", "--db-path", str(database)]})
+
+    assert clients.inspect_client("codex", tmp_path)["status"] == "missing"
+    groups = clients.database_usage(tmp_path)
+    assert len(groups) == 1
+    assert groups[0]["clients"] == ["claude"]
+    assert installer.resolve_shared_database(tmp_path, None) == database
+
+
+def test_codex_invalid_toml_reports_error_without_database_group(tmp_path: Path) -> None:
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_text('[mcp_servers.allbrain\ncommand = "old"\n', encoding="utf-8")
+
+    report = clients.inspect_client("codex", tmp_path)
+
+    assert report["status"] == "missing"
+    assert report["locations"][0].get("error")
+    assert clients.database_usage(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "header", ['[mcp_servers."allbrain"]', "[mcp_servers.'allbrain']", '[ "mcp_servers" . "allbrain" ] # server']
+)
+def test_codex_quoted_header_preserves_database_and_valid_toml(tmp_path: Path, header: str) -> None:
+    database = tmp_path / "shared.db"
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    original = (
+        f'{header}\ncommand = "allbrain"\nargs = ["start", "--db-path", {json.dumps(str(database))}]\n'
+        '[mcp_servers."allbrain".env]\nOLD = "value"\n'
+        '[mcp_servers.other]\ncommand = "keep"\n'
+    )
+    config.write_text(original, encoding="utf-8")
+
+    assert installer.resolve_shared_database(tmp_path, None) == database
+    installer.install_codex(tmp_path, tmp_path, False, False, force=True, db_path=database)
+
+    servers = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]
+    assert set(servers) == {"allbrain", "other"}
+    assert servers["other"]["command"] == "keep"
+    assert clients.inspect_client("codex", tmp_path)["db_path"] == str(database)
+
+
+def test_codex_refuses_unsupported_inline_config_without_writing(tmp_path: Path) -> None:
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    original = 'mcp_servers = { allbrain = { command = "old" } }\n'
+    config.write_text(original, encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="TOML"):
+        installer.install_codex(tmp_path, tmp_path, False, False, db_path=tmp_path / "shared.db")
+
+    assert config.read_text(encoding="utf-8") == original
+
+
+def test_codex_refuses_multiline_string_corruption_without_writing(tmp_path: Path) -> None:
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    original = (
+        'description = """\n[mcp_servers.allbrain]\nkeep this text\n'
+        '[mcp_servers.other]\nkeep this too\n"""\n'
+        '[mcp_servers.allbrain]\ncommand = "old"\n'
+    )
+    config.write_text(original, encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="TOML"):
+        installer.install_codex(tmp_path, tmp_path, False, False, db_path=tmp_path / "shared.db")
+
+    assert config.read_text(encoding="utf-8") == original
+
+
+def test_database_usage_reads_user_scope_without_treating_it_as_install_target(tmp_path: Path) -> None:
+    database = tmp_path / "shared.db"
+    write_entry(Path.home() / ".claude.json", {"command": "allbrain", "args": ["start", "--db-path", str(database)]})
+    write_entry(
+        Path.home() / ".config" / "opencode" / "opencode.json",
+        {"type": "local", "command": ["allbrain", "start", "--db-path", str(database)]},
+        "mcp",
+    )
+
+    groups = clients.database_usage(tmp_path)
+
+    assert len(groups) == 1
+    assert set(groups[0]["clients"]) == {"claude", "opencode"}
+    assert Path.home() / ".claude.json" not in [p for p, _ in clients.client_config_locations("claude", tmp_path)]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path comparison")
+def test_database_key_casefolds_nonexistent_files(tmp_path: Path) -> None:
+    assert clients.database_key(tmp_path / "NEW.db") == clients.database_key(tmp_path / "new.DB")
+
+
+def test_restart_preserves_existing_shared_database(monkeypatch, tmp_path: Path) -> None:
+    import allbrain.ops
+
+    database = tmp_path / "shared.db"
+    write_entry(tmp_path / ".mcp.json", {"command": "allbrain", "args": ["start", "--db-path", str(database)]})
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", lambda: [])
+    monkeypatch.setattr(allbrain.ops, "kill_allbrain_processes", lambda: [])
+    installed = []
+    verified = []
+    monkeypatch.setattr(installer, "install_client", lambda *args, **kwargs: installed.append(kwargs["db_path"]))
+    monkeypatch.setattr(installer, "verify", lambda *args, **kwargs: verified.append(kwargs["db_path"]))
+
+    result = CliRunner().invoke(app, ["restart", "--all", "--project", str(tmp_path), "--verify"])
+
+    assert result.exit_code == 0, result.output
+    assert installed == [database] * len(installer.CLIENTS)
+    assert verified == [database]
+
+
+def test_restart_refuses_split_before_killing_servers(monkeypatch, tmp_path: Path) -> None:
+    import allbrain.ops
+
+    write_entry(tmp_path / ".mcp.json", {"command": "allbrain", "args": ["start", "--db-path", str(tmp_path / "a.db")]})
+    write_entry(
+        tmp_path / ".gemini" / "settings.json",
+        {"command": "allbrain", "args": ["start", "--db-path", str(tmp_path / "b.db")]},
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("process lookup/kill must not run on an ambiguous DB selection")
+
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", forbidden)
+    monkeypatch.setattr(allbrain.ops, "kill_allbrain_processes", forbidden)
+
+    result = CliRunner().invoke(app, ["restart", "--all", "--project", str(tmp_path)])
+
+    assert result.exit_code != 0
+    assert "--db-path" in str(result.exception)
+
+
+def test_install_verifies_each_isolated_database(monkeypatch, tmp_path: Path) -> None:
+    verified = []
+    monkeypatch.setattr(installer, "verify", lambda *args, **kwargs: verified.append(kwargs["db_path"]))
+
+    installer.main(["claude", "gemini", "--project", str(tmp_path), "--isolate", "--verify", "--force"])
+
+    assert verified == [installer.db_for("claude-code", True), installer.db_for("gemini", True)]
+
+
+def test_install_passes_explicit_database_to_probe(monkeypatch, tmp_path: Path) -> None:
+    verified = []
+    monkeypatch.setattr(installer, "verify", lambda *args, **kwargs: verified.append(kwargs["db_path"]))
+    database = tmp_path / "chosen.db"
+
+    installer.main(["claude", "--project", str(tmp_path), "--db-path", str(database), "--verify", "--force"])
+
+    assert verified == [database]

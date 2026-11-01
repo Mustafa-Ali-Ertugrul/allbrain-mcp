@@ -3,8 +3,9 @@
 
 5-step test matrix per client:
   Step 1: INSTALL + VERIFY
-    - Run: uv run allbrain install --<client> --project <dir> --verify
+    - Run: uv run allbrain install --<client> --project <dir> --db-path <dir>/allbrain.db --verify
     - Assert: exit code 0
+    - Client config files touched by install are restored when the test ends
 
   Step 2: SAVE_EVENT (write)
     - Start MCP server via subprocess (stdio JSON-RPC)
@@ -240,6 +241,36 @@ def _check_db_integrity(db_path: Path) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _snapshot_client_configs(client_name: str, project: Path) -> dict[Path, bytes | None]:
+    """Record every config file (and its .bak) that ``allbrain install`` may write for a client."""
+    from allbrain.ops.clients import client_config_locations
+
+    locations = client_config_locations(client_name, project)
+    if client_name in {"codex", "cursor"}:
+        locations = locations[:1]
+    paths = [path for config, _ in locations for path in (config, config.with_name(config.name + ".bak"))]
+    if client_name == "claude":
+        paths.append(project / ".allbrain" / "mcp.json.sha256")
+    return {path: path.read_bytes() if path.exists() else None for path in paths}
+
+
+def _restore_client_configs(snapshot: dict[Path, bytes | None]) -> list[str]:
+    """Put back only files that changed; keep going past failures and return them."""
+    errors: list[str] = []
+    for path, content in snapshot.items():
+        try:
+            current = path.read_bytes() if path.exists() else None
+            if current == content:
+                continue
+            if content is None:
+                path.unlink()
+            else:
+                path.write_bytes(content)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    return errors
+
+
 def run_smoke_test(client_name: str, target_project: Path | None = None) -> dict[str, str]:
     results: dict[str, str] = {
         "install": "FAIL",
@@ -255,8 +286,11 @@ def run_smoke_test(client_name: str, target_project: Path | None = None) -> dict
     assert temp_dir is not None
     db_path = temp_dir / "allbrain.db"
     smoke_ts = str(int(time.time()))
+    snapshot: dict[Path, bytes | None] = {}
 
     try:
+        snapshot = _snapshot_client_configs(client_name, temp_dir)
+
         # Step 1: INSTALL + VERIFY
         install_flag = f"--{client_name}"
         cmd = [
@@ -267,6 +301,8 @@ def run_smoke_test(client_name: str, target_project: Path | None = None) -> dict
             install_flag,
             "--project",
             str(temp_dir),
+            "--db-path",
+            str(db_path),
             "--verify",
         ]
         res = subprocess.run(
@@ -339,6 +375,8 @@ def run_smoke_test(client_name: str, target_project: Path | None = None) -> dict
             results["integrity"] = "OK"
 
     finally:
+        for error in _restore_client_configs(snapshot):
+            print(f"[{client_name}] could not restore {error}", file=sys.stderr)
         if use_temp and temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
 

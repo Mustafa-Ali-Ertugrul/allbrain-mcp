@@ -83,7 +83,11 @@ This configures Codex to start AllBrain automatically. Replace `--codex` with th
 | Antigravity | `--antigravity` |
 | Claude Desktop | `--claude-desktop` |
 
-Use `--all` to configure every supported client at once.
+Use `--all` to configure every supported client at once. Clients share
+`~/.allbrain/allbrain.db` by default; pass `--db-path <file>` to put every
+selected client on another shared database. The installer warns when clients
+it is not configuring already use a different database, because separate
+files mean separate memory.
 
 ### Verify it works
 
@@ -91,7 +95,18 @@ Use `--all` to configure every supported client at once.
 uvx allbrain-agent-runtime install --codex --verify
 ```
 
-The `--verify` flag starts the server, saves a test event, reads it back, and confirms shared memory is working.
+The `--verify` flag starts the server with the same launcher written to the
+client config, saves a test event, reads that event back by id, and fails if
+any tool returns `ok: false`. With `--isolate`, each selected client's database
+is checked separately. `allbrain verify --db-path <file> --agent <name>` runs
+the same check against a chosen database. Verification is not read-only: it
+creates a session, a test event tagged `source="verify"`, tool audit events,
+and normal session summaries. Server startup also performs normal stale-session
+reconciliation. Use a temporary project and database for an isolated test.
+
+`allbrain restart --all` preserves the shared database already used by configured
+clients. If those clients disagree, it refuses before stopping any servers;
+pass `--db-path <file>` to choose the database explicitly. No history is merged.
 
 ### Tool profiles
 

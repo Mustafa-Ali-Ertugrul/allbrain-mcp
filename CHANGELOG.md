@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`allbrain install --db-path`:** put every selected client on one shared database, with a warning when other configured clients use a different file.
+- **Database-safe restarts:** `allbrain restart --all` reuses the existing shared database, refuses ambiguous database choices before stopping servers, and accepts `--db-path` explicitly.
+
 ### Fixed
+- **Verification passed broken installs:** `allbrain verify` ignored `--db-path` and `--agent`, counted tool responses with `ok: false` as passing, and never checked that the saved event was read back. The probe is now `allbrain.install.probe`; it launches the same entry written to client configs, requires `ok: true`, and reads the saved event back by id.
+- **Client smoke test rewrote real configs:** `scripts/smoke_client.py` installed desktop clients (Claude Desktop, Antigravity, Windsurf, Zed) into their real global configs with a temporary project and never restored them. It now restores every config it may touch and keeps its database inside the test directory.
 - **Context pack dropped recent events:** `get_context_pack` treated the paginated `list_events` envelope as a bare list. It now reads the latest visible events directly, applying the time window before the visible-record limit.
 - **Recorded solutions were not recallable:** task memory summaries only carried goal, status, agents, and failure reason. `root_cause`, `solution`, `decision`, `outcome`, `verification`, `summary`, and `result` fields are now included, so `retrieve_memory` can surface how a problem was actually solved.
 - **Session summaries were unreachable:** `retrieve_memory` only ranked `workflow` and `failure_pattern` items. General recall now covers `workflow`, `session`, and `goal` items while agent-selection policy uses workflow-only experience.
