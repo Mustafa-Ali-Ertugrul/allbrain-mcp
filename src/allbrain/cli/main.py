@@ -228,14 +228,18 @@ def onboard(
 
     # Step 2: install
     console.print("[bold]Step 2/4 â€” Installing AllBrain...[/bold]")
-    installer_main(["--project", str(project), *selected])
+    install_args = ["--project", str(project)]
+    if db_path:
+        install_args += ["--db-path", str(db_path)]
+    install_args += selected
+    installer_main(install_args)
     console.print()
 
     # Step 3: verify
     console.print("[bold]Step 3/4 â€” Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        _verify(package_repo_root(), project.resolve())
+        _verify(package_repo_root(), project.resolve(), db_path=(db_path or None))
     console.print("[green]âœ” Verification passed[/green]\n")
 
     # Step 4: first event
