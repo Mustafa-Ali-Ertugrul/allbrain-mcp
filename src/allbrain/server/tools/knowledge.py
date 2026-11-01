@@ -229,7 +229,9 @@ def recommend_policy_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("task must be a dict")
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(
+        project_path=project_path, limit=limit, exclude_unsafe_summaries=True
+    )
     memory = MemoryRetriever(MemoryBuilder().build(events))
     recommendation = RoutingEngine().recommend(task=task, events=events, memory=memory)
     audit_tool_call(

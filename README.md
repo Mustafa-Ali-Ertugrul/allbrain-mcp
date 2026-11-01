@@ -189,7 +189,13 @@ save_event(
 ```
 
 These outcome fields, task goals, and session summaries are what
-`retrieve_memory` can find later.
+`retrieve_memory` can find later. Recall indexes only the latest summary per
+session, ranks fuller query coverage first, and prefers a workflow over a goal
+or session when coverage is equal. Session file and tool inventories stay in
+the displayed content but do not count toward `match_coverage`; a file-only
+query can still return the session with `match_coverage=0`. `score` remains the
+cosine similarity and is not the sort key, so read the list order rather than
+sorting by `score`.
 
 Recall requires at least one shared normalized word; it does not expand
 synonyms or translate queries. The event limit selects the latest visible

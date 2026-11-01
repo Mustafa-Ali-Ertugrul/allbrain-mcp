@@ -138,7 +138,12 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Returns:
             Dict with similar_workflows and failure_patterns lists, each containing
-            matched items with similarity scores and metadata.
+            matched items with metadata. ``similar_workflows`` is ordered by
+            ``match_coverage``, then workflow/goal/session priority, then
+            similarity; ``score`` remains the cosine similarity and is not the
+            sort key. ``failure_patterns`` remains similarity-ordered. Session
+            file/tool inventories are eligibility-only, so a file-only query can
+            return a session with ``match_coverage`` 0.
         """
         result = retrieve_memory_impl(context, query=query, limit=limit, top_k=top_k, all_projects=all_projects)
         return result.model_dump(mode="json")

@@ -14,7 +14,7 @@ from allbrain.domains.memory.memory.memory_domain_items import (
     _runtime_core_items,
     _session_items,
 )
-from allbrain.domains.memory.memory.semantic_memory import SemanticMemory
+from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
@@ -32,6 +32,7 @@ def make_event(
     task_hint: str | None = None,
     importance: int | None = 3,
     created_at: datetime | None = None,
+    stream_position: int | None = None,
 ) -> EventRead:
     return EventRead(
         id=id,
@@ -45,6 +46,7 @@ def make_event(
         task_hint=task_hint,
         importance=importance,
         created_at=created_at or datetime.now(UTC),
+        stream_position=stream_position,
     )
 
 
@@ -86,11 +88,100 @@ def test_session_items() -> None:
     assert "errors=TimeoutError" in item1.content
     assert item1.importance_score == 0.8
     assert item1.tags["kind"] == "session"
+    assert item1.match_content is not None
+    assert "files=" not in item1.match_content
+    assert "tools=" not in item1.match_content
+    assert "src/auth.py" not in item1.match_content
+    assert "match_content" not in item1.to_dict()
 
     item2 = items[1]
     assert item2.id == "session:2"
     assert "errors=none" in item2.content
     assert item2.importance_score == 0.65
+
+
+def test_session_items_keep_latest_summary_per_session() -> None:
+    semantic = SemanticMemory()
+    events = [
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_dup", "goals": ["old goal"], "status": "stale"},
+            id="e_sess_old",
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_dup", "goals": ["new goal"], "status": "closed"},
+            id="e_sess_new",
+            created_at=datetime(2026, 1, 2, tzinfo=UTC),
+        ),
+    ]
+
+    items = _session_items(events, semantic)
+
+    assert len(items) == 1
+    assert items[0].id == "session:sess_dup"
+    assert "status=closed" in items[0].content
+    assert "new goal" in items[0].content
+    assert "old goal" not in items[0].content
+    assert items[0].source_event_ids == ["e_sess_new"]
+
+
+def test_memory_item_positional_construction_keeps_match_content_optional() -> None:
+    item = MemoryItem("legacy", "content", [0.0])
+
+    assert item.match_content is None
+    assert "match_content" not in item.to_dict()
+
+
+def test_session_items_prefer_stream_position_over_created_at() -> None:
+    semantic = SemanticMemory()
+    events = [
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_pos", "goals": ["later position"], "status": "closed"},
+            id="e_later_position",
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            stream_position=100,
+        ),
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_pos", "goals": ["earlier position"], "status": "closed"},
+            id="e_earlier_position",
+            created_at=datetime(2026, 1, 2, tzinfo=UTC),
+            stream_position=99,
+        ),
+    ]
+
+    items = _session_items(events, semantic)
+
+    assert len(items) == 1
+    assert items[0].source_event_ids == ["e_later_position"]
+    assert "later position" in items[0].content
+
+
+def test_session_items_handle_mixed_naive_and_aware_datetimes() -> None:
+    semantic = SemanticMemory()
+    events = [
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_tz", "goals": ["naive summary"], "status": "stale"},
+            id="e_naive",
+            created_at=datetime(2026, 1, 1),
+        ),
+        make_event(
+            EventType.SESSION_SUMMARY.value,
+            {"session_id": "sess_tz", "goals": ["aware summary"], "status": "closed"},
+            id="e_aware",
+            created_at=datetime(2026, 1, 2, tzinfo=UTC),
+        ),
+    ]
+
+    items = _session_items(events, semantic)
+
+    assert len(items) == 1
+    assert items[0].source_event_ids == ["e_aware"]
+    assert "aware summary" in items[0].content
 
 
 def test_goal_items() -> None:

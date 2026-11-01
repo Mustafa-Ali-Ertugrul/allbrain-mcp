@@ -20,6 +20,7 @@ class MemoryItem:
     timestamp: datetime | None = None
     importance_score: float = 0.5
     source_event_ids: list[str] = field(default_factory=list)
+    match_content: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +53,7 @@ class SemanticMemory:
         timestamp: datetime | None = None,
         importance_score: float = 0.5,
         source_event_ids: list[str] | None = None,
+        match_content: str | None = None,
     ) -> MemoryItem:
         return MemoryItem(
             id=id,
@@ -61,6 +63,7 @@ class SemanticMemory:
             timestamp=timestamp,
             importance_score=importance_score,
             source_event_ids=source_event_ids or [],
+            match_content=match_content,
         )
 
     def similarity(self, left: list[float], right: list[float]) -> float:

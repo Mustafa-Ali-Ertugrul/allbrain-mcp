@@ -14,11 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Turkish token fragmentation:** the tokenizer kept only `[a-z0-9_]`, so `çğıöşü` broke words apart (`hafıza` → `haf`, `za`). Query and content normalization now preserve equivalent spellings, and recall requires a shared query token instead of relying solely on hash-vector similarity.
 - **Mixed task outcomes:** summaries use the latest terminal event instead of merging outcome fields across attempts; later task-state transitions invalidate obsolete outcomes. Tool audit events no longer create workflow memories.
 - **Quarantine visibility:** transformed event quarantine flags are honored by the shared filter; session summaries exclude quarantined source content while respecting project-scoped promotions.
+- **Policy recommendation quarantine leak:** `recommend_policy` built its memory index from unfiltered events; it now uses the visible-event path, so quarantined and unsafe-summary content cannot appear in policy memory.
 - **Event pagination through quarantine:** page cursors advance over hidden records, and promotion checks use complete project-scoped history without a stale process cache.
 - **Session-summary provenance:** invalid or cross-project source session IDs are rejected; source-session safety checks are reused only within each read to avoid repeatedly scanning the same history.
 - **Resume quarantine bypass:** snapshot and intent resume now filter event history consistently, reject snapshots covering hidden source records, and replay safe history instead of reusing contaminated state.
 - **Intent history with snapshots:** intent extraction keeps safe pre-snapshot history instead of considering only the incremental delta.
 - **Portable snapshot resume:** SQLite JSON inspection is restricted to SQLite; other storage dialects use safe full replay.
+- **Duplicate session summaries in recall:** session memory kept every `stale` → `closed` summary pair for the same session. Recall now indexes only the latest summary per session id, so duplicate hits and wasted result slots are removed.
+- **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
+- **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
 
 ### Changed
 - `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.

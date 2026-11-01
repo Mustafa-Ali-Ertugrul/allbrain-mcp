@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
+from allbrain.domains.memory.memory.memory_helpers import build_session_items
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
@@ -77,34 +78,7 @@ class MemoryBuilder:
         return items
 
     def _session_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
-        items: list[MemoryItem] = []
-        for event in canonical_event_sort(events):
-            if event.type != EventType.SESSION_SUMMARY.value:
-                continue
-            payload = event.payload
-            session_id = str(payload.get("session_id") or event.session_id)
-            goals = "; ".join(str(value) for value in payload.get("goals", []) if value)
-            files = ", ".join(str(value) for value in payload.get("files", []) if value)
-            tools = ", ".join(str(value) for value in payload.get("tools", []) if value)
-            errors = "; ".join(str(value) for value in payload.get("errors", []) if value)
-            status = str(payload.get("status") or "unknown")
-            agent = str(payload.get("agent") or event.agent_id or "unknown")
-            content = (
-                f"session {session_id}: status={status}; agent={agent}; "
-                f"goals={goals or 'none'}; files={files or 'none'}; "
-                f"tools={tools or 'none'}; errors={errors or 'none'}"
-            )
-            items.append(
-                semantic.make_item(
-                    id=f"session:{session_id}",
-                    content=content,
-                    tags={"kind": "session", "session_id": session_id, "status": status, "agent": agent},
-                    timestamp=event.created_at,
-                    importance_score=0.8 if errors else 0.65,
-                    source_event_ids=[event.id],
-                )
-            )
-        return items
+        return build_session_items(events, semantic)
 
     def _goal_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
         items: list[MemoryItem] = []

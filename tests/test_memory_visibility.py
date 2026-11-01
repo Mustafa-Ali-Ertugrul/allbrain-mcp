@@ -9,6 +9,7 @@ from sqlmodel import Session
 
 from allbrain.models.entities import Event
 from allbrain.security.quarantine import mark_quarantined
+from allbrain.server.tools.knowledge import recommend_policy_impl
 from allbrain.server.tools.memory import build_memory_impl, retrieve_memory_impl
 from tests._helpers import make_context, make_context_from_repo
 
@@ -42,6 +43,29 @@ def test_memory_hides_quarantine_until_clean_promotion(tmp_path: Path, all_proje
     assert "visibility sentinel" not in json.dumps(retrieve_memory_impl(context, query="sentinel").data)
     append(context, type="quarantine_lifted", caused_by=hidden.id)
     assert "visibility sentinel" in json.dumps(retrieve_memory_impl(context, query="sentinel").data)
+
+
+def test_recommend_policy_hides_quarantine_until_clean_promotion(tmp_path: Path):
+    context = make_context(tmp_path)
+    hidden = append(context, quarantined=True)
+    append(
+        context,
+        type="session_summary",
+        payload={
+            "session_id": context.active_session_id,
+            "goals": ["visibility sentinel"],
+            "status": "closed",
+        },
+    )
+
+    result = recommend_policy_impl(context, task={"goal": "routing query", "kind": "task", "domain": "test"})
+
+    assert result.ok
+    assert "visibility sentinel" not in json.dumps(result.data)
+    append(context, type="quarantine_lifted", caused_by=hidden.id)
+    promoted = recommend_policy_impl(context, task={"goal": "routing query", "kind": "task", "domain": "test"})
+    assert promoted.ok
+    assert "visibility sentinel" in json.dumps(promoted.data)
 
 
 def test_memory_limit_counts_visible_events(tmp_path: Path):
@@ -165,6 +189,7 @@ def test_summary_visible_after_source_promotion(tmp_path: Path):
     append(context, type="quarantine_lifted", caused_by=hidden.id)
     result = retrieve_memory_impl(context, query="sentinel")
     assert result.ok
+    assert result.data is not None
     assert any(item["tags"]["kind"] == "session" for item in result.data["similar_workflows"])
 
 
