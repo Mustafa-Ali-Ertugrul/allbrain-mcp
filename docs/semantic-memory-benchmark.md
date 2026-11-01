@@ -67,7 +67,7 @@ returned exit 2: missing `scripts/semantic_memory_benchmark.py`, the intended ab
 After implementation: same target, exit 0, `13 passed in 0.87s`.
 Tests cover metric misses/multiple relevance labels, percentile interpolation, malformed fixtures,
 language/zero-overlap constraints, real retriever wiring with a fake encoder, and offline environment enforcement.
-No commits requested or created. Real-run results recorded below.
+The initial delegated benchmark created no commits. Parent-level scoped local commits and complete-suite verification are recorded in [follow-up verification](memory-followup-verification.md). Real-run results recorded below.
 
 Final verification commands (all exit 0):
 
@@ -163,8 +163,8 @@ match the original expected-path hashes. Current weights and fixture hashes also
 Regressions written first: three failures, exit 1, absent provenance functions. GREEN: 24 tests, exit 0.
 Tests prove tokenizer changes alter the manifest, `.cache` changes do not, actual imported paths are hashed,
 outside-checkout imports fail, original bytes remain intact, and attestation never calls model loading or retrieval.
-No dense rerun, fixture changes, model tuning, commits, or files outside the owned scope except this approved
-supplementary temp artifact.
+The delegated provenance work made no dense rerun, fixture change, model tuning, commit, or out-of-scope file
+change except this approved supplementary temp artifact. Parent-level local commits followed independent approval.
 
 ## Delivery self-check
 
@@ -176,6 +176,7 @@ supplementary temp artifact.
 | Actionability | 4/5 | Exact commands and preserved report; local environment/model paths require substitution elsewhere. |
 | Conciseness | 4/5 | Summary tables plus raw report; provenance detail makes this document longer than a quick summary. |
 
-Overall 4.0/5. Highest-value follow-up: parent-session review of provenance hardening, then separately held-out data
-for any future general-quality evaluation. No tuning against this fixture. Would the requester agree:
+Overall 4.0/5. Parent-session independent review approved provenance hardening; current hashes and the preserved
+original report were verified. Highest-value follow-up: separately held-out data for any future general-quality
+evaluation. No tuning against this fixture. Would the requester agree:
 expected yes, conditional on accepting the disclosed review and measurement boundaries.
