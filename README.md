@@ -36,42 +36,44 @@ AllBrain gives every agent a shared workbench. Each tool call is recorded in an 
 - **Conflict detection** — automatic surface of conflicting state updates
 - **Decision pipelines** — counterfactual reasoning, scenario planning, foresight
 - **Deterministic replay** — rebuild project state from raw events
-- **53 tools** in full profile across 18 domain modules (start with 3, enable more as needed)
+- **54 tools** in full profile (start with 3, enable more as needed)
 
 ## Why AllBrain (differentiators)
 
-Most agent-memory tools give you a vector store plus a few MCP tools. AllBrain is built differently on five axes:
+AllBrain emphasizes an event-sourced, local-first workbench for coding agents:
 
 | Differentiator | What it means | Why it matters |
 |---|---|---|
-| **Event-sourced architecture** | Append-only event log with stable UUIDv7 ordering; state rebuilt by replay, never mutated | You get deterministic replay and an audit trail no competitor has |
-| **Conflict detection between agents** | Automatically surfaces when two agents overwrite the same state | Prevents silent data loss in multi-agent teams |
-| **Decision pipelines** | Counterfactual, scenario, foresight, meta-reasoning tools built in | Not just memory — actual reasoning about what to do next |
-| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 53 (`full`) | No tool sprawl; enable only what you need |
-| **Zero external dependencies** | Single SQLite file, no vector DB, no graph DB, no cloud | Works offline, instant setup, no infra to manage |
+| **Event-sourced architecture** | Append-only events with database-authoritative stream positions | Rebuild derived state and inspect its source history |
+| **Conflict detection between agents** | Detect conflicting recorded updates | Surface disagreements for review; does not prevent external file overwrites |
+| **Decision pipelines** | Counterfactual, scenario, foresight, meta-reasoning tools | Structured analysis helpers, not a guarantee of decision quality |
+| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 54 (`full`) | Expose only the tools needed for a workflow |
+| **No external database required** | Default storage is a local SQLite file | No separate vector DB, graph DB, or hosted account needed |
 
-**Local-first by design.** No hosted service, no account, no API keys. Your data stays in `~/.allbrain/allbrain.db` (or a project-local `.allbrain.db`). Competitors require cloud accounts, vector stores, or graph databases; AllBrain requires none.
+**Local-first by design.** Default operation needs no hosted service, account, or API keys. Your data stays in `~/.allbrain/allbrain.db` (or a project-local `.allbrain.db`). Python package dependencies are required; "no external database" does not mean "zero dependencies".
 
 ## AllBrain vs the market
 
-| Capability | AllBrain | Mem0 | Zep/Graphiti | Letta | Cognee |
-|---|---|---|---|---|---|
-| Event sourcing (append-only) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Deterministic replay | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Conflict detection between agents | ✅ | ❌ | ⚠️ | ⚠️ | ❌ |
-| Decision pipelines | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Knowledge graph | ❌ | ⚠️ Pro | ✅ | ❌ | ✅ |
-| Vector/semantic search | ⚠️ `build_memory` | ✅ | ✅ | ⚠️ Cloud | ✅ |
-| Temporal validity | ❌ | ⚠️ Create-ts only | ✅ | ❌ | ❌ |
-| Local-first (no cloud) | ✅ | ⚠️ Self-host | ⚠️ Graphiti only | ✅ | ✅ |
-| Zero external deps | ✅ | ❌ | ❌ | ❌ | ✅ |
-| MCP tools (first-party) | 53 | 11 | 13 | 6 | ~10 |
-| Client support breadth | 11 clients | 4+ | Limited | Limited | Claude/Cursor/Codex |
-| Tool profiles | 6 | 1 | 1 | 1 | 1 |
-| Hosted offering | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Price | Free (MIT) | Free + $19/mo | Free + $125/mo | Free + $20/mo | Free + $1/1M tok |
+Compare AllBrain with [Mem0](https://docs.mem0.ai/), [Zep](https://help.getzep.com/), [Graphiti](https://github.com/getzep/graphiti), [Letta](https://docs.letta.com/), and [Cognee](https://docs.cognee.ai/) against your own workload. Hosted products and their open-source components have different deployment options. Tool counts, prices, and feature availability change; no head-to-head benchmark is claimed here.
 
 **Best fit:** developer teams running multiple AI coding agents (Claude Code, Cursor, Codex, OpenCode, etc.) locally who need shared state, conflict detection, and audit trails — without cloud or vector DB setup.
+
+### Retrieval and temporal relations
+
+`retrieve_memory` already builds its index on demand; calling `build_memory` first is unnecessary. Default retrieval uses normalized word overlap and hashed vectors, not a trained language model. SQLite FTS5 is lexical search, not a semantic embedding model.
+
+For optional dense retrieval, install `allbrain-agent-runtime[semantic]`, provision a trusted Sentence Transformers model directory yourself, then set:
+
+```text
+ALLBRAIN_MEMORY_BACKEND=dense
+ALLBRAIN_EMBEDDING_MODEL_PATH=/absolute/path/to/local/model
+```
+
+Models load locally with remote code disabled. AllBrain does not download a model automatically. Dense mode adds substantial optional dependencies and CPU/memory cost; ranking quality depends on the chosen model. Default `lexical` mode remains dependency-light. `get_context_pack` uses the selected retrieval backend too.
+
+Record explicit relationships using `save_event(type="knowledge_relation_asserted", payload={"subject": "allbrain", "predicate": "uses", "object": "sqlite", "valid_from": "2026-01-01T00:00:00Z", "valid_to": null})`. Query them with `query_knowledge_graph(entity="allbrain", as_of="2026-01-15T00:00:00Z")`. Validity is half-open: `[valid_from, valid_to)`. Relations retain source event IDs and agent attribution; no automatic entity extraction or factual verification is implied. Queries scan a bounded latest-event window, not the entire history. Quarantined, unpromoted records are excluded. The context pack includes the current visible relation graph.
+
+Verification evidence, MCP load measurements, and remaining limitations: [memory and graph verification](docs/memory-graph-verification.md).
 
 ## 30-second demo
 
@@ -150,11 +152,11 @@ Start with `--tool-profile minimal` (3 tools) and expand when needed:
 | Profile | Tools | Use when |
 |---|---|---|
 | `minimal` | save_event, list_events, resume_project | Getting started |
-| `memory` | minimal + retrieve_memory | Need recall |
+| `memory` | minimal + retrieve_memory, get_context_pack, query_knowledge_graph | Need recall and source-linked relations |
 | `collaboration` | memory + task/conflict/resolution tools | Multi-agent handoff |
 | `reasoning` | memory + decision pipeline tools | Planning and analysis |
 | `core` | save_event, list_events, retrieve_memory, git_info, create_task, get_task_graph, orchestrate_project, run_decision_pipeline, create_snapshot, resume_project, get_context_pack | Essential workflow + context pack |
-| `full` | 53 tools | Complete surface across all 18 tool modules |
+| `full` | 54 tools | Complete tool surface |
 
 ```shell
 uv run allbrain start --project . --agent my-agent --tool-profile memory
@@ -267,7 +269,7 @@ source filtering was added.
 
 > **Note:** Glama evaluates the balanced 11-tool `core` profile. The full profile remains available for local development.
 
-- 53 tools in the full MCP profile across 18 server tool implementation modules (`src/allbrain/server/tools/`)
+- 54 tools in the full MCP profile (`src/allbrain/server/tools/`)
 - Default profile (`full`) registers all tools
 - `minimal` profile: 3 tools (`save_event`, `list_events`, `resume_project`)
 - `core` profile: 11 tools (essential workflow + reasoning + context pack)
@@ -284,7 +286,7 @@ source filtering was added.
 * **Event hash-chain (§A2):** Lightweight tamper-evidence via chained payload hashes.
 
 ### Runtime changes
-* Full tool surface: **53 tools** (`promote_event`, `review_quarantined` added)
+* Full tool surface: **54 tools**, including `query_knowledge_graph`
 * `list_events` default limit raised to **1000**
 * CI matrix: **Python 3.12 & 3.13**, coverage gate **85%**
 
@@ -328,7 +330,7 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 ## Status
 
 - 3,110 passed tests, 5 skipped tests (100% green)
-- 53 tools in full profile
+- 54 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)
-- Coverage: 86.54% (enforced threshold 85%)
+- Latest local branch-inclusive coverage: **86.72%**, above 85%; [validation workarounds and scope](docs/memory-graph-verification.md)
