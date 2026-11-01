@@ -410,15 +410,29 @@ def verify(
 def status(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
 ) -> None:
     """Show database path, event count, session count, and backup files."""
     resolved_db = _resolve_db(db_path)
     project_path = canonicalize_project_path(project)
+    backups = sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
 
     console.print(f"Project:  {project_path}")
     console.print(f"Database: {resolved_db}")
     console.print(f"Exists:   {resolved_db.exists()}")
     if not resolved_db.exists():
+        if json_output:
+            console.print_json(
+                data={
+                    "project": str(project_path),
+                    "database": str(resolved_db),
+                    "exists": False,
+                    "events": 0,
+                    "sessions": 0,
+                    "backups": [],
+                }
+            )
+            return
         return
 
     from sqlalchemy import func
@@ -433,10 +447,22 @@ def status(
         session_count = conn.execute(sql_select(func.count()).select_from(Session)).scalar_one()
     engine.dispose()
 
+    if json_output:
+        console.print_json(
+            data={
+                "project": str(project_path),
+                "database": str(resolved_db),
+                "exists": True,
+                "events": int(event_count),
+                "sessions": int(session_count),
+                "backups": [b.name for b in backups[-5:]],
+            }
+        )
+        return
+
     console.print(f"Events:   {event_count}")
     console.print(f"Sessions: {session_count}")
 
-    backups = sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
     if backups:
         console.print(f"Backups:  {len(backups)}")
         for b in backups[-3:]:
