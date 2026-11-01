@@ -74,6 +74,10 @@ def install(
         bool,
         typer.Option("--force", help="Skip confirmation when merging over existing MCP configs"),
     ] = False,
+    portable: Annotated[
+        bool,
+        typer.Option("--portable", help="Use relative paths in client configs (for repos shared across machines)."),
+    ] = False,
 ) -> None:
     """Configure MCP clients to connect to AllBrain.
 
@@ -107,6 +111,8 @@ def install(
         args.append("--verify")
     if force:
         args.append("--force")
+    if portable:
+        args.append("--portable")
     if all_clients:
         args.append("--all")
     args.extend(selected_flags)
@@ -702,7 +708,15 @@ def restart(
         console.print(f"Refreshing client configs under {project_path}")
         for name in CLIENTS:
             console.print(f"[{name}]")
-            install_client(name, repo, project_path, isolate=False, dry_run=False, db_path=shared_db)
+            install_client(
+                name,
+                repo,
+                project_path,
+                isolate=False,
+                dry_run=False,
+                db_path=shared_db,
+                portable=(project_path == repo),
+            )
 
     if verify_after:
         from allbrain.install import package_repo_root

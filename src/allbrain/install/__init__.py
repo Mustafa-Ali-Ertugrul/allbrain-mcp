@@ -33,7 +33,7 @@ CLIENTS = (
     "kiro",
 )
 
-MCP_JSON_NAME = ".mcp.json"
+_PROJECT_LOCAL_CLIENTS = frozenset({"codex", "claude", "opencode", "gemini", "vscode", "cursor", "kiro"})
 MCP_JSON_BACKUP_SUFFIX = ".bak"
 MCP_JSON_HASH_REL = Path(".allbrain") / "mcp.json.sha256"
 
@@ -63,6 +63,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="show destinations without writing files")
     parser.add_argument("--verify", action="store_true", help="perform an MCP handshake after writing configs")
+    parser.add_argument(
+        "--portable",
+        action="store_true",
+        help="use relative paths in client configs (for repos shared across machines)",
+    )
     parser.add_argument(
         "--force",
         action="store_true",
@@ -210,6 +215,10 @@ def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portab
             "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         }
     if portable:
+        try:
+            db_str = str(db_path.relative_to(project.resolve()))
+        except ValueError:
+            db_str = str(db_path)
         return {
             "command": "uv",
             "args": [
@@ -223,7 +232,7 @@ def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portab
                 "--agent",
                 agent,
                 "--db-path",
-                str(db_path),
+                db_str,
             ],
             "cwd": ".",
             "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
@@ -262,9 +271,10 @@ def install_codex(
     *,
     force: bool = False,
     db_path: Path | None = None,
+    portable: bool = False,
 ) -> None:
     path = project / ".codex" / "config.toml"
-    server = allbrain_server(repo, project, "codex", db_path or db_for("codex", isolate))
+    server = allbrain_server(repo, project, "codex", db_path or db_for("codex", isolate), portable=portable)
     args = ",\n    ".join(json.dumps(item) for item in server["args"])
     env = server["env"]
     block = (
@@ -330,12 +340,16 @@ def install_client(
     *,
     force: bool = False,
     db_path: Path | None = None,
+    portable: bool = False,
 ) -> None:
     agent = client_agent(name)
-    server = allbrain_server(repo, project, agent, db_path or db_for(agent, isolate))
+    # Portable (relative) paths only make sense for project-local configs;
+    # global/user-scope clients keep absolute paths.
+    use_portable = portable and name in _PROJECT_LOCAL_CLIENTS
+    server = allbrain_server(repo, project, agent, db_path or db_for(agent, isolate), portable=use_portable)
 
     if name == "codex":
-        install_codex(repo, project, isolate, dry_run, force=force, db_path=db_path)
+        install_codex(repo, project, isolate, dry_run, force=force, db_path=db_path, portable=use_portable)
     elif name == "claude":
         merge_server(project / ".mcp.json", "mcpServers", server, dry_run, force=force, project=project)
     elif name == "claude-desktop":
@@ -392,9 +406,16 @@ def _probe_python(repo: Path) -> list[str]:
     return ["uv", "run", "--project", str(repo), "python"]
 
 
-def verify(repo: Path, project: Path, *, agent: str = "installer-verify", db_path: Path | None = None) -> None:
+def verify(
+    repo: Path,
+    project: Path,
+    *,
+    agent: str = "installer-verify",
+    db_path: Path | None = None,
+    portable: bool = False,
+) -> None:
     """Launch the same server entry clients get and run the MCP probe against it."""
-    server = allbrain_server(repo, project, agent, db_path or db_for(agent, False))
+    server = allbrain_server(repo, project, agent, db_path or db_for(agent, False), portable=portable)
     command = [*_probe_python(repo), "-m", "allbrain.install.probe", json.dumps(server)]
     result = subprocess.run(command, check=False)
     if result.returncode:
@@ -436,6 +457,9 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--db-path and --isolate cannot be combined")
     repo = package_repo_root()
     project = (args.project or repo).resolve()
+    # Default to portable (relative) paths when installing into the repo itself,
+    # so checked-in configs stay machine-independent.
+    portable = bool(getattr(args, "portable", False)) or (project == repo)
     flags = [client for client in CLIENTS if getattr(args, f"select_{client.replace('-', '_')}")]
     selected = list(dict.fromkeys([*args.clients, *flags]))
     if args.all or not selected:
@@ -443,19 +467,38 @@ def main(argv: list[str] | None = None) -> None:
     if shutil.which("uv") is None:
         raise SystemExit("uv was not found on PATH: https://docs.astral.sh/uv/")
     explicit_db = Path(os.path.abspath(args.db_path.expanduser())) if args.db_path else None
-    shared_db = None if args.isolate else (explicit_db or db_for("", False))
-    print(f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n  Shared DB: {shared_db or False}")
+    if args.isolate:
+        shared_db = None
+    elif explicit_db is not None:
+        shared_db = explicit_db
+    elif project == repo:
+        shared_db = (project / ".allbrain.db").resolve()
+    else:
+        shared_db = db_for("", False)
+    print(
+        f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n"
+        f"  Shared DB: {shared_db or False}\n  Portable: {portable}"
+    )
     if shared_db is not None:
         _warn_split_databases(project, shared_db, selected)
     for name in selected:
         print(f"[{name}]")
-        install_client(name, repo, project, args.isolate, args.dry_run, force=args.force, db_path=shared_db)
+        install_client(
+            name,
+            repo,
+            project,
+            args.isolate,
+            args.dry_run,
+            force=args.force,
+            db_path=shared_db,
+            portable=portable,
+        )
     if args.verify and not args.dry_run:
         if shared_db is None:
             for name in selected:
-                verify(repo, project, db_path=db_for(client_agent(name), True))
+                verify(repo, project, db_path=db_for(client_agent(name), True), portable=portable)
         else:
-            verify(repo, project, db_path=shared_db)
+            verify(repo, project, db_path=shared_db, portable=portable)
     print("Done. Restart open clients and approve the AllBrain server when prompted.")
 
 
