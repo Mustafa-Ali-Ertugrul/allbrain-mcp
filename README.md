@@ -38,6 +38,41 @@ AllBrain gives every agent a shared workbench. Each tool call is recorded in an 
 - **Deterministic replay** — rebuild project state from raw events
 - **53 tools** in full profile across 18 domain modules (start with 3, enable more as needed)
 
+## Why AllBrain (differentiators)
+
+Most agent-memory tools give you a vector store plus a few MCP tools. AllBrain is built differently on five axes:
+
+| Differentiator | What it means | Why it matters |
+|---|---|---|
+| **Event-sourced architecture** | Append-only event log with stable UUIDv7 ordering; state rebuilt by replay, never mutated | You get deterministic replay and an audit trail no competitor has |
+| **Conflict detection between agents** | Automatically surfaces when two agents overwrite the same state | Prevents silent data loss in multi-agent teams |
+| **Decision pipelines** | Counterfactual, scenario, foresight, meta-reasoning tools built in | Not just memory — actual reasoning about what to do next |
+| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 53 (`full`) | No tool sprawl; enable only what you need |
+| **Zero external dependencies** | Single SQLite file, no vector DB, no graph DB, no cloud | Works offline, instant setup, no infra to manage |
+
+**Local-first by design.** No hosted service, no account, no API keys. Your data stays in `~/.allbrain/allbrain.db` (or a project-local `.allbrain.db`). Competitors require cloud accounts, vector stores, or graph databases; AllBrain requires none.
+
+## AllBrain vs the market
+
+| Capability | AllBrain | Mem0 | Zep/Graphiti | Letta | Cognee |
+|---|---|---|---|---|---|
+| Event sourcing (append-only) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Deterministic replay | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Conflict detection between agents | ✅ | ❌ | ⚠️ | ⚠️ | ❌ |
+| Decision pipelines | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Knowledge graph | ❌ | ⚠️ Pro | ✅ | ❌ | ✅ |
+| Vector/semantic search | ⚠️ `build_memory` | ✅ | ✅ | ⚠️ Cloud | ✅ |
+| Temporal validity | ❌ | ⚠️ Create-ts only | ✅ | ❌ | ❌ |
+| Local-first (no cloud) | ✅ | ⚠️ Self-host | ⚠️ Graphiti only | ✅ | ✅ |
+| Zero external deps | ✅ | ❌ | ❌ | ❌ | ✅ |
+| MCP tools (first-party) | 53 | 11 | 13 | 6 | ~10 |
+| Client support breadth | 11 clients | 4+ | Limited | Limited | Claude/Cursor/Codex |
+| Tool profiles | 6 | 1 | 1 | 1 | 1 |
+| Hosted offering | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Price | Free (MIT) | Free + $19/mo | Free + $125/mo | Free + $20/mo | Free + $1/1M tok |
+
+**Best fit:** developer teams running multiple AI coding agents (Claude Code, Cursor, Codex, OpenCode, etc.) locally who need shared state, conflict detection, and audit trails — without cloud or vector DB setup.
+
 ## 30-second demo
 
 ```shell
