@@ -369,7 +369,7 @@ def repair_history(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="Shared SQLite database.")] = None,
     source_db: Annotated[
         list[Path] | None,
-        typer.Option("--source-db", help="Agent database to merge; repeat for multiple files."),
+        typer.Option("--source-db", help="Agent DB to merge (repeatable). Default: .allbrain-*.db in target dir."),
     ] = None,
     apply: Annotated[bool, typer.Option("--apply", help="Apply changes; default is dry-run.")] = False,
 ) -> None:
