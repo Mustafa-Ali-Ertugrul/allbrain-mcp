@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, SemanticMemory
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem
 from allbrain.server.tools.events import save_event_impl
@@ -26,6 +28,10 @@ def _coverage(item: dict[str, object]) -> float:
     coverage = item["match_coverage"]
     assert isinstance(coverage, (int, float))
     return float(coverage)
+
+
+def _workflow_item(context, task_id: str) -> MemoryItem:
+    return next(item for item in _build(context) if item.id == f"workflow:{task_id}")
 
 
 def test_workflow_memory_keeps_root_cause_solution_and_verification(tmp_path: Path) -> None:
@@ -58,6 +64,318 @@ def test_workflow_memory_keeps_root_cause_solution_and_verification(tmp_path: Pa
     assert "cp1254" in top["content"]
     assert "utf-8-sig" in top["content"]
     assert "pytest" in top["content"]
+
+
+def test_workflow_memory_indexes_open_issues(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_open", "goal": "Fix parser edge cases"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={
+            "task_id": "task_open",
+            "summary": "partial parser fix",
+            "open_issues": ["Windows fallback untested", "Docs missing"],
+        },
+        agent_id="codex",
+    ).ok
+
+    item = _workflow_item(context, "task_open")
+
+    assert "open_issues=Windows fallback untested | Docs missing" in item.content
+
+
+def test_workflow_memory_indexes_latest_task_updated_done(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_progress", "goal": "Fix parser"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_updated",
+        payload={"task_id": "task_progress", "done": "parser fixed"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_updated",
+        payload={"task_id": "task_progress", "done": "tests added"},
+        agent_id="codex",
+    ).ok
+
+    item = _workflow_item(context, "task_progress")
+
+    assert "done=tests added" in item.content
+    assert "parser fixed" not in item.content
+
+
+@pytest.mark.parametrize("event_type", ["task_started", "task_requeued", "agent_execution_started"])
+def test_workflow_memory_drops_stale_done_after_new_attempt(tmp_path: Path, event_type: str) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_retry", "goal": "Fix parser"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_updated",
+        payload={"task_id": "task_retry", "done": "first attempt"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type=event_type,
+        payload={"task_id": "task_retry"},
+        agent_id="codex",
+    ).ok
+
+    item = _workflow_item(context, "task_retry")
+
+    assert "first attempt" not in item.content
+
+
+def test_done_does_not_leak_across_sessions(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert context.active_session is not None
+    first_session_id = context.active_session.id
+    second_session = context.repository.create_session(Path(context.project_path), "opencode")
+    second_session_id = second_session.id
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_reuse", "goal": "Fix parser"},
+        session_id=first_session_id,
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_updated",
+        payload={"task_id": "task_reuse", "done": "first session progress"},
+        session_id=first_session_id,
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_reuse", "summary": "first session done"},
+        session_id=first_session_id,
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_reuse", "summary": "second session done"},
+        session_id=second_session_id,
+        agent_id="opencode",
+    ).ok
+
+    item = _workflow_item(context, "task_reuse")
+
+    assert "first session progress" not in item.content
+    assert "second session done" in item.content
+
+
+@pytest.mark.parametrize(
+    "boundary", ["task_created", "task_assigned", "task_started", "task_requeued", "agent_execution_started"]
+)
+def test_done_resets_across_interleaved_sessions(tmp_path: Path, boundary: str) -> None:
+    context = make_context(tmp_path)
+    assert context.active_session is not None
+    first_session_id = context.active_session.id
+    second_session = context.repository.create_session(context.project_path, "opencode")
+    for event_type, payload, session_id in [
+        ("task_created", {"task_id": "task_interleaved", "goal": "Fix parser"}, first_session_id),
+        ("task_updated", {"task_id": "task_interleaved", "done": "obsolete first attempt"}, first_session_id),
+        (boundary, {"task_id": "task_interleaved"}, second_session.id),
+        ("task_completed", {"task_id": "task_interleaved", "summary": "second attempt finished"}, first_session_id),
+    ]:
+        assert save_event_impl(context, type=event_type, payload=payload, session_id=session_id).ok
+
+    item = _workflow_item(context, "task_interleaved")
+
+    assert "obsolete first attempt" not in item.content
+    assert item.tags["has_done"] == "false"
+    assert "summary=second attempt finished" in item.content
+
+
+def test_workflow_memory_indexes_string_open_issues(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_open_string", "goal": "Fix parser"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_open_string", "open_issues": "single issue"},
+        agent_id="codex",
+    ).ok
+
+    item = _workflow_item(context, "task_open_string")
+
+    assert "open_issues=single issue" in item.content
+
+
+def test_workflow_memory_skips_non_string_open_issues(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_open_mixed", "goal": "Fix parser"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_open_mixed", "open_issues": [None, "real issue", 3, {"k": "v"}]},
+        agent_id="codex",
+    ).ok
+
+    item = _workflow_item(context, "task_open_mixed")
+
+    assert "open_issues=real issue" in item.content
+    assert "open_issues=None" not in item.content
+    assert "open_issues=real issue | 3" not in item.content
+
+
+def test_retrieve_memory_reports_missing_outcome_fields(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_login", "goal": "Fix login redirect"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_login", "summary": "fixed redirect"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="login redirect", top_k=3)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hints = result.data["outcome_hints"]
+    assert isinstance(hints, list)
+    assert all(hint["id"].startswith("workflow:") for hint in hints)
+    assert hints[0]["id"] == "workflow:task_login"
+    assert hints[0]["missing_fields"] == ["root_cause", "solution", "verification"]
+
+
+def test_retrieve_memory_omits_outcome_hints_when_outcome_is_complete(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_login", "goal": "Fix login redirect"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={
+            "task_id": "task_login",
+            "root_cause": "redirect loop",
+            "solution": "clear stale cookie",
+            "verification": "pytest tests/test_login.py passed",
+        },
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="login redirect", top_k=3)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert "outcome_hints" not in result.data
+
+
+def test_outcome_hints_use_structured_fields_not_free_text(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_parser", "goal": "Fix parser"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={
+            "task_id": "task_parser",
+            "summary": "fixed parser",
+            "open_issues": ["verification= pending"],
+        },
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="parser fix", top_k=3)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hints = result.data["outcome_hints"]
+    assert hints[0]["missing_fields"] == ["root_cause", "solution", "verification"]
+
+
+def test_outcome_hints_cap_at_three_workflows(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for index in range(4):
+        task_id = f"task_hint_{index}"
+        assert save_event_impl(
+            context,
+            type="task_created",
+            payload={"task_id": task_id, "goal": "shared memory query"},
+            agent_id="codex",
+        ).ok
+        assert save_event_impl(
+            context,
+            type="task_completed",
+            payload={"task_id": task_id, "summary": "shared memory query result"},
+            agent_id="codex",
+        ).ok
+
+    result = retrieve_memory_impl(context, query="shared memory query", top_k=10)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hints = result.data["outcome_hints"]
+    assert len(hints) == 3
+    assert all(hint["id"].startswith("workflow:") for hint in hints)
+
+
+def test_outcome_hints_ignore_session_items(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert context.active_session is not None
+    assert save_event_impl(
+        context,
+        type="session_summary",
+        payload={
+            "session_id": context.active_session.id,
+            "goals": ["shared memory query"],
+            "status": "complete",
+            "agent": "codex",
+        },
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="shared memory query", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert "outcome_hints" not in result.data
 
 
 def test_duplicate_session_summaries_collapse_to_latest(tmp_path: Path) -> None:

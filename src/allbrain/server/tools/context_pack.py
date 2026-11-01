@@ -182,7 +182,9 @@ def register_tools(mcp, context: BrainContext) -> None:
         """Build a compact multi-source context pack for agent work.
 
         Combines slim project resume, recent sessions, memory hits, and recent
-        events into one payload so agents avoid multi-tool megablobs.
+        events into one payload so agents avoid multi-tool megablobs. Memory hits
+        are the ``retrieve_memory`` payload, so ``outcome_hints`` can appear under
+        the pack's ``memory`` object.
 
         Args:
             task_id: Optional task to focus memory/query on.

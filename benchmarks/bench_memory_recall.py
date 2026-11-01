@@ -63,8 +63,6 @@ NEGATIVE_CASES = [
     "!!!",
 ]
 
-OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result")
-
 
 def _readonly_uri(path: Path) -> str:
     return f"{path.resolve().as_uri()}?mode=ro"
@@ -151,6 +149,9 @@ def run_suite(
     project_paths: dict[int, str],
     default_project_path: str,
 ) -> dict[str, Any]:
+    from allbrain.domains.memory.memory.memory_builder import _OUTCOME_FIELDS
+
+    signal_fields = tuple(field for field in _OUTCOME_FIELDS if field != "open_issues")
     case_results: list[dict[str, Any]] = []
     latencies: list[float] = []
     for project_id, task_id, query in cases:
@@ -176,6 +177,7 @@ def run_suite(
                 "latency_ms": round(first_latency, 3),
                 "response_bytes": serialized_size(first_result.data),
                 "response_bytes_without_embeddings": serialized_size(strip_embeddings(first_result.data)),
+                "outcome_hints": first_result.data.get("outcome_hints", []),
             }
         )
 
@@ -202,14 +204,18 @@ def run_suite(
     for case in case_results:
         path = case["project_path"]
         item = index_by_path[path]["items_by_id"].get(case["expected_id"])
-        content = item.content if item else ""
+        tags = item.tags if item else {}
+        outcome_fields = [field for field in tags.get("outcome_fields", "").split(",") if field]
+        present_signal_fields = [field for field in signal_fields if field in outcome_fields]
         outcome_coverage.append(
             {
                 "project_path": path,
                 "id": case["expected_id"],
                 "indexed": item is not None,
-                "outcome_fields": [field for field in OUTCOME_FIELDS if f"{field}=" in content],
-                "has_open_issues": "open_issues=" in content,
+                "outcome_fields": outcome_fields,
+                "signal_fields": present_signal_fields,
+                "has_open_issues": "open_issues" in outcome_fields,
+                "has_done": tags.get("has_done") == "true",
             }
         )
 
@@ -241,14 +247,17 @@ def run_suite(
             "mean_response_bytes": round(statistics.mean(case["response_bytes"] for case in case_results), 1),
             "embedding_share_of_response_bytes": round(1 - without_embeddings / total_bytes, 4) if total_bytes else 0,
             "expected_items_indexed": sum(case["indexed"] for case in outcome_coverage),
-            "expected_items_with_any_outcome": sum(bool(case["outcome_fields"]) for case in outcome_coverage),
-            "expected_items_with_summary": sum("summary" in case["outcome_fields"] for case in outcome_coverage),
-            "expected_items_with_solution": sum("solution" in case["outcome_fields"] for case in outcome_coverage),
+            "expected_items_with_any_outcome": sum(bool(case["signal_fields"]) for case in outcome_coverage),
+            "expected_items_with_summary": sum("summary" in case["signal_fields"] for case in outcome_coverage),
+            "expected_items_with_solution": sum("solution" in case["signal_fields"] for case in outcome_coverage),
             "expected_items_with_verification": sum(
-                "verification" in case["outcome_fields"] for case in outcome_coverage
+                "verification" in case["signal_fields"] for case in outcome_coverage
             ),
             "expected_items_with_open_issues": sum(case["has_open_issues"] for case in outcome_coverage),
-            "expected_items_without_outcome": sum(not case["outcome_fields"] for case in outcome_coverage),
+            "expected_items_with_done": sum(case["has_done"] for case in outcome_coverage),
+            "expected_items_without_outcome": sum(not case["signal_fields"] for case in outcome_coverage),
+            "cases_with_outcome_hints": sum(bool(case["outcome_hints"]) for case in case_results),
+            "total_outcome_hints": sum(len(case["outcome_hints"]) for case in case_results),
         },
         "index": {
             "visible_events": sum(len(index["events"]) for index in index_by_path.values()),
@@ -289,6 +298,7 @@ def run_all_projects_suite(context: Any, cases: list[tuple[str, str]]) -> dict[s
                 "duplicate_returned_ids": sorted(item for item, count in Counter(ids).items() if count > 1),
                 "latency_ms": round(first_latency, 3),
                 "response_bytes": serialized_size(first_result.data),
+                "outcome_hints": first_result.data.get("outcome_hints", []),
             }
         )
     reciprocal_ranks = [1 / case["rank"] for case in case_results if case["rank"] is not None]
@@ -304,6 +314,8 @@ def run_all_projects_suite(context: Any, cases: list[tuple[str, str]]) -> dict[s
             "latency_p95_ms": percentile(latencies, 0.95),
             "latency_sample_count": len(latencies),
             "mean_response_bytes": round(statistics.mean(case["response_bytes"] for case in case_results), 1),
+            "cases_with_outcome_hints": sum(bool(case["outcome_hints"]) for case in case_results),
+            "total_outcome_hints": sum(len(case["outcome_hints"]) for case in case_results),
         },
     }
 
@@ -443,6 +455,9 @@ def main() -> int:
             "The secondary suite comes from three projects with different sizes and is not a causal control; "
             "both suites use the same ranking code.",
             "The all-projects suite has one case and does not namespace item ids by project.",
+            "Outcome hints are measured on historical workflows; the primary suite has no workflow with a done note, "
+            "and synthetic positive-control and cross-session reuse cases are covered by tests rather than this "
+            "historical benchmark.",
             "No live PostgreSQL backend was exercised; the benchmark runs on SQLite only.",
         ],
     }
@@ -474,6 +489,8 @@ def all_projects_summary(suite: dict[str, Any]) -> dict[str, Any]:
         "latency_p95_ms": metrics["latency_p95_ms"],
         "latency_sample_count": metrics["latency_sample_count"],
         "mean_response_bytes": metrics["mean_response_bytes"],
+        "cases_with_outcome_hints": metrics["cases_with_outcome_hints"],
+        "total_outcome_hints": metrics["total_outcome_hints"],
     }
 
 
@@ -493,6 +510,9 @@ def primary_summary(suite: dict[str, Any]) -> dict[str, Any]:
         "expected_items_with_any_outcome": metrics["expected_items_with_any_outcome"],
         "expected_items_with_summary": metrics["expected_items_with_summary"],
         "expected_items_with_open_issues": metrics["expected_items_with_open_issues"],
+        "expected_items_with_done": metrics["expected_items_with_done"],
+        "cases_with_outcome_hints": metrics["cases_with_outcome_hints"],
+        "total_outcome_hints": metrics["total_outcome_hints"],
     }
 
 

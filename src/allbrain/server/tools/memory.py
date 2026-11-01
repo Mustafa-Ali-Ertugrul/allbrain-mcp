@@ -60,10 +60,14 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         )
         items = MemoryBuilder().build(events)
     retriever = MemoryRetriever(items)
-    result = {
-        "similar_workflows": retriever.retrieve_similar_workflows(query, top_k=top_k),
+    workflows = retriever.retrieve_similar_workflows(query, top_k=top_k)
+    result: dict[str, object] = {
+        "similar_workflows": workflows,
         "failure_patterns": retriever.retrieve_failure_patterns(query, top_k=top_k),
     }
+    hints = _outcome_hints(workflows)
+    if hints:
+        result["outcome_hints"] = hints
     tool_args: dict[str, Any] = {"query": query, "limit": limit, "top_k": top_k}
     if all_projects:
         tool_args["all_projects"] = True
@@ -74,6 +78,29 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         session_id=bound_session_id,
     )
     return ToolResult(ok=True, data=result)
+
+
+_OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
+
+
+def _outcome_hints(workflows: list[dict[str, object]]) -> list[dict[str, object]]:
+    hints: list[dict[str, object]] = []
+    for item in workflows:
+        tags = item.get("tags")
+        if not isinstance(tags, dict) or tags.get("kind") != "workflow":
+            continue
+        fields = tags.get("outcome_fields")
+        present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
+        missing = [field for field in _OUTCOME_HINT_FIELDS if field not in present]
+        if missing:
+            hint: dict[str, object] = {"id": str(item.get("id")), "missing_fields": missing}
+            project = tags.get("project")
+            if isinstance(project, str) and project:
+                hint["project"] = project
+            hints.append(hint)
+        if len(hints) == 3:
+            break
+    return hints
 
 
 def _memory_items_across_projects(context: BrainContext, limit: int) -> list[MemoryItem]:
@@ -143,7 +170,11 @@ def register_tools(mcp, context: BrainContext) -> None:
             similarity; ``score`` remains the cosine similarity and is not the
             sort key. ``failure_patterns`` remains similarity-ordered. Session
             file/tool inventories are eligibility-only, so a file-only query can
-            return a session with ``match_coverage`` 0.
+            return a session with ``match_coverage`` 0. When a matching workflow
+            lacks ``root_cause``, ``solution``, or ``verification``, the response
+            also carries ``outcome_hints`` with the workflow id and missing fields
+            (at most three workflows); ``all_projects`` hints also carry the
+            project path.
         """
         result = retrieve_memory_impl(context, query=query, limit=limit, top_k=top_k, all_projects=all_projects)
         return result.model_dump(mode="json")

@@ -23,10 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Duplicate session summaries in recall:** session memory kept every `stale` → `closed` summary pair for the same session. Recall now indexes only the latest summary per session id, so duplicate hits and wasted result slots are removed.
 - **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
 - **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
+- **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
 
 ### Changed
 - `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.
-- README documents the recall workflow (`get_context_pack` → targeted `retrieve_memory`) and the outcome fields to record at task completion.
+- README documents the recall workflow (`get_context_pack` → targeted `retrieve_memory`), the outcome fields to record at task completion, and the `outcome_hints` response.
 
 ## [1.1.1] - 2026-09-24
 

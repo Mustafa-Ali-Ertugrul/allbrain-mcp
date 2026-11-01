@@ -169,9 +169,10 @@ get_context_pack(query="csv parser encoding", window_hours=168)
 ```
 
 The pack combines project resume, recent sessions, memory hits, and recent
-events. Call `retrieve_memory` separately only when the pack is not enough;
-`build_memory` is not a prerequisite because retrieval builds the index on
-demand. Use `list_events` with type, session, or date filters as evidence, not
+events. Memory hits are the `retrieve_memory` payload, so `outcome_hints` can
+appear under the pack's `memory` object. Call `retrieve_memory` separately only
+when the pack is not enough; `build_memory` is not a prerequisite because
+retrieval builds the index on demand. Use `list_events` with type, session, or date filters as evidence, not
 as a general history scan.
 
 When a task finishes, record what future work needs:
@@ -184,18 +185,25 @@ save_event(
         "root_cause": "cp1254 decoding raised UnicodeDecodeError",
         "solution": "decode utf-8-sig with cp1254 fallback",
         "verification": "pytest tests/test_csv.py passed",
+        "open_issues": ["Windows-only fallback remains untested"],
     },
 )
 ```
 
-These outcome fields, task goals, and session summaries are what
-`retrieve_memory` can find later. Recall indexes only the latest summary per
-session, ranks fuller query coverage first, and prefers a workflow over a goal
-or session when coverage is equal. Session file and tool inventories stay in
-the displayed content but do not count toward `match_coverage`; a file-only
-query can still return the session with `match_coverage=0`. `score` remains the
-cosine similarity and is not the sort key, so read the list order rather than
-sorting by `score`.
+These outcome fields, the latest `task_updated.done` progress note from the
+current attempt, task goals, and session summaries are what `retrieve_memory`
+can find later. `open_issues` is read from the closing outcome event
+(`task_completed`, `task_failed`, or an agent execution outcome), not from
+`task_updated`. If a matching workflow lacks `root_cause`, `solution`, or
+`verification`, the response includes `outcome_hints` with the workflow id and
+missing fields (at most three workflows; `all_projects` hints also carry
+`project`). Recall indexes only the latest summary per session, ranks fuller
+query coverage first, and prefers a workflow over a goal or session when
+coverage is equal. Session file and tool inventories stay in the displayed
+content but do not count toward `match_coverage`; a file-only query can still
+return the session with `match_coverage=0`. `score` remains the cosine
+similarity and is not the sort key, so read the list order rather than sorting
+by `score`.
 
 Recall requires at least one shared normalized word; it does not expand
 synonyms or translate queries. The event limit selects the latest visible

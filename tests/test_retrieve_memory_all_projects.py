@@ -34,6 +34,31 @@ def test_retrieve_memory_all_projects_finds_other_project_work(tmp_path: Path) -
     assert hit["tags"]["project"] == canonicalize_project_path(other_root)
 
 
+def test_all_projects_outcome_hints_include_project(tmp_path: Path) -> None:
+    ctx_a = make_context(tmp_path)
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    ctx_b = make_context_from_repo(ctx_a.repository, other_root, agent="claude-code")
+    saved = save_event_impl(
+        ctx_b,
+        type="task_completed",
+        payload={
+            "task_id": "other:hint",
+            "goal": "other: fix windows encoding mojibake",
+            "summary": "fixed",
+        },
+    )
+    assert saved.ok
+
+    result = retrieve_memory_impl(ctx_a, query=QUERY, top_k=5, all_projects=True)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hints = result.data["outcome_hints"]
+    hint = next(item for item in hints if item["id"] == "workflow:other:hint")
+    assert hint["project"] == canonicalize_project_path(other_root)
+
+
 def test_repeated_task_ids_do_not_merge_across_projects(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     other_root = tmp_path / "other"

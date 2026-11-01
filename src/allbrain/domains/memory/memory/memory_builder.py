@@ -22,8 +22,10 @@ class MemoryBuilder:
                 events_by_task[task_id].append(event)
 
         for task_id, task_events in sorted(events_by_task.items()):
-            summary = self._task_summary(task_id, task_events)
             outcome_event = self._outcome_event(task_events)
+            done = self._latest_done(task_events, task_events[-1].session_id)
+            outcome, outcome_fields = self._outcome(outcome_event)
+            summary = self._task_summary(task_id, task_events, done=done, outcome=outcome)
             items.append(
                 semantic.make_item(
                     id=f"workflow:{task_id}",
@@ -33,6 +35,8 @@ class MemoryBuilder:
                         "task_id": task_id,
                         "status": self._status(task_events),
                         "agent": self._last_agent(task_events) or "unknown",
+                        "has_done": "true" if done else "false",
+                        "outcome_fields": ",".join(outcome_fields),
                         **({"outcome_event_id": outcome_event.id} if outcome_event else {}),
                     },
                     timestamp=task_events[-1].created_at,
@@ -100,14 +104,15 @@ class MemoryBuilder:
             )
         return items
 
-    def _task_summary(self, task_id: str, events: list[EventRead]) -> str:
+    def _task_summary(self, task_id: str, events: list[EventRead], *, done: str | None, outcome: str) -> str:
         goal = next((event.payload.get("goal") for event in events if event.payload.get("goal")), task_id)
         status = self._status(events)
         agents = ", ".join(dict.fromkeys(agent for event in events if (agent := _agent(event))))
         outcome_event = self._outcome_event(events)
         failure = self._failure_reason([outcome_event]) if outcome_event and status == "failed" else None
-        outcome = self._outcome(events)
         summary = f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
+        if done:
+            summary = f"{summary}; done={done}"
         return f"{summary}; {outcome}" if outcome else summary
 
     def _outcome_event(self, events: list[EventRead]) -> EventRead | None:
@@ -118,15 +123,30 @@ class MemoryBuilder:
                 return None
         return None
 
-    def _outcome(self, events: list[EventRead]) -> str:
-        event = self._outcome_event(events)
+    def _latest_done(self, events: list[EventRead], session_id: int | None) -> str | None:
+        """Return the latest done note from the current attempt's session."""
+        for event in reversed(events):
+            if event.type in _ATTEMPT_START_EVENTS:
+                return None
+            if session_id is not None and event.session_id != session_id:
+                continue
+            if event.type == EventType.TASK_UPDATED.value:
+                done = event.payload.get("done")
+                if isinstance(done, str) and done.strip():
+                    return done[:400].strip()
+        return None
+
+    def _outcome(self, event: EventRead | None) -> tuple[str, list[str]]:
         if event is None:
-            return ""
-        return "; ".join(
-            f"{key}={value.strip()[:400]}"
-            for key in _OUTCOME_FIELDS
-            if isinstance(value := event.payload.get(key), str) and value.strip()
-        )
+            return "", []
+        parts: list[str] = []
+        fields: list[str] = []
+        for key in _OUTCOME_FIELDS:
+            formatted = _format_outcome_value(event.payload.get(key))
+            if formatted is not None:
+                parts.append(f"{key}={formatted}")
+                fields.append(key)
+        return "; ".join(parts), fields
 
     def _status(self, events: list[EventRead]) -> str:
         for event in reversed(events):
@@ -382,7 +402,24 @@ _OUTCOME_EVENT_TYPES = {
     EventType.AGENT_EXECUTION_COMPLETED.value,
     EventType.AGENT_EXECUTION_FAILED.value,
 }
-_OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result")
+_ATTEMPT_START_EVENTS = {
+    EventType.TASK_CREATED.value,
+    EventType.TASK_ASSIGNED.value,
+    EventType.TASK_STARTED.value,
+    EventType.TASK_REQUEUED.value,
+    EventType.AGENT_EXECUTION_STARTED.value,
+}
+_OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result", "open_issues")
+
+
+def _format_outcome_value(value: object) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+    elif isinstance(value, (list, tuple)):
+        text = " | ".join(item.strip() for item in value if isinstance(item, str) and item.strip())
+    else:
+        return None
+    return text[:400] if text else None
 
 
 def _agent(event: EventRead) -> str | None:
