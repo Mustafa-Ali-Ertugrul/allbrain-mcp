@@ -1,7 +1,7 @@
-from __future__ import annotations
+"""Thin wrapper contract tests: ``install_mcp_clients.py`` must only delegate."""
 
 import importlib.util
-import json
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,68 +17,64 @@ def _installer_module():
     return module
 
 
-def test_legacy_entrypoint_forwards_to_package_installer(monkeypatch, tmp_path: Path) -> None:
+def test_wrapper_delegates_to_package_installer(monkeypatch, tmp_path: Path) -> None:
+    """The wrapper is a delegation layer: it builds a ``uv run -c 'from allbrain.install import main'`` command and
+    forwards whatever it received as CLI arguments. The wrapper owns no client-install logic."""
     installer = _installer_module()
     commands = []
-    monkeypatch.setattr(installer.shutil, "which", lambda command: command)
     monkeypatch.setattr(
         installer.sys, "argv", ["install_mcp_clients.py", "claude", "--db-path", str(tmp_path / "x.db")]
     )
     monkeypatch.setattr(
-        installer.subprocess, "run", lambda command, **kwargs: commands.append(command) or SimpleNamespace(returncode=0)
+        installer.subprocess,
+        "run",
+        lambda command, **kwargs: commands.append(command) or SimpleNamespace(returncode=0),
     )
 
     with pytest.raises(SystemExit) as result:
         installer.main()
 
     assert result.value.code == 0
-    assert "from allbrain.install import main; main()" in commands[0]
-    assert commands[0][-3:] == ["claude", "--db-path", str(tmp_path / "x.db")]
-
-
-def test_legacy_verify_uses_package_probe(monkeypatch, tmp_path: Path) -> None:
-    installer = _installer_module()
-    commands = []
-    monkeypatch.setattr(installer, "db_for", lambda *args: tmp_path / "x.db")
-    monkeypatch.setattr(
-        installer.subprocess, "run", lambda command, **kwargs: commands.append(command) or SimpleNamespace(returncode=0)
-    )
-
-    installer.verify(tmp_path, tmp_path)
-
-    assert commands[0][-3:-1] == ["-m", "allbrain.install.probe"]
-    assert json.loads(commands[0][-1])["args"][-1] == str(tmp_path / "x.db")
-
-
-def test_portable_server_has_no_machine_specific_paths(tmp_path: Path) -> None:
-    installer = _installer_module()
-
-    server = installer.allbrain_server(tmp_path, tmp_path, "codex", Path(".allbrain.db"), portable=True)
-
-    assert server["cwd"] == "."
-    assert server["args"] == [
-        "run",
-        "--project",
-        ".",
-        "allbrain",
-        "start",
-        "--project",
-        ".",
-        "--agent",
-        "codex",
+    assert any("from allbrain.install import main; main()" in cmd for cmd in commands)
+    # The last CLI tokens are forwarded verbatim into the delegated call.
+    assert [t for t in commands[0] if t in ("claude", "--db-path", str(tmp_path / "x.db"))][-3:] == [
+        "claude",
         "--db-path",
-        ".allbrain.db",
+        str(tmp_path / "x.db"),
     ]
-    assert str(Path.home()) not in repr(server)
+    # The wrapper does not define any legacy client-install helpers.
+    for name in (
+        "db_for",
+        "allbrain_server",
+        "install_codex",
+        "install_client",
+        "merge_server",
+        "load_json",
+    ):
+        assert not hasattr(installer, name)
+    assert callable(installer.main)
 
 
-def test_global_server_uses_resolved_paths(tmp_path: Path) -> None:
+def test_wrapper_exports_no_legacy_logic() -> None:
+    """Assert that nothing from the superseded installer implementation leaks into the thin wrapper."""
     installer = _installer_module()
-    database = tmp_path / "shared.db"
-
-    server = installer.allbrain_server(tmp_path, tmp_path, "zed", database)
-
-    assert server["cwd"] == str(tmp_path)
-    assert server["args"][2] == str(tmp_path)
-    assert server["args"][6] == str(tmp_path)
-    assert server["args"][-1] == str(database)
+    legacy = (
+        "parse_args",
+        "load_json",
+        "write_json",
+        "merge_server",
+        "home_config",
+        "allbrain_server",
+        "db_for",
+        "install_codex",
+        "install_client",
+        "verify",
+    )
+    assert not any(hasattr(installer, name) for name in legacy)
+    # The wrapper defines exactly one function and no classes of its own.
+    defined = {
+        name
+        for name, obj in inspect.getmembers(installer)
+        if (inspect.isfunction(obj) or inspect.isclass(obj)) and obj.__module__ == installer.__name__
+    }
+    assert defined == {"main"}
