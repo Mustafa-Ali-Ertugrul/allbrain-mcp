@@ -230,6 +230,7 @@ class BrainRepository:
         until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        order: str = "asc",
     ) -> tuple[list[EventRead], bool]:
         return self.events.list_events_paginated(
             project_path=project_path,
@@ -241,6 +242,7 @@ class BrainRepository:
             until=until,
             cursor=cursor,
             limit=limit,
+            order=order,
         )
 
     def summarize_events(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func, update
 from sqlalchemy.engine import Engine
@@ -412,6 +412,7 @@ class EventRepository:
         until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[EventRead], bool]:
         """Return a forward page of events plus a ``has_more`` flag.
 
@@ -420,6 +421,8 @@ class EventRepository:
         cursor (by stream position) are returned. ``has_more`` is ``True`` when
         additional events exist beyond the returned page.
         """
+        if order not in ("asc", "desc"):
+            raise UserInputError("order must be asc or desc")
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return [], False
@@ -444,9 +447,18 @@ class EventRepository:
                     event_cursor=cursor,
                     cursor_name="cursor",
                 )
-                statement = statement.where(col(Event.stream_position) > cursor_position)
+                statement = statement.where(
+                    col(Event.stream_position) < cursor_position
+                    if order == "desc"
+                    else col(Event.stream_position) > cursor_position
+                )
             # Fetch one extra row to detect whether more pages exist.
-            statement = statement.order_by(col(Event.stream_position), col(Event.id)).limit(limit + 1)
+            ordering = (
+                (col(Event.stream_position).desc(), col(Event.id).desc())
+                if order == "desc"
+                else (col(Event.stream_position), col(Event.id))
+            )
+            statement = statement.order_by(*ordering).limit(limit + 1)
             rows = db.exec(statement).all()
             has_more = len(rows) > limit
             page = rows[:limit]
