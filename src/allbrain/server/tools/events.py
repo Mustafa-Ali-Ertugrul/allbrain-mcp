@@ -114,19 +114,11 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ListEventsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
 
-    # §1 Security: when include_quarantined=False (default), we need to
-    # know which events have been promoted so we can still show them.
-    # Use the BrainContext cache to avoid re-fetching quarantine_lifted
-    # events on every list_events call.
-    promoted_ids: set[str] | None = context.get_or_compute_promoted_ids()
-    if not data.include_quarantined and promoted_ids is None:
-        all_raw = context.repository.list_events(
-            project_path=context.project_path,
-            type="quarantine_lifted",
-            limit=10000,
-        )
-        promoted_ids = {e.caused_by for e in all_raw if e.caused_by}
-        context.set_promoted_ids(promoted_ids)
+    promoted_ids = (
+        context.repository.get_promoted_event_ids(project_path=context.project_path)
+        if not data.include_quarantined
+        else None
+    )
 
     if data.summary:
         if not data.include_quarantined and promoted_ids is not None:
@@ -187,9 +179,9 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             cursor=data.cursor,  # None for the backward-compatible default path
             limit=data.limit,
         )
+        next_cursor = events[-1].id if (has_more and events) else None
         if not data.include_quarantined and promoted_ids is not None:
             events = [e for e in events if not e.quarantined or e.id in promoted_ids]
-        next_cursor = events[-1].id if (has_more and events) else None
         page = ListEventsPage(
             events=events,
             next_cursor=next_cursor,
@@ -347,12 +339,7 @@ def _register_review_quarantined(mcp, context: BrainContext) -> None:
             project_path=context.project_path,
             limit=limit * 5,
         )
-        promoted_events = context.repository.list_events(
-            project_path=context.project_path,
-            type="quarantine_lifted",
-            limit=10000,
-        )
-        promoted_ids = {e.caused_by for e in promoted_events if e.caused_by}
+        promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
         quarantined = [e for e in events if getattr(e, "quarantined", False)]
         for e in quarantined:
             e.quarantined = e.id not in promoted_ids

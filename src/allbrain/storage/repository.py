@@ -58,6 +58,9 @@ class BrainRepository:
     def get_project_by_path(self, project_path: str | Path | None) -> Project | None:
         return self.projects.get_project_by_path(project_path)
 
+    def list_project_paths(self) -> list[str]:
+        return self.projects.list_project_paths()
+
     def count_snapshots(self, *, project_path: str | Path | None) -> int:
         return self.projects.count_snapshots(project_path=project_path)
 
@@ -195,6 +198,24 @@ class BrainRepository:
             since=since,
             until=until,
             limit=limit,
+        )
+
+    def get_promoted_event_ids(self, *, project_path: str | Path | None) -> set[str]:
+        return self.events.get_promoted_event_ids(project_path=project_path)
+
+    def list_visible_events(
+        self,
+        *,
+        project_path: str | Path | None,
+        since: datetime | None = None,
+        limit: int = 50,
+        exclude_unsafe_summaries: bool = False,
+    ) -> list[EventRead]:
+        return self.events.list_visible_events(
+            project_path=project_path,
+            since=since,
+            limit=limit,
+            exclude_unsafe_summaries=exclude_unsafe_summaries,
         )
 
     def list_events_paginated(

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Context pack dropped recent events:** `get_context_pack` treated the paginated `list_events` envelope as a bare list. It now reads the latest visible events directly, applying the time window before the visible-record limit.
+- **Recorded solutions were not recallable:** task memory summaries only carried goal, status, agents, and failure reason. `root_cause`, `solution`, `decision`, `outcome`, `verification`, `summary`, and `result` fields are now included, so `retrieve_memory` can surface how a problem was actually solved.
+- **Session summaries were unreachable:** `retrieve_memory` only ranked `workflow` and `failure_pattern` items. General recall now covers `workflow`, `session`, and `goal` items while agent-selection policy uses workflow-only experience.
+- **Turkish token fragmentation:** the tokenizer kept only `[a-z0-9_]`, so `çğıöşü` broke words apart (`hafıza` → `haf`, `za`). Query and content normalization now preserve equivalent spellings, and recall requires a shared query token instead of relying solely on hash-vector similarity.
+- **Mixed task outcomes:** summaries use the latest terminal event instead of merging outcome fields across attempts; later task-state transitions invalidate obsolete outcomes. Tool audit events no longer create workflow memories.
+- **Quarantine visibility:** transformed event quarantine flags are honored by the shared filter; session summaries exclude quarantined source content while respecting project-scoped promotions.
+- **Event pagination through quarantine:** page cursors advance over hidden records, and promotion checks use complete project-scoped history without a stale process cache.
+- **Session-summary provenance:** invalid or cross-project source session IDs are rejected; source-session safety checks are reused only within each read to avoid repeatedly scanning the same history.
+- **Resume quarantine bypass:** snapshot and intent resume now filter event history consistently, reject snapshots covering hidden source records, and replay safe history instead of reusing contaminated state.
+- **Intent history with snapshots:** intent extraction keeps safe pre-snapshot history instead of considering only the incremental delta.
+- **Portable snapshot resume:** SQLite JSON inspection is restricted to SQLite; other storage dialects use safe full replay.
+
+### Changed
+- `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.
+- README documents the recall workflow (`get_context_pack` → targeted `retrieve_memory`) and the outcome fields to record at task completion.
+
 ## [1.1.1] - 2026-09-24
 
 ### Fixed

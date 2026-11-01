@@ -160,6 +160,45 @@ list_events()
 
 Switch to another client, call `list_events()` again — the same event appears.
 
+## Recalling past work
+
+Start a task with one focused context call:
+
+```text
+get_context_pack(query="csv parser encoding", window_hours=168)
+```
+
+The pack combines project resume, recent sessions, memory hits, and recent
+events. Call `retrieve_memory` separately only when the pack is not enough;
+`build_memory` is not a prerequisite because retrieval builds the index on
+demand. Use `list_events` with type, session, or date filters as evidence, not
+as a general history scan.
+
+When a task finishes, record what future work needs:
+
+```text
+save_event(
+    type="task_completed",
+    payload={
+        "task_id": "task_csv",
+        "root_cause": "cp1254 decoding raised UnicodeDecodeError",
+        "solution": "decode utf-8-sig with cp1254 fallback",
+        "verification": "pytest tests/test_csv.py passed",
+    },
+)
+```
+
+These outcome fields, task goals, and session summaries are what
+`retrieve_memory` can find later.
+
+Recall requires at least one shared normalized word; it does not expand
+synonyms or translate queries. The event limit selects the latest visible
+records, not complete task histories. Increase it when earlier task context
+is missing. Quarantined content is excluded until a valid same-project
+promotion is recorded. Stored session summaries with hidden source events
+are withheld conservatively, including older summaries created before
+source filtering was added.
+
 ## Tool count and supported clients
 
 > **Note:** Glama evaluates the balanced 11-tool `core` profile. The full profile remains available for local development.

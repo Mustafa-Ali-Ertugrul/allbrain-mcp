@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from math import sqrt
@@ -65,6 +66,14 @@ class SemanticMemory:
     def similarity(self, left: list[float], right: list[float]) -> float:
         return round(sum(a * b for a, b in zip(left, right, strict=False)), 6)
 
+    def tokens(self, content: str) -> set[str]:
+        return set(_tokens(content))
+
+
+_TURKISH_TRANSLATION = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
 
 def _tokens(content: str) -> list[str]:
-    return re.findall(r"[a-z0-9_]+", content.lower())
+    normalized = unicodedata.normalize("NFKD", content.translate(_TURKISH_TRANSLATION).lower())
+    normalized = "".join(character for character in normalized if not unicodedata.combining(character))
+    return re.findall(r"\w+", normalized)

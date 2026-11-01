@@ -203,6 +203,9 @@ class HistoryRepairer:
                     reason="legacy_repair",
                     git={},
                     ended_at=max(event.created_at for event in events),
+                    promoted_ids=self.repository.get_promoted_event_ids(
+                        project_path=self._project_path_for_id(session.project_id)
+                    ),
                 )
                 project = self._project_path_for_id(session.project_id)
                 self.repository.append_event(

@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import func, update
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
@@ -14,7 +15,9 @@ from allbrain.domains.memory.foundations.versioning import current_payload_versi
 from allbrain.events import EventType
 from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash, verify_hash_chain
 from allbrain.models.entities import Event, Project, utc_now
+from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import EventRead, UserInputError
+from allbrain.security.quarantine import is_quarantined
 from allbrain.security.redaction import sanitize_payload
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
@@ -266,6 +269,136 @@ class EventRepository:
             statement = statement.order_by(col(Event.stream_position).desc(), col(Event.id).desc()).limit(limit)
             events = list(reversed(db.exec(statement).all()))
             return [event_to_read(event) for event in events]
+
+    def get_promoted_event_ids(self, *, project_path: str | Path | None) -> set[str]:
+        project = self.projects.get_project_by_path(project_path)
+        if project is None:
+            return set()
+        target = aliased(Event)
+        with open_session(self.engine) as db:
+            statement = (
+                select(Event)
+                .join(target, col(Event.caused_by) == col(target.id))
+                .where(
+                    Event.project_id == project.id,
+                    target.project_id == project.id,
+                    col(Event.type).in_((EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED")),
+                )
+                .execution_options(yield_per=500)
+            )
+            return {
+                event.caused_by
+                for event in db.exec(statement)
+                if event.caused_by and not is_quarantined(_loads_json(event.payload_json))
+            }
+
+    def _unsafe_summary_ids(
+        self,
+        db: DbSession,
+        *,
+        project_id: int,
+        events: list[EventRead],
+        promoted_ids: set[str],
+        session_safety: dict[int, bool],
+    ) -> set[str]:
+        sources: dict[str, set[int]] = {}
+        unsafe: set[str] = set()
+        for event in events:
+            if event.type != EventType.SESSION_SUMMARY.value:
+                continue
+            payload_session_id = event.payload.get("session_id", event.session_id)
+            if isinstance(payload_session_id, str) and payload_session_id.isascii() and payload_session_id.isdigit():
+                try:
+                    payload_session_id = int(payload_session_id)
+                except ValueError:
+                    unsafe.add(event.id)
+                    continue
+            if (
+                type(payload_session_id) is not int
+                or not 1 <= payload_session_id <= 9223372036854775807
+                or type(event.session_id) is not int
+                or not 1 <= event.session_id <= 9223372036854775807
+            ):
+                unsafe.add(event.id)
+                continue
+            sources[event.id] = {event.session_id, payload_session_id}
+        session_ids = set().union(*sources.values()) if sources else set()
+        unchecked = session_ids - session_safety.keys()
+        if unchecked:
+            valid_sessions = set(
+                db.exec(
+                    select(SessionRecord.id).where(
+                        SessionRecord.project_id == project_id, col(SessionRecord.id).in_(unchecked)
+                    )
+                ).all()
+            )
+            tainted: set[int] = set()
+            if valid_sessions:
+                statement = (
+                    select(Event.id, Event.session_id, Event.payload_json)
+                    .where(Event.project_id == project_id, col(Event.session_id).in_(valid_sessions))
+                    .execution_options(yield_per=500)
+                )
+                for event_id, session_id, payload_json in db.exec(statement):
+                    if event_id not in promoted_ids and is_quarantined(_loads_json(payload_json)):
+                        tainted.add(session_id)
+            session_safety.update(
+                (session_id, session_id in valid_sessions and session_id not in tainted) for session_id in unchecked
+            )
+        unsafe.update(
+            event_id for event_id, ids in sources.items() if not all(session_safety[session_id] for session_id in ids)
+        )
+        return unsafe
+
+    def list_visible_events(
+        self,
+        *,
+        project_path: str | Path | None,
+        since: datetime | None = None,
+        limit: int = 50,
+        exclude_unsafe_summaries: bool = False,
+    ) -> list[EventRead]:
+        if limit < 1:
+            raise UserInputError("limit must be positive")
+        project = self.projects.get_project_by_path(project_path)
+        if project is None:
+            return []
+        promoted_ids = self.get_promoted_event_ids(project_path=project_path)
+        visible: list[EventRead] = []
+        session_safety: dict[int, bool] = {}
+        position: int | None = None
+        batch_size = max(100, min(limit, 500))
+        with open_session(self.engine) as db:
+            while len(visible) < limit:
+                statement = select(Event).where(Event.project_id == project.id)
+                if since is not None:
+                    statement = statement.where(col(Event.created_at) >= since)
+                if position is not None:
+                    statement = statement.where(col(Event.stream_position) < position)
+                rows = db.exec(statement.order_by(col(Event.stream_position).desc()).limit(batch_size)).all()
+                if not rows:
+                    break
+                events = [event_to_read(event) for event in rows]
+                unsafe = (
+                    self._unsafe_summary_ids(
+                        db,
+                        project_id=project.id or 0,
+                        events=events,
+                        promoted_ids=promoted_ids,
+                        session_safety=session_safety,
+                    )
+                    if exclude_unsafe_summaries
+                    else set()
+                )
+                for event in events:
+                    if (not event.quarantined or event.id in promoted_ids) and event.id not in unsafe:
+                        visible.append(event)
+                        if len(visible) == limit:
+                            break
+                position = rows[-1].stream_position
+                if len(rows) < batch_size:
+                    break
+        return list(reversed(visible))
 
     def list_events_paginated(
         self,

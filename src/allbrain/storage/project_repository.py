@@ -6,7 +6,7 @@ from sqlalchemy import func
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DbSession
-from sqlmodel import select
+from sqlmodel import col, select
 
 from allbrain.config import canonicalize_project_path
 from allbrain.models.entities import Project, QueueItemRecord, SnapshotRecord
@@ -65,6 +65,10 @@ class ProjectRepository:
         canonical_path = canonicalize_project_path(project_path)
         with open_session(self.engine) as db:
             return db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+
+    def list_project_paths(self) -> list[str]:
+        with open_session(self.engine) as db:
+            return list(db.exec(select(Project.canonical_project_path).order_by(col(Project.id))).all())
 
     def count_snapshots(self, *, project_path: str | Path | None) -> int:
         project = self.get_project_by_path(project_path)

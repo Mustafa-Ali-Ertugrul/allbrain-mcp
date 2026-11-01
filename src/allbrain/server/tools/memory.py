@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
+from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
+from allbrain.domains.memory.memory.semantic_memory import MemoryItem
 from allbrain.models.schemas import (
     ToolResult,
     UserInputError,
@@ -25,7 +28,9 @@ logger = logging.getLogger(__name__)
 def build_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(
+        project_path=context.project_path, limit=limit, exclude_unsafe_summaries=True
+    )
     store = WorkflowMemoryStore(MemoryBuilder().build(events))
     audit_tool_call(
         context,
@@ -45,20 +50,44 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     top_k = int(kwargs.get("top_k", 5) or 5)
     if top_k < 1 or top_k > 50:
         raise UserInputError("top_k must be between 1 and 50")
+    all_projects = bool(kwargs.get("all_projects", False))
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
-    retriever = MemoryRetriever(MemoryBuilder().build(events))
+    if all_projects:
+        items = _memory_items_across_projects(context, limit)
+    else:
+        events = context.repository.list_visible_events(
+            project_path=context.project_path, limit=limit, exclude_unsafe_summaries=True
+        )
+        items = MemoryBuilder().build(events)
+    retriever = MemoryRetriever(items)
     result = {
         "similar_workflows": retriever.retrieve_similar_workflows(query, top_k=top_k),
         "failure_patterns": retriever.retrieve_failure_patterns(query, top_k=top_k),
     }
+    tool_args: dict[str, Any] = {"query": query, "limit": limit, "top_k": top_k}
+    if all_projects:
+        tool_args["all_projects"] = True
     audit_tool_call(
         context,
         tool_name="retrieve_memory",
-        tool_args={"query": query, "limit": limit, "top_k": top_k},
+        tool_args=tool_args,
         session_id=bound_session_id,
     )
     return ToolResult(ok=True, data=result)
+
+
+def _memory_items_across_projects(context: BrainContext, limit: int) -> list[MemoryItem]:
+    """Build memory per project (task ids repeat across projects) and tag each item with its project."""
+    items: list[MemoryItem] = []
+    for path in context.repository.list_project_paths():
+        try:
+            events = context.repository.list_visible_events(
+                project_path=path, limit=limit, exclude_unsafe_summaries=True
+            )
+        except PathTraversalError:
+            continue  # stored project now outside the allowed roots
+        items.extend(replace(item, tags={**item.tags, "project": path}) for item in MemoryBuilder().build(events))
+    return items
 
 
 def register_tools(mcp, context: BrainContext) -> None:
@@ -66,14 +95,14 @@ def register_tools(mcp, context: BrainContext) -> None:
     def build_memory(limit: int = 5000) -> dict[str, Any]:
         """Build a semantic memory index from project events for similarity search.
 
-        Use this to create a queryable memory store that can find similar workflows,
-        patterns, and outcomes across the project's event history.
+        Use this to inspect the memory index directly. Retrieval tools build the
+        same index on demand, so this is not a prerequisite for `retrieve_memory`.
 
-        Side effects: Reads events from the project's event log and builds an in-memory
-        semantic store. Does not modify any data.
+        Side effects: Reads visible project events and builds an in-memory store.
+        Records a tool-call audit event; does not persist the index.
 
         Args:
-            limit: Maximum number of events to index (default 5000). Increase for
+            limit: Maximum number of latest visible events to index (default 5000). Increase for
                 projects with extensive history, but note this may affect performance.
 
         Returns:
@@ -88,24 +117,28 @@ def register_tools(mcp, context: BrainContext) -> None:
         query: str,
         limit: int = 5000,
         top_k: int = 5,
+        all_projects: bool = False,
     ) -> dict[str, Any]:
         """Semantic search over stored memories to find similar workflows and patterns.
 
-        Use this to discover relevant past work when facing a new task. Returns both
-        similar workflows and common failure patterns that match the query.
+        Use this to discover relevant past work when facing a new task. Returns
+        matching workflows, session summaries, goals, and failure patterns.
 
-        Side effects: Reads from the semantic memory store built by `build_memory`.
-        Use `build_memory` first to ensure the index is up-to-date.
+        Side effects: Builds the index from visible project events on each call.
+        Records a tool-call audit event; does not persist the index.
 
         Args:
             query: Search query string describing the problem or goal.
-                Use natural language; the semantic retriever handles embedding.
-            limit: Maximum number of events to scan for similarity (default 5000).
+                Results require a shared normalized word; synonyms are not expanded.
+            limit: Maximum number of latest visible events to index (default 5000).
             top_k: Number of top results to return (default 5, max 50).
+            all_projects: Search every project in the shared database, not only
+                the bound one (default False). Each result's tags then carry its
+                ``project`` path; ``limit`` applies per project.
 
         Returns:
             Dict with similar_workflows and failure_patterns lists, each containing
             matched items with similarity scores and metadata.
         """
-        result = retrieve_memory_impl(context, query=query, limit=limit, top_k=top_k)
+        result = retrieve_memory_impl(context, query=query, limit=limit, top_k=top_k, all_projects=all_projects)
         return result.model_dump(mode="json")

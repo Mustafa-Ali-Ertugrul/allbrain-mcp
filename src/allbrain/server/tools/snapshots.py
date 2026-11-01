@@ -5,6 +5,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sqlalchemy import func, or_
+from sqlmodel import col, select
+
+from allbrain.models.entities import Event
+from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import (
     CreateSnapshotInput,
     IntentInput,
@@ -29,6 +34,121 @@ from allbrain.server.tools.projections import slim_resume_view
 logger = logging.getLogger(__name__)
 
 
+class _ResumeEventReader:
+    def __init__(self, events, raw_events):
+        self.events = events
+        self.positions = {event.id: event.stream_position for event in raw_events}
+
+    def list_events(self, *, project_path, limit=50):
+        return self.events
+
+    def list_events_after(self, *, project_path, event_cursor):
+        if event_cursor is None:
+            return self.events
+        position = self.positions[event_cursor]
+        return [event for event in self.events if event.stream_position > position]
+
+
+class _ResumeSnapshotStore:
+    def __init__(self, snapshot, *, raw_events, visible_events):
+        self.snapshot = snapshot
+        self.positions = {event.id: event.stream_position for event in raw_events}
+        visible_ids = {event.id for event in visible_events}
+        self.excluded_positions = [event.stream_position for event in raw_events if event.id not in visible_ids]
+
+    def get_latest(self, project_id):
+        snapshot = self.snapshot
+        if snapshot is None:
+            return snapshot
+        position = self.positions.get(snapshot.event_cursor)
+        if not self.excluded_positions and (position is not None or snapshot.event_cursor is None):
+            return snapshot
+        if position is None or any(excluded <= position for excluded in self.excluded_positions):
+            return None
+        return snapshot
+
+
+def _resume_inputs(
+    context: BrainContext,
+    *,
+    limit: int,
+    use_snapshot: bool,
+    include_quarantined: bool = False,
+    full_history: bool = False,
+):
+    from allbrain.security.quarantine import filter_quarantined
+    from allbrain.snapshot.adapters import SnapshotAdapter
+    from allbrain.snapshot.versions import is_compatible
+    from allbrain.storage.database import open_session
+    from allbrain.storage.snapshot_repo import SnapshotRepo
+
+    snapshots = SnapshotRepo(context.repository.engine)
+    project = context.repository.get_project_by_path(context.project_path)
+    snapshot = snapshots.get_latest(project.id) if use_snapshot else None
+    if (
+        not full_history
+        and context.repository.engine.dialect.name == "sqlite"
+        and snapshot is not None
+        and is_compatible(SnapshotAdapter().adapt(snapshot).metadata)
+    ):
+        with open_session(context.repository.engine) as db:
+            needs_check = db.exec(
+                select(Event.id)
+                .where(
+                    Event.project_id == project.id,
+                    or_(
+                        func.lower(col(Event.type)) == "session_summary",
+                        func.json_extract(col(Event.payload_json), "$._meta.quarantined").is_not(None),
+                    ),
+                )
+                .limit(1)
+            ).first()
+        if needs_check is None or include_quarantined:
+            events = context.repository.list_events_after(
+                project_path=context.project_path, event_cursor=snapshot.event_cursor
+            )
+            cursor = context.repository.get_event(snapshot.event_cursor) if snapshot.event_cursor else None
+            raw = ([cursor] if cursor else []) + events
+            if (snapshot.event_cursor is None or (cursor is not None and cursor.project_id == project.id)) and (
+                include_quarantined or not any(event.quarantined or event.type == "session_summary" for event in events)
+            ):
+                return (
+                    events,
+                    _ResumeEventReader(events, raw),
+                    _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=raw),
+                )
+
+    raw = load_events_through_cursor(context.repository, project_path=context.project_path, batch_size=limit)
+    visible = raw
+    if not include_quarantined:
+        promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
+        visible = filter_quarantined(raw, promoted_ids)
+        tainted_sessions = {event.session_id for event in raw if event.quarantined and event.id not in promoted_ids}
+        with open_session(context.repository.engine) as db:
+            source_sessions = set(db.exec(select(SessionRecord.id).where(SessionRecord.project_id == project.id)).all())
+        safe = []
+        for event in visible:
+            if event.type == "session_summary":
+                source_id = event.payload.get("session_id", event.session_id)
+                if isinstance(source_id, str) and source_id.isascii() and source_id.isdigit():
+                    try:
+                        source_id = int(source_id)
+                    except ValueError:
+                        continue
+                if (
+                    type(source_id) is not int
+                    or not 1 <= source_id <= 9223372036854775807
+                    or event.session_id not in source_sessions
+                ):
+                    continue
+                if source_id not in source_sessions or {source_id, event.session_id} & tainted_sessions:
+                    continue
+            safe.append(event)
+        visible = safe
+    snapshot_store = _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=visible)
+    return visible, _ResumeEventReader(visible, raw), snapshot_store
+
+
 @handle_tool_errors
 def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     kwargs.pop("project_path", None)  # backward compat
@@ -39,46 +159,19 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
     from allbrain.domains.memory.resume.incremental import IncrementalResumeEngine
     from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
-    from allbrain.security.quarantine import compute_promoted_set
-    from allbrain.snapshot.versions import is_compatible
 
-    events = None
-    if not data.use_snapshot:
-        events = load_events_through_cursor(
-            context.repository, project_path=context.project_path, batch_size=data.limit
-        )
-    all_events = events
-    if all_events is None:
-        from allbrain.storage.snapshot_repo import SnapshotRepo
-
-        snapshot = SnapshotRepo(context.repository.engine).get_latest(project.id)
-        if snapshot is not None and is_compatible(snapshot.metadata):
-            all_events = context.repository.list_events_after(
-                project_path=context.project_path, event_cursor=snapshot.event_cursor
-            )
-        else:
-            all_events = load_events_through_cursor(
-                context.repository, project_path=context.project_path, batch_size=data.limit
-            )
-
-    # §1 Security: filter quarantined events from resume context
-    if not data.include_quarantined:
-        promoted_ids = compute_promoted_set(all_events)
-        all_events = [e for e in all_events if not getattr(e, "quarantined", False) or e.id in promoted_ids]
-    elif events is not None:
-        # Even with include_quarantined=True, we need promoted_ids for display
-        pass
-
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    events, reader, snapshots = _resume_inputs(
+        context, limit=data.limit, use_snapshot=data.use_snapshot, include_quarantined=data.include_quarantined
+    )
 
     incremental = IncrementalResumeEngine(
-        repository=context.repository,
-        snapshot_repo=SnapshotRepo(context.repository.engine),
+        repository=reader,
+        snapshot_repo=snapshots,
     )
     resume = MultiAgentResumeEngine(incremental).resume(
         project_path=context.project_path,
         project_id=project.id,
-        events=all_events if events is None else events,
+        events=events,
         limit=data.limit,
         include_git=data.include_git,
         use_snapshot=data.use_snapshot,
@@ -153,15 +246,16 @@ def resume_with_intent_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project = context.repository.get_project_by_path(project_path)
     if project is None or project.id is None:
         raise UserInputError("project does not exist")
-    events = load_events_through_cursor(context.repository, project_path=context.project_path, batch_size=data.limit)
+    events, reader, snapshots = _resume_inputs(
+        context, limit=data.limit, use_snapshot=data.use_snapshot, full_history=True
+    )
     from allbrain.domains.memory.resume.incremental import IncrementalResumeEngine
     from allbrain.domains.memory.resume.intent_resume import IntentResumeEngine
     from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
-    from allbrain.storage.snapshot_repo import SnapshotRepo
 
     incremental = IncrementalResumeEngine(
-        repository=context.repository,
-        snapshot_repo=SnapshotRepo(context.repository.engine),
+        repository=reader,
+        snapshot_repo=snapshots,
     )
     multi_agent = MultiAgentResumeEngine(incremental)
     result = IntentResumeEngine(multi_agent).resume(

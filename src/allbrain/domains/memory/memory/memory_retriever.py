@@ -9,24 +9,30 @@ class MemoryRetriever:
         self.semantic = SemanticMemory()
 
     def retrieve_similar_workflows(self, query: str, *, top_k: int = 5) -> list[dict[str, object]]:
-        return self._rank(query, kind="workflow", top_k=top_k)
+        return self._rank(query, kinds={"workflow", "session", "goal"}, top_k=top_k)
+
+    def retrieve_workflow_experience(self, query: str, *, top_k: int = 5) -> list[dict[str, object]]:
+        return self._rank(query, kinds={"workflow"}, top_k=top_k)
 
     def retrieve_agent_experience(self, agent_id: str, *, top_k: int = 5) -> list[dict[str, object]]:
         matches = [item for item in self.items if item.tags.get("agent") == agent_id]
         return [self._result(item, 1.0) for item in matches[:top_k]]
 
     def retrieve_failure_patterns(self, query: str = "", *, top_k: int = 5) -> list[dict[str, object]]:
-        return self._rank(query or "failure pattern", kind="failure_pattern", top_k=top_k)
+        return self._rank(query or "failure pattern", kinds={"failure_pattern"}, top_k=top_k)
 
-    def _rank(self, query: str, *, kind: str, top_k: int) -> list[dict[str, object]]:
+    def _rank(self, query: str, *, kinds: set[str], top_k: int) -> list[dict[str, object]]:
+        query_tokens = self.semantic.tokens(query)
+        if not query_tokens:
+            return []
         query_embedding = self.semantic.embed(query)
         ranked = [
-            self._result(item, self.semantic.similarity(query_embedding, item.embedding))
+            (self.semantic.similarity(query_embedding, item.embedding), item)
             for item in self.items
-            if item.tags.get("kind") == kind
+            if item.tags.get("kind") in kinds and query_tokens & self.semantic.tokens(item.content)
         ]
-        ranked.sort(key=lambda item: (-float(item["score"]), str(item["id"])))
-        return ranked[:top_k]
+        ranked.sort(key=lambda match: (-match[0], match[1].id))
+        return [self._result(item, score) for score, item in ranked[:top_k]]
 
     def _result(self, item: MemoryItem, score: float) -> dict[str, object]:
         data = item.to_dict()

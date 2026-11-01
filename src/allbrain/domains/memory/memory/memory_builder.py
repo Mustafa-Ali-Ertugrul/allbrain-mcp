@@ -14,12 +14,15 @@ class MemoryBuilder:
         items: list[MemoryItem] = []
         events_by_task: dict[str, list[EventRead]] = defaultdict(list)
         for event in canonical_event_sort(events):
+            if event.type in {EventType.TOOL_CALL.value, EventType.TOOL_CALL_OUTCOME.value}:
+                continue
             task_id = event.payload.get("task_id")
             if isinstance(task_id, str) and task_id:
                 events_by_task[task_id].append(event)
 
         for task_id, task_events in sorted(events_by_task.items()):
             summary = self._task_summary(task_id, task_events)
+            outcome_event = self._outcome_event(task_events)
             items.append(
                 semantic.make_item(
                     id=f"workflow:{task_id}",
@@ -29,6 +32,7 @@ class MemoryBuilder:
                         "task_id": task_id,
                         "status": self._status(task_events),
                         "agent": self._last_agent(task_events) or "unknown",
+                        **({"outcome_event_id": outcome_event.id} if outcome_event else {}),
                     },
                     timestamp=task_events[-1].created_at,
                     importance_score=self._importance(task_events),
@@ -126,16 +130,34 @@ class MemoryBuilder:
         goal = next((event.payload.get("goal") for event in events if event.payload.get("goal")), task_id)
         status = self._status(events)
         agents = ", ".join(dict.fromkeys(agent for event in events if (agent := _agent(event))))
-        failure = self._failure_reason(events)
-        return f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
+        outcome_event = self._outcome_event(events)
+        failure = self._failure_reason([outcome_event]) if outcome_event and status == "failed" else None
+        outcome = self._outcome(events)
+        summary = f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
+        return f"{summary}; {outcome}" if outcome else summary
+
+    def _outcome_event(self, events: list[EventRead]) -> EventRead | None:
+        for event in reversed(events):
+            if event.type in _OUTCOME_EVENT_TYPES:
+                return event
+            if event.type in _TASK_STATES:
+                return None
+        return None
+
+    def _outcome(self, events: list[EventRead]) -> str:
+        event = self._outcome_event(events)
+        if event is None:
+            return ""
+        return "; ".join(
+            f"{key}={value.strip()[:400]}"
+            for key in _OUTCOME_FIELDS
+            if isinstance(value := event.payload.get(key), str) and value.strip()
+        )
 
     def _status(self, events: list[EventRead]) -> str:
-        if any(event.type == EventType.TASK_COMPLETED.value for event in events):
-            return "success"
-        if any(event.type in {EventType.TASK_FAILED.value, EventType.AGENT_EXECUTION_FAILED.value} for event in events):
-            return "failed"
-        if any(event.type == EventType.TASK_BLOCKED.value for event in events):
-            return "blocked"
+        for event in reversed(events):
+            if event.type in _TASK_STATES:
+                return _TASK_STATES[event.type]
         return "active"
 
     def _importance(self, events: list[EventRead]) -> float:
@@ -366,6 +388,27 @@ class MemoryBuilder:
                     )
                 )
         return items
+
+
+_TASK_STATES = {
+    EventType.TASK_CREATED.value: "active",
+    EventType.TASK_ASSIGNED.value: "active",
+    EventType.TASK_STARTED.value: "active",
+    EventType.TASK_REQUEUED.value: "active",
+    EventType.AGENT_EXECUTION_STARTED.value: "active",
+    EventType.AGENT_EXECUTION_COMPLETED.value: "active",
+    EventType.TASK_COMPLETED.value: "success",
+    EventType.TASK_FAILED.value: "failed",
+    EventType.AGENT_EXECUTION_FAILED.value: "failed",
+    EventType.TASK_BLOCKED.value: "blocked",
+}
+_OUTCOME_EVENT_TYPES = {
+    EventType.TASK_COMPLETED.value,
+    EventType.TASK_FAILED.value,
+    EventType.AGENT_EXECUTION_COMPLETED.value,
+    EventType.AGENT_EXECUTION_FAILED.value,
+}
+_OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result")
 
 
 def _agent(event: EventRead) -> str | None:

@@ -85,6 +85,7 @@ def finalize_active_session(
                 reason=reason,
                 git=final_fingerprint,
                 ended_at=ended_at,
+                promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
             )
             context.repository.append_event(
                 project_path=context.project_path,
@@ -124,6 +125,9 @@ def reconcile_stale_sessions(context: BrainContext, *, stale_after_seconds: int 
             reason="heartbeat_expired",
             git={},
             ended_at=session.ended_at,
+            promoted_ids=context.repository.get_promoted_event_ids(
+                project_path=_project_path_for_session(context, session)
+            ),
         )
         project_path = _project_path_for_session(context, session)
         context.repository.append_event(

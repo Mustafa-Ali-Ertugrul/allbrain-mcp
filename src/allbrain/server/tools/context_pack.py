@@ -9,7 +9,6 @@ from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.server.tools.events import list_events_impl
 from allbrain.server.tools.memory import retrieve_memory_impl
 from allbrain.server.tools.sessions import build_session_report
 from allbrain.server.tools.snapshots import resume_project_impl
@@ -33,11 +32,19 @@ def _within_window(iso_ts: Any, *, cutoff: datetime) -> bool:
     return parsed is not None and parsed >= cutoff
 
 
+def _event_records(data: Any) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        events = data.get("events")
+        if isinstance(events, list):
+            return events
+    return []
+
+
 def _filter_events(events: Any, *, cutoff: datetime, limit: int) -> list[dict[str, Any]]:
-    if not isinstance(events, list):
-        return []
     filtered: list[dict[str, Any]] = []
-    for event in events:
+    for event in _event_records(events):
         if not isinstance(event, dict):
             continue
         created = event.get("created_at")
@@ -111,6 +118,9 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ContextPackInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     cutoff = datetime.now(UTC) - timedelta(hours=data.window_hours)
+    events = context.repository.list_visible_events(
+        project_path=context.project_path, since=cutoff, limit=data.event_limit
+    )
     resume = resume_project_impl(
         context, detail="slim", include_git=data.include_git, use_snapshot=True, limit=data.limit
     )
@@ -118,7 +128,6 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     task = _resolve_task_focus(context, data.task_id, data.limit)
     query = _memory_query(explicit=data.query, task=task, project=project)
     memory = retrieve_memory_impl(context, query=query, limit=data.limit, top_k=data.top_k)
-    events_result = list_events_impl(context, limit=min(data.event_limit, 100))
     sessions = build_session_report(
         context, limit=data.session_limit, include_empty=False, detail_limit=data.session_detail_limit
     )
@@ -146,9 +155,9 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         },
         "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
         "recent_events": _filter_events(
-            events_result.data if events_result.ok else [], cutoff=cutoff, limit=data.event_limit
+            [event.model_dump(mode="json") for event in events], cutoff=cutoff, limit=data.event_limit
         ),
-        "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": events_result.ok},
+        "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": True},
     }
     audit_tool_call(
         context, tool_name="get_context_pack", tool_args=data.model_dump(mode="json"), session_id=bound_session_id

@@ -111,7 +111,10 @@ def _check_quarantine(event, promoted_ids: set[str]) -> bool:
     payload = getattr(event, "payload", None)
     if payload is None and isinstance(event, dict):
         payload = event.get("payload")
-    if not isinstance(payload, dict) or not is_quarantined(payload):
+    flagged = getattr(event, "quarantined", False)
+    if isinstance(event, dict):
+        flagged = event.get("quarantined", False)
+    if not flagged and (not isinstance(payload, dict) or not is_quarantined(payload)):
         return False
     event_id = getattr(event, "id", None)
     if event_id is None and isinstance(event, dict):
