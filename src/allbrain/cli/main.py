@@ -518,6 +518,29 @@ def events(
 
 
 @app.command()
+def processes(
+    kill: Annotated[bool, typer.Option("--kill", help="Terminate all AllBrain MCP processes.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show actions without killing.")] = False,
+) -> None:
+    """List (and optionally terminate) running AllBrain MCP server processes."""
+    from allbrain.ops import kill_allbrain_processes, list_allbrain_processes
+
+    procs = list_allbrain_processes()
+    console.print(f"Found {len(procs)} AllBrain MCP process(es)")
+    for proc in procs:
+        console.print(f"  pid={proc['pid']} {str(proc.get('cmdline', ''))[:120]}")
+
+    if not kill or dry_run:
+        if dry_run:
+            console.print("[yellow]Dry-run: not killing.[/yellow]")
+        return
+
+    killed = kill_allbrain_processes()
+    ok = sum(1 for item in killed if item.get("killed"))
+    console.print(f"Terminated {ok}/{len(killed)} process(es)")
+
+
+@app.command()
 def backup(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Backup output path.")] = None,
