@@ -94,7 +94,9 @@ class OrchestratedResumeEngine:
                 "confidence": 0.7,
             }
         open_tasks = [
-            task for task in task_state.get("tasks", {}).values() if task.get("status") not in {"completed", "failed"}
+            task
+            for task in task_state.get("tasks", {}).values()
+            if task.get("status") not in {"completed", "failed", "deleted"}
         ]
         if open_tasks:
             open_tasks.sort(key=lambda task: (-int(task.get("priority") or 0), task["task_id"]))

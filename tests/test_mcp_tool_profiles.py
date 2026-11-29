@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from allbrain.server import create_mcp_server
-from allbrain.server.tools import CORE_TOOL_NAMES, MINIMAL_TOOL_NAMES
+from allbrain.server.tools import CODING_TOOL_NAMES, CORE_TOOL_NAMES, MINIMAL_TOOL_NAMES, RESEARCH_TOOL_NAMES
 from tests._helpers import make_context
 
 
@@ -48,5 +48,31 @@ async def test_minimal_tool_profile_is_exact_and_unique(tmp_path) -> None:
         assert names.count("save_event") == 1
         assert names.count("list_events") == 1
         assert names.count("resume_project") == 1
+    finally:
+        context.repository.close()
+
+
+@pytest.mark.anyio
+async def test_coding_tool_profile_is_exact_and_unique(tmp_path) -> None:
+    context = make_context(tmp_path)
+    try:
+        server = create_mcp_server(context, tool_profile="coding")
+        tools = await server.list_tools()
+        names = [tool.name for tool in tools]
+        assert set(names) == CODING_TOOL_NAMES
+        assert len(names) == len(CODING_TOOL_NAMES) == 23
+    finally:
+        context.repository.close()
+
+
+@pytest.mark.anyio
+async def test_research_tool_profile_is_exact_and_unique(tmp_path) -> None:
+    context = make_context(tmp_path)
+    try:
+        server = create_mcp_server(context, tool_profile="research")
+        tools = await server.list_tools()
+        names = [tool.name for tool in tools]
+        assert set(names) == RESEARCH_TOOL_NAMES
+        assert len(names) == len(RESEARCH_TOOL_NAMES)
     finally:
         context.repository.close()

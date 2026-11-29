@@ -9,54 +9,8 @@ from allbrain_sdk import (
     AllBrainToolError,
     EventRecord,
 )
-from mcp.types import TextContent
 
-
-class FakeMCPClient:
-    def __init__(self, responses: list[object] | None = None) -> None:
-        self.responses = responses or []
-        self.calls: list[tuple[str, dict[str, object]]] = []
-        self.resource_calls: list[str] = []
-        self.prompt_calls: list[tuple[str, dict[str, object]]] = []
-
-    async def call_tool(self, name: str, arguments: dict[str, object]):
-        self.calls.append((name, arguments))
-        return self.responses.pop(0)
-
-    async def list_resources(self):
-        return [
-            SimpleNamespace(uri="project://resume", name="resume", mimeType="application/json"),
-            SimpleNamespace(uri="tasks://graph", name="tasks_graph", mimeType="application/json"),
-            SimpleNamespace(uri="git://fingerprint", name="git_fingerprint", mimeType="application/json"),
-        ]
-
-    async def list_resource_templates(self):
-        return [
-            SimpleNamespace(uri_template="session://{session_id}/summary", name="summary"),
-            SimpleNamespace(uri_template="event://{event_id}", name="event"),
-        ]
-
-    async def list_prompts(self):
-        return [
-            SimpleNamespace(name="resume_project", description=None, arguments=[]),
-            SimpleNamespace(name="task_handoff", description=None, arguments=[]),
-            SimpleNamespace(name="investigate_conflict", description=None, arguments=[]),
-        ]
-
-    async def read_resource(self, uri: str):
-        self.resource_calls.append(uri)
-        return [SimpleNamespace(uri=uri, mimeType="application/json", text=f"data-for-{uri}", blob=None)]
-
-    async def get_prompt(self, name: str, arguments: dict[str, object] | None = None):
-        self.prompt_calls.append((name, arguments or {}))
-        return SimpleNamespace(
-            description=None,
-            messages=[SimpleNamespace(role="user", content=TextContent(type="text", text=f"prompt-{name}"))],
-        )
-
-
-def response(data: object, *, is_error: bool = False):
-    return SimpleNamespace(data=data, is_error=is_error, content=[])
+from .conftest import FakeMCPClient, response
 
 
 @pytest.mark.asyncio
@@ -293,3 +247,293 @@ async def test_detect_conflicts_passes_threshold() -> None:
     assert result.count == 1
     assert result.conflicts[0]["id"] == "c1"
     assert fake.calls[0] == ("detect_conflicts", {"limit": 1000, "threshold": 0.8})
+
+
+@pytest.mark.asyncio
+async def test_connect_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain_sdk.client as client_mod
+
+    transport_calls: list[tuple[str, list[str], str | None]] = []
+    lifecycle_events: list[str] = []
+
+    class DummyTransport:
+        def __init__(self, command: str, args: list[str], cwd: str | None = None) -> None:
+            transport_calls.append((command, args, cwd))
+
+    class DummyFastMCPClient:
+        def __init__(self, transport: object, *, timeout: float) -> None:
+            self.transport = transport
+            self.timeout = timeout
+
+        async def __aenter__(self) -> DummyFastMCPClient:
+            lifecycle_events.append("enter")
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            lifecycle_events.append("exit")
+
+    monkeypatch.setattr(client_mod, "StdioTransport", DummyTransport)
+    monkeypatch.setattr(client_mod, "Client", DummyFastMCPClient)
+
+    async with AllBrainClient(
+        project="proj",
+        agent="worker-1",
+        db_path="db.sqlite",
+        server_cwd="srv",
+        tool_profile="full",
+        timeout_seconds=45.0,
+    ) as client:
+        assert client._client is not None
+        # Second connect() is a no-op
+        assert await client.connect() is client
+
+    assert client._client is None
+    assert lifecycle_events == ["enter", "exit"]
+    cmd, args, cwd = transport_calls[0]
+    assert cmd == "uv"
+    assert "--tool-profile" in args and "full" in args
+    assert "--db-path" in args and "db.sqlite" in args
+    assert cwd == "srv"
+
+    # Explicit connect/close
+    client2 = AllBrainClient(project=".", agent="worker-2")
+    await client2.connect()
+    assert client2._client is not None
+    await client2.close()
+    assert client2._client is None
+
+
+@pytest.mark.asyncio
+async def test_call_tool_escape_hatch_and_core_profile_methods() -> None:
+    client = AllBrainClient(project=".", agent="code-agent")
+    fake = FakeMCPClient(
+        [
+            response({"ok": True, "data": {"custom": 42}}),
+            response({"ok": True, "data": {"matches": [{"id": "m1"}], "mode": "similar_workflows"}}),
+            response({"ok": True, "data": {"branch": "main", "commits": []}}),
+            response({"ok": True, "data": {"next_step": "ship", "task_counts": {"open": 1}}}),
+            response({"ok": True, "data": {"snapshot_id": 7, "reused": False}}),
+        ]
+    )
+    client._client = fake  # type: ignore[assignment]
+
+    assert await client.call_tool("any_tool", {"x": 1}) == {"custom": 42}
+    mem = await client.retrieve_memory(
+        "auth",
+        scope="project",
+        kind="decision",
+        top_k=3,
+        limit=100,
+        all_projects=True,
+        include_embeddings=True,
+    )
+    assert mem["matches"] == [{"id": "m1"}]
+    git = await client.git_info(info_type="status", limit=10, include_diff=True, paths=["src/auth.py"])
+    assert git["branch"] == "main"
+    orch = await client.orchestrate_project(limit=150, include_git=False, detail="full")
+    assert orch["next_step"] == "ship"
+    snap = await client.create_snapshot(limit=500, include_derived=True, force=True)
+    assert snap["snapshot_id"] == 7
+
+    assert fake.calls == [
+        ("any_tool", {"x": 1}),
+        (
+            "retrieve_memory",
+            {
+                "query": "auth",
+                "scope": "project",
+                "top_k": 3,
+                "limit": 100,
+                "all_projects": True,
+                "include_embeddings": True,
+                "include_superseded": False,
+                "kind": "decision",
+            },
+        ),
+        ("git_info", {"info_type": "status", "limit": 10, "include_diff": True, "paths": ["src/auth.py"]}),
+        ("orchestrate_project", {"limit": 150, "include_git": False, "detail": "full"}),
+        ("create_snapshot", {"limit": 500, "include_derived": True, "force": True}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_workflow_methods_and_updated_parameters() -> None:
+    event_dict = {
+        "id": "01900000-0000-7000-8000-000000000099",
+        "project_id": 1,
+        "session_id": 2,
+        "agent_id": "code-agent",
+        "type": "note",
+        "source": "agent",
+        "payload": {"k": "v"},
+        "created_at": "2026-07-02T20:00:00Z",
+    }
+    client = AllBrainClient(project=".", agent="code-agent")
+    fake = FakeMCPClient(
+        [
+            response({"ok": True, "data": {"events": [event_dict], "next_cursor": "c-2", "has_more": True}}),
+            response({"ok": True, "data": {"events": [event_dict], "count": 1}}),
+            response({"ok": True, "data": {"relations": [], "entity": "auth"}}),
+            response({"ok": True, "data": {"claimed": True, "queue_item_id": "q-1", "lease_id": "l-1"}}),
+            response({"ok": True, "data": {"renewed": True, "lease_id": "l-1"}}),
+            response({"ok": True, "data": {"completed": True, "queue_item_id": "q-1"}}),
+            response({"ok": True, "data": {"failed": True, "requeued": False}}),
+            response({"ok": True, "data": {"session_id": 5, "status": "closed"}}),
+            response({"ok": True, "data": {"session_count": 3}}),
+            response({"ok": True, "data": {"next_step": "continue"}}),
+            response(
+                {
+                    "ok": True,
+                    "data": {
+                        "project_resume": {},
+                        "sessions": [],
+                        "memory": [],
+                        "recent_events": [],
+                    },
+                }
+            ),
+            response(
+                {
+                    "ok": True,
+                    "data": {
+                        "run_id": "r-2",
+                        "objective": {"goal": "test"},
+                        "decision": {"state": "DECISION"},
+                        "stages": [],
+                    },
+                }
+            ),
+        ]
+    )
+    client._client = fake  # type: ignore[assignment]
+
+    events = await client.list_events(
+        cursor="c-1",
+        summary=True,
+        include_quarantined=True,
+        order="desc",
+        limit=10,
+    )
+    assert len(events) == 1 and events[0].id == event_dict["id"]
+
+    batch = await client.save_events([{"type": "note", "payload": {"k": "v"}}])
+    assert batch["count"] == 1
+
+    kg = await client.query_knowledge_graph(entity="auth", as_of="2026-07-02T00:00:00Z", limit=50, full_history=True)
+    assert kg["entity"] == "auth"
+
+    claimed = await client.claim_task(workflow_id="wf-1", lease_ttl_seconds=60)
+    assert claimed["claimed"] is True
+
+    renewed = await client.renew_task_lease("q-1", "l-1", lease_ttl_seconds=90)
+    assert renewed["renewed"] is True
+
+    completed = await client.complete_task("q-1", "l-1", "done", artifacts=["a.py"])
+    assert completed["completed"] is True
+
+    failed = await client.fail_task("q-1", "l-1", "boom", requeue=False)
+    assert failed["requeued"] is False
+
+    closed = await client.close_session(5, reason="completed")
+    assert closed["status"] == "closed"
+
+    summary = await client.summarize_sessions(limit=25, include_empty=True, detail_limit=5)
+    assert summary["session_count"] == 3
+
+    resumed = await client.resume_project(limit=100, detail="full", include_quarantined=True)
+    assert resumed.next_step == "continue"
+
+    await client.get_context_pack(task_id="t-1", query="auth", full_history=True)
+
+    await client.run_decision_pipeline(
+        {"goal": "test"},
+        simulate_before_execute=True,
+        counterfactual_limit=100,
+        regret_threshold=0.4,
+        scenarios_limit=200,
+        scenario_recommendation_threshold=0.6,
+        foresight_limit=300,
+        max_horizon=4,
+    )
+
+    assert fake.calls[0] == (
+        "list_events",
+        {"limit": 10, "cursor": "c-1", "summary": True, "include_quarantined": True, "order": "desc"},
+    )
+    assert fake.calls[1] == ("save_events", {"events": [{"type": "note", "payload": {"k": "v"}}]})
+    assert fake.calls[2] == (
+        "query_knowledge_graph",
+        {"limit": 50, "full_history": True, "entity": "auth", "as_of": "2026-07-02T00:00:00Z"},
+    )
+    assert fake.calls[3] == ("claim_task", {"lease_ttl_seconds": 60, "workflow_id": "wf-1"})
+    assert fake.calls[4] == ("renew_task_lease", {"queue_item_id": "q-1", "lease_id": "l-1", "lease_ttl_seconds": 90})
+    assert fake.calls[5] == (
+        "complete_task",
+        {"queue_item_id": "q-1", "lease_id": "l-1", "output": "done", "artifacts": ["a.py"]},
+    )
+    assert fake.calls[6] == (
+        "fail_task",
+        {"queue_item_id": "q-1", "lease_id": "l-1", "reason": "boom", "requeue": False},
+    )
+    assert fake.calls[7] == ("close_session", {"session_id": 5, "reason": "completed"})
+    assert fake.calls[8] == ("summarize_sessions", {"limit": 25, "include_empty": True, "detail_limit": 5})
+    assert fake.calls[9] == (
+        "resume_project",
+        {"limit": 100, "include_git": True, "use_snapshot": True, "detail": "full", "include_quarantined": True},
+    )
+    assert fake.calls[10][1]["full_history"] is True
+    pipeline_args = fake.calls[11][1]
+    assert pipeline_args["simulate_before_execute"] is True
+    assert pipeline_args["counterfactual_limit"] == 100
+    assert pipeline_args["regret_threshold"] == 0.4
+    assert pipeline_args["scenarios_limit"] == 200
+    assert pipeline_args["scenario_recommendation_threshold"] == 0.6
+    assert pipeline_args["foresight_limit"] == 300
+    assert pipeline_args["max_horizon"] == 4
+
+
+@pytest.mark.asyncio
+async def test_all_new_coordination_and_memory_sdk_methods() -> None:
+    client = AllBrainClient(project=".", agent="code-agent")
+    responses = [response({"ok": True, "data": {"res": i}}) for i in range(17)]
+    fake = FakeMCPClient(responses)
+    client._client = fake  # type: ignore[assignment]
+
+    await client.remember("decision", "Auth switch", "Use JWT", rationale="Fast", files=["auth.py"], tags=["security"])
+    await client.supersede_memory("mem-1", "Auth v2", "Use RS256", importance=4)
+    await client.manage_memory("mem-1", action="pin")
+    await client.get_file_history("src/main.py", limit=10, include_symbols=True)
+    await client.get_event("ev-123")
+    await client.upsert_relation("auth", "depends_on", "crypto", cardinality="many")
+    await client.claim_paths(["src/api.py"], reason="refactoring", ttl_seconds=600)
+    await client.release_paths(paths=["src/api.py"], lock_ids=["lock-1"])
+    await client.list_locks(path_prefix="src/")
+    await client.send_message("verifier", "Please review", channel="review", requires_ack=True)
+    await client.read_inbox(unread_only=True, limit=20)
+    await client.ack_message("msg-42")
+    await client.wait_for_events(since_position=100, types=["task_completed"], timeout_seconds=2.0)
+    await client.request_approval("deploy", "Deploy to prod", task_id="task-deploy", details={"env": "prod"})
+    await client.resolve_approval("appr-1", "approved", comment="Looks good")
+    await client.list_approvals(status="pending", limit=10)
+    await client.resume_with_intent(limit=2000, detail="slim")
+
+    call_tools = [c[0] for c in fake.calls]
+    assert call_tools == [
+        "remember",
+        "supersede_memory",
+        "manage_memory",
+        "get_file_history",
+        "get_event",
+        "upsert_relation",
+        "claim_paths",
+        "release_paths",
+        "list_locks",
+        "send_message",
+        "read_inbox",
+        "ack_message",
+        "wait_for_events",
+        "request_approval",
+        "resolve_approval",
+        "list_approvals",
+        "resume_with_intent",
+    ]

@@ -42,11 +42,23 @@ def test_empty_filtered_history_cannot_fall_back_to_raw_repository(tmp_path: Pat
 
 
 def test_old_poisoned_snapshot_is_replayed_safely(tmp_path: Path):
+    from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+    from allbrain.storage.snapshot_repo import SnapshotRepo
+
     context = make_context(tmp_path)
     append(context, quarantined=True, type="goal_set", payload={"goal": "persisted poison sentinel"})
-    snapshot = create_snapshot_impl(context, force=True, limit=1)
-    assert snapshot.ok, snapshot.error
-    assert "persisted poison sentinel" in json.dumps(snapshot.data)
+    clean_snapshot = create_snapshot_impl(context, force=True, limit=1)
+    assert clean_snapshot.ok, clean_snapshot.error
+    assert "persisted poison sentinel" not in json.dumps(clean_snapshot.data)
+
+    project = context.repository.get_project_by_path(context.project_path)
+    raw_events = context.repository.list_events(project_path=context.project_path, limit=10)
+    poisoned = SnapshotEngine(SnapshotBuilder(), SnapshotRepo(context.repository.engine)).build_snapshot(
+        project_id=project.id,
+        events=raw_events,
+    )
+    assert "persisted poison sentinel" in json.dumps(poisoned.model_dump(mode="json"))
+
     result = resume_project_impl(context, include_git=False, use_snapshot=True, detail="full", limit=1)
     assert result.ok, result.error
     assert "persisted poison sentinel" not in json.dumps(result.data)
@@ -198,8 +210,8 @@ def test_snapshot_keeps_preexisting_intent_history(tmp_path: Path):
     context = make_context(tmp_path)
     append(context, type="task_started", payload={"task": "retained intent sentinel", "task_id": "retained"})
     assert create_snapshot_impl(context, force=True).ok
-    optimized = resume_with_intent_impl(context, include_git=False, use_snapshot=True)
-    replayed = resume_with_intent_impl(context, include_git=False, use_snapshot=False)
+    optimized = resume_with_intent_impl(context, include_git=False, use_snapshot=True, detail="full")
+    replayed = resume_with_intent_impl(context, include_git=False, use_snapshot=False, detail="full")
     assert optimized.ok and replayed.ok
     assert optimized.data["intent_view"] == replayed.data["intent_view"]
     assert optimized.data["intent_graph"] == replayed.data["intent_graph"]

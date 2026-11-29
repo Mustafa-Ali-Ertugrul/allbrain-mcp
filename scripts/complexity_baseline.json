@@ -1,14 +1,6 @@
 {
   "version": 1,
   "violations": {
-    "allbrain/cli/commands/lifecycle.py::register": {
-      "complexity": 1,
-      "lines": 210
-    },
-    "allbrain/cli/main.py::doctor": {
-      "complexity": 16,
-      "lines": 108
-    },
     "allbrain/domains/analysis/failure_memory/reducer.py::FailureMemoryReducer.apply": {
       "complexity": 17,
       "lines": 81

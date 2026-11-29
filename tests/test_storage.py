@@ -225,7 +225,9 @@ def test_list_events_after_rejects_positionless_cursor_on_legacy_schema(tmp_path
                 caused_by TEXT,
                 branch TEXT,
                 created_at TIMESTAMP,
-                stream_position INTEGER
+                stream_position INTEGER,
+                integrity_hash TEXT,
+                meta_json TEXT
             )
             """
         )
@@ -386,7 +388,9 @@ def test_payload_version_column_backfilled_on_old_schema(tmp_path: Path) -> None
                 impact_score REAL,
                 caused_by TEXT,
                 branch TEXT,
-                created_at TIMESTAMP
+                created_at TIMESTAMP,
+                integrity_hash TEXT,
+                meta_json TEXT
             )
             """
         )

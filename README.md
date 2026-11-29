@@ -269,6 +269,34 @@ promotion is recorded. Stored session summaries with hidden source events
 are withheld conservatively, including older summaries created before
 source filtering was added.
 
+## Agent onboarding
+
+The 10-minute agent onboarding walkthrough is in
+[docs/agent-quickstart.md](docs/agent-quickstart.md). Three working flows:
+
+1. **Resume** — a returning agent opens with `get_context_pack()` (or
+   `resume_project()`) and continues from the latest project state, pinned
+   memories, active path locks, recent sessions, and recent events.
+2. **Human-selected handoff** — a human chooses the session or event to
+   continue from with `list_events()`, and the next agent resumes from
+   exactly that point with `get_context_pack(task_id="...")` or
+   `get_context_pack(query="...")`.
+3. **Evidence + complete** — when a task finishes, save `task_completed`
+   with `root_cause`, `solution`, and `verification`; the next context pack
+   carries it as verification evidence, so work is never resumed from memory
+   alone.
+
+The context pack also carries `file_history` (per-file event history with
+real ids), `active_locks` (path locks), `next_step_provenance` (where the
+next-step suggestion comes from), and `verification` evidence. Real event
+ids are reported only when certain; ids are never fabricated.
+
+**Banner and `--sandbox`:** the onboarding banner and `--sandbox` installer
+flow are in development; the exact CLI surface is not frozen, so no
+placeholder CLI commands are documented here. Integration inputs (project,
+agent, database path) can be wired as described in docs/setup.md. No guided
+CLI wizard and no fake session closure are part of this release.
+
 ## Tool count and supported clients
 
 > **Note:** Glama evaluates the balanced 11-tool `core` profile. The full profile remains available for local development.
@@ -333,8 +361,8 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 
 ## Status
 
-- Latest complete local suite: 3,592 passed, 5 skipped; 81 warnings
+- Latest complete local suite: 3,613 passed, 5 skipped; 80 warnings
 - 55 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)
-- Latest local branch-inclusive coverage: **86.88%**, above 85%; [validation evidence, workarounds and limits](docs/memory-followup-verification.md)
+- Latest local branch-inclusive coverage: **86.87%**, above 85%; [validation evidence, workarounds and limits](docs/memory-followup-verification.md)

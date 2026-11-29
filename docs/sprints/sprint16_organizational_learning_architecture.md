@@ -1,4 +1,4 @@
-﻿# Sprint 16 Organizational Learning & Autonomous Improvement Architecture
+# Sprint 16 Organizational Learning & Autonomous Improvement Architecture
 
 Sprint 16 turns collaboration history into explainable organizational learning. The system learns from event history, generates recommendations, and proposes policy updates without hidden mutations.
 

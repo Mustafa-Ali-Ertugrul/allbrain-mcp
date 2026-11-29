@@ -203,18 +203,12 @@ class EventReplayEngine:
                 "competitions": [],
                 "total_competitions": 0,
             },
-            "soft_repair": {
-                "blends": [],
-                "total_blends": 0,
-            },
+            "soft_repair": {"blends": [], "total_blends": 0},
             "meta_scoring": {
                 "profiles": {},
                 "total_updates": 0,
             },
-            "self_play": {
-                "matches": [],
-                "total_matches": 0,
-            },
+            "self_play": {"matches": [], "total_matches": 0},
             "meta_optimizer": {
                 "adaptations": [],
                 "total_adaptations": 0,
@@ -311,7 +305,8 @@ class EventReplayEngine:
             "information_seeking": [],
         }
         for event in ordered[:cursor]:
-            self._apply(state, event, reducers, event_buffers)
+            _ingest_pre_cursor(state, event, reducers, event_buffers)
+        _flush_pre_cursor(state, reducers, event_buffers, cursor)
         frames: list[dict[str, Any]] = []
         for index, event in enumerate(ordered[cursor:end], start=cursor):
             self._apply(state, event, reducers, event_buffers)
@@ -347,18 +342,15 @@ class EventReplayEngine:
         reducers: list[tuple[str, Any]],
         event_buffers: dict[str, list[EventRead]],
     ) -> None:
-        for key, reducer in reducers:
-            reducer.apply(event)
-            state[key] = reducer.all_snapshots()
+        _apply_reducers(state, event, reducers)
         if str(getattr(event, "type", "")) == EventType.BELIEF_DRIFT_DETECTED.value:
             payload = getattr(event, "payload", None)
             if isinstance(payload, dict):
                 context_key = payload.get("context_key", "default")
                 if not isinstance(context_key, str) or not context_key:
                     context_key = "default"
-                bucket = state["drift"].setdefault(context_key, {"context_key": context_key, "count": 0})
-                bucket["count"] = int(bucket.get("count", 0)) + 1
-                state["drift"][context_key] = bucket
+                prev = state["drift"].get(context_key, {"context_key": context_key, "count": 0})
+                state["drift"][context_key] = {"context_key": context_key, "count": int(prev.get("count", 0)) + 1}
         task_id = event.payload.get("task_id")
         if isinstance(task_id, str) and task_id:
             task = state["tasks"].setdefault(task_id, {"task_id": task_id, "status": "unknown"})
@@ -470,13 +462,13 @@ def _copy_state(state: dict[str, Any]) -> dict[str, Any]:
         "uncertainty": dict(state.get("uncertainty", {})),
         "knowledge_gaps": dict(state.get("knowledge_gaps", {})),
         "information_seeking": dict(state.get("information_seeking", {})),
-        "unknown_events": list(state.get("unknown_events", [])),
+        "unknown_events": [dict(item) for item in state.get("unknown_events", [])],
         "belief": dict(state.get("belief", {})),
         "contradiction": dict(state.get("contradiction", {})),
         "revision": dict(state.get("revision", {})),
         "evidence": dict(state.get("evidence", {})),
         "calibration": dict(state.get("calibration", {})),
-        "drift": dict(state.get("drift", {})),
+        "drift": {key: dict(value) for key, value in state.get("drift", {}).items()},
         "reputation": dict(state.get("reputation", {})),
         "arbitration": dict(state.get("arbitration", {})),
         "telemetry": dict(state.get("telemetry", {})),
@@ -606,3 +598,356 @@ def _dict_delta(left: dict[str, Any], right: dict[str, Any]) -> dict[str, dict[s
 
 def _list_delta(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> dict[str, Any]:
     return {"left_count": len(left), "right_count": len(right), "changed": left != right}
+
+
+_SEEN_ID_BUCKETS: dict[str, str] = {
+    "arbitration": "_contexts",
+    "belief": "_contexts",
+    "calibration": "_contexts",
+    "capabilities": "_agents",
+    "contradiction": "_contexts",
+    "learning": "_pairs",
+    "reputation": "_agents",
+    "revision": "_contexts",
+    "routing": "_types",
+    "telemetry": "_agents",
+}
+
+_REDUCER_EVENT_TYPES: dict[str, frozenset[str]] = {
+    "adaptive_recovery": frozenset(
+        {
+            EventType.RECOVERY_CHAIN_CREATED.value,
+            EventType.RECOVERY_STEP_STARTED.value,
+            EventType.RECOVERY_STEP_FAILED.value,
+            EventType.RECOVERY_STEP_SUCCEEDED.value,
+            EventType.RECOVERY_STRATEGY_SWITCHED.value,
+            EventType.ADAPTIVE_RECOVERY_COMPLETED.value,
+        }
+    ),
+    "attention": frozenset(
+        {
+            EventType.ATTENTION_ALLOCATED.value,
+            EventType.RESOURCE_BUDGET_UPDATED.value,
+            EventType.ATTENTION_REALLOCATED.value,
+        }
+    ),
+    "attribution": frozenset(
+        {
+            EventType.SIGNAL_CREDIT_ASSIGNED.value,
+            EventType.SIGNAL_ATTRIBUTION_UPDATED.value,
+            EventType.SIGNAL_IMPORTANCE_CHANGED.value,
+        }
+    ),
+    "causal": frozenset(
+        {
+            EventType.AGENT_COUNTERFACTUAL_RUN.value,
+            EventType.AGENT_CAUSAL_IMPACT_RECORDED.value,
+        }
+    ),
+    "decision": frozenset({EventType.DECISION_COMPUTED.value}),
+    "dynamics": frozenset(
+        {
+            EventType.AGENT_CAPABILITY_DRIFT_DETECTED.value,
+            EventType.AGENT_CAPABILITY_TREND_UPDATED.value,
+            EventType.AGENT_CAPABILITY_FORECAST_UPDATED.value,
+        }
+    ),
+    "episodic": frozenset(
+        {
+            EventType.EPISODE_CREATED.value,
+            EventType.EPISODE_RETRIEVED.value,
+            EventType.EPISODE_FORGOTTEN.value,
+        }
+    ),
+    "evidence": frozenset(
+        {
+            EventType.EVIDENCE_RECORDED.value,
+            EventType.TRUST_UPDATED.value,
+        }
+    ),
+    "failure_memory": frozenset(
+        {
+            EventType.FAILURE_MEMORY_STORED.value,
+            EventType.FAILURE_MEMORY_RETRIEVED.value,
+            EventType.FAILURE_PATTERN_DETECTED.value,
+            EventType.RECOVERY_EXPERIENCE_UPDATED.value,
+            EventType.RECOVERY_LEARNING_APPLIED.value,
+            EventType.RECOVERY_COMPLETED.value,
+            EventType.RECOVERY_FAILED.value,
+        }
+    ),
+    "fusion": frozenset(
+        {
+            EventType.FUSION_COMPUTED.value,
+            EventType.SIGNAL_CALIBRATED.value,
+        }
+    ),
+    "learning_safety": frozenset(
+        {
+            EventType.EXPLORATION_TRIGGERED.value,
+            EventType.SIMULATION_WEIGHT_CAPPED.value,
+            EventType.LEARNING_DRIFT_DETECTED.value,
+        }
+    ),
+    "meta_meta_scoring": frozenset({EventType.EVALUATOR_PROFILE_UPDATED.value}),
+    "meta_optimizer": frozenset(
+        {
+            EventType.WEIGHTS_ADAPTED.value,
+            EventType.META_OPTIMIZER_GUARDED.value,
+        }
+    ),
+    "meta_policy": frozenset(
+        {
+            EventType.POLICY_EVALUATED.value,
+            EventType.POLICY_UPDATED.value,
+            EventType.POLICY_DIVERGENCE_DETECTED.value,
+        }
+    ),
+    "meta_scoring": frozenset({EventType.SCORING_PROFILE_UPDATED.value}),
+    "mitigation_learning": frozenset(
+        {
+            EventType.OUTCOME_MEASURED.value,
+            EventType.MITIGATION_EVALUATED.value,
+            EventType.STRATEGY_UPDATED.value,
+            EventType.POLICY_IMPROVED.value,
+        }
+    ),
+    "objective_system": frozenset(
+        {
+            EventType.OBJECTIVE_UPDATED.value,
+            EventType.OBJECTIVE_REBALANCED.value,
+        }
+    ),
+    "policy_competition": frozenset({EventType.COMPETITION_HELD.value}),
+    "policy_routing": frozenset(
+        {
+            EventType.POLICY_FAMILY_SELECTED.value,
+            EventType.FAMILY_CANDIDATE_EVALUATED.value,
+        }
+    ),
+    "predictive_failure": frozenset(
+        {
+            EventType.PREDICTIVE_SIGNAL_DETECTED.value,
+            EventType.FAILURE_RISK_COMPUTED.value,
+            EventType.FAILURE_PREDICTED.value,
+            EventType.PROACTIVE_MITIGATION_PLANNED.value,
+            EventType.PROACTIVE_RECOVERY_EXECUTED.value,
+            EventType.FAILURE_AVOIDED.value,
+        }
+    ),
+    "recovery_consensus": frozenset(
+        {
+            EventType.RECOVERY_STRATEGIES_GENERATED.value,
+            EventType.RECOVERY_STRATEGY_EVALUATED.value,
+            EventType.RECOVERY_CONSENSUS_REACHED.value,
+            EventType.RECOVERY_STRATEGY_REJECTED.value,
+            EventType.RECOVERY_STRATEGY_SELECTED.value,
+        }
+    ),
+    "resilience": frozenset(
+        {
+            EventType.RESILIENCE_ANOMALY_DETECTED.value,
+            EventType.RESILIENCE_RECOVERY_PLANNED.value,
+            EventType.RESILIENCE_RECOVERY_CANCELLED.value,
+            EventType.RESILIENCE_SNAPSHOT_CREATED.value,
+            EventType.RESILIENCE_FAILURE_ANALYZED.value,
+            EventType.RECOVERY_FAILED.value,
+        }
+    ),
+    "self_play": frozenset({EventType.MATCH_PLAYED.value}),
+    "self_repair": frozenset(
+        {
+            EventType.POLICY_SNAPSHOTTED.value,
+            EventType.POLICY_VALIDATION_FAILED.value,
+            EventType.ROLLBACK_TRIGGERED.value,
+            EventType.ROLLBACK_COMPLETED.value,
+            EventType.SYSTEM_RECOVERED.value,
+        }
+    ),
+    "semantic": frozenset(
+        {
+            EventType.SEMANTIC_CONCEPT_CREATED.value,
+            EventType.SEMANTIC_CONCEPT_UPDATED.value,
+            EventType.SEMANTIC_CONCEPT_FORGOTTEN.value,
+        }
+    ),
+    "soft_repair": frozenset({EventType.POLICY_BLENDED.value}),
+    "tradeoff": frozenset(
+        {
+            EventType.TRADEOFF_ANALYZED.value,
+            EventType.UTILITY_COMPUTED.value,
+        }
+    ),
+    "value_alignment": frozenset({EventType.ALIGNMENT_FAILED.value}),
+    "workspace": frozenset(
+        {
+            EventType.WORKSPACE_UPDATED.value,
+            EventType.WORKSPACE_ITEM_ADDED.value,
+            EventType.WORKSPACE_ITEM_REMOVED.value,
+        }
+    ),
+}
+
+
+def _should_snapshot_reducer(key: str, reducer: Any, event_type: str) -> bool:
+    bucket_attr = _SEEN_ID_BUCKETS.get(key)
+    if bucket_attr is not None:
+        return bool(getattr(reducer, bucket_attr, None))
+    handled = _REDUCER_EVENT_TYPES.get(key)
+    return handled is None or event_type in handled
+
+
+def _apply_reducers(
+    state: dict[str, Any],
+    event: EventRead,
+    reducers: list[tuple[str, Any]],
+) -> None:
+    first_pass = "default" not in state.get("workspace", {})
+    event_type = str(getattr(event, "type", ""))
+    for key, reducer in reducers:
+        reducer.apply(event)
+        if first_pass or _should_snapshot_reducer(key, reducer, event_type):
+            state[key] = reducer.all_snapshots()
+
+
+def _rebuild_learning_buffer(state: dict[str, Any], events: list[EventRead]) -> None:
+    learning_state = LearningStateBuilder().build(events)
+    state["organizational_learning"] = learning_state
+    state["recommendations"] = learning_state["recommendations"]
+    state["policy_updates"] = learning_state["policy_updates"]
+
+
+_BUFFER_DISPATCH: tuple[tuple[Any, str, Any], ...] = (
+    (
+        _is_collaboration_event,
+        "collaboration",
+        lambda s, evts: s.__setitem__("collaboration", CollaborationStateBuilder().build(evts)),
+    ),
+    (_is_learning_event, "learning", _rebuild_learning_buffer),
+    (
+        _is_governance_event,
+        "governance",
+        lambda s, evts: s.__setitem__("governance", GovernanceStateBuilder().build(evts)),
+    ),
+    (
+        _is_runtime_core_event,
+        "runtime_core",
+        lambda s, evts: s.__setitem__("runtime_core", RuntimeCoreStateBuilder().build(evts)),
+    ),
+    (_is_world_event, "world", lambda s, evts: s.__setitem__("world", WorldStateBuilder().build(evts))),
+    (
+        _is_counterfactual_event,
+        "counterfactual",
+        lambda s, evts: s.__setitem__("counterfactual", CounterfactualProjection().build(evts)),
+    ),
+    (
+        _is_scenario_event,
+        "scenarios",
+        lambda s, evts: s.__setitem__("scenarios", ScenarioProjection().build(evts)),
+    ),
+    (
+        _is_foresight_event,
+        "foresight",
+        lambda s, evts: s.__setitem__("foresight", ForesightProjection().build(evts)),
+    ),
+    (
+        _is_meta_reasoning_event,
+        "meta_reasoning",
+        lambda s, evts: s.__setitem__("reasoning", MetaReasoningProjection().build(evts)),
+    ),
+    (
+        _is_uncertainty_event,
+        "uncertainty",
+        lambda s, evts: s.__setitem__("uncertainty", UncertaintyProjection().build(evts)),
+    ),
+    (
+        _is_knowledge_gap_event,
+        "knowledge_gaps",
+        lambda s, evts: s.__setitem__("knowledge_gaps", _build_knowledge_gap_projection(evts)),
+    ),
+    (
+        _is_information_seeking_event,
+        "information_seeking",
+        lambda s, evts: s.__setitem__("information_seeking", InformationSeekingProjection().build(evts)),
+    ),
+)
+
+
+def _apply_pre_cursor_state(state: dict[str, Any], event: EventRead) -> None:
+    if str(getattr(event, "type", "")) == EventType.BELIEF_DRIFT_DETECTED.value:
+        payload = getattr(event, "payload", None)
+        if isinstance(payload, dict):
+            context_key = payload.get("context_key", "default")
+            if not isinstance(context_key, str) or not context_key:
+                context_key = "default"
+            prev = state["drift"].get(context_key, {"context_key": context_key, "count": 0})
+            state["drift"][context_key] = {"context_key": context_key, "count": int(prev.get("count", 0)) + 1}
+    _apply_pre_cursor_task(state, event)
+    if not _is_known_event(event.type):
+        state.setdefault("unknown_events", []).append({"id": event.id, "type": event.type})
+        foundations = state.setdefault(
+            "foundations",
+            {"ordering": "uuid7", "payload_version": 1, "unknown_event_count": 0},
+        )
+        foundations["unknown_event_count"] = int(foundations.get("unknown_event_count", 0)) + 1
+    if event.type == EventType.SELECTION_DECISION.value:
+        state["decisions"].append(
+            {
+                "task_id": event.payload.get("task_id"),
+                "agent_id": event.payload.get("agent_id"),
+                "total_score": event.payload.get("total_score"),
+                "event_id": event.id,
+            }
+        )
+
+
+def _apply_pre_cursor_task(state: dict[str, Any], event: EventRead) -> None:
+    task_id = event.payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return
+    task = state["tasks"].setdefault(task_id, {"task_id": task_id, "status": "unknown"})
+    if event.type == EventType.TASK_CREATED.value:
+        task["status"] = "created"
+        task["goal"] = event.payload.get("goal")
+    elif event.type == EventType.TASK_ASSIGNED.value:
+        task["status"] = "assigned"
+        task["agent_id"] = event.payload.get("agent_id") or event.agent_id
+    elif event.type == EventType.TASK_STARTED.value:
+        task["status"] = "started"
+    elif event.type == EventType.TASK_COMPLETED.value:
+        task["status"] = "completed"
+    elif event.type == EventType.TASK_FAILED.value:
+        task["status"] = "failed"
+        task["failure"] = event.payload.get("reason") or event.payload.get("error")
+        state["failures"].append({"task_id": task_id, "event_id": event.id, "reason": task["failure"]})
+    elif event.type == EventType.TASK_BLOCKED.value:
+        task["status"] = "blocked"
+
+
+def _ingest_pre_cursor(
+    state: dict[str, Any],
+    event: EventRead,
+    reducers: list[tuple[str, Any]],
+    event_buffers: dict[str, list[EventRead]],
+) -> None:
+    for _key, reducer in reducers:
+        reducer.apply(event)
+    _apply_pre_cursor_state(state, event)
+    for matches, buffer_key, _rebuild in _BUFFER_DISPATCH:
+        if matches(event):
+            event_buffers[buffer_key].append(event)
+
+
+def _flush_pre_cursor(
+    state: dict[str, Any],
+    reducers: list[tuple[str, Any]],
+    event_buffers: dict[str, list[EventRead]],
+    cursor: int,
+) -> None:
+    if cursor <= 0:
+        return
+    for key, reducer in reducers:
+        state[key] = reducer.all_snapshots()
+    for _matches, buffer_key, rebuild in _BUFFER_DISPATCH:
+        if event_buffers[buffer_key]:
+            rebuild(state, event_buffers[buffer_key])

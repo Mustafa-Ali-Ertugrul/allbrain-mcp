@@ -52,13 +52,19 @@ def _backfill(connection) -> None:
 
 
 def upgrade() -> None:
-    op.add_column("event", sa.Column("integrity_hash", sa.String(length=64), nullable=True))
-    op.add_column("event", sa.Column("meta_json", sa.Text(), nullable=True))
-
     connection = op.get_bind()
+    inspector = sa.inspect(connection)
+    existing_columns = {column["name"] for column in inspector.get_columns("event")}
+    if "integrity_hash" not in existing_columns:
+        op.add_column("event", sa.Column("integrity_hash", sa.String(length=64), nullable=True))
+    if "meta_json" not in existing_columns:
+        op.add_column("event", sa.Column("meta_json", sa.Text(), nullable=True))
+
     _backfill(connection)
 
-    op.create_index("ix_event_integrity_hash", "event", ["integrity_hash"], unique=False)
+    existing_indexes = {index["name"] for index in inspector.get_indexes("event")}
+    if "ix_event_integrity_hash" not in existing_indexes:
+        op.create_index("ix_event_integrity_hash", "event", ["integrity_hash"], unique=False)
 
 
 def downgrade() -> None:

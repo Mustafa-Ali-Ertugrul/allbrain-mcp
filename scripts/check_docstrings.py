@@ -35,7 +35,7 @@ def main() -> int:
         if "__pycache__" in str(py_file):
             continue
         try:
-            source = py_file.read_text(encoding="utf-8")
+            source = py_file.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError) as exc:
             print(f"ERROR: Failed to read {py_file}: {exc}", file=sys.stderr)
             return 1

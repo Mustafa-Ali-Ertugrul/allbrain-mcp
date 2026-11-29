@@ -4,14 +4,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import func, update
+from sqlalchemy import func, or_, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
-from allbrain.config import canonicalize_project_path
 from allbrain.domains.memory.foundations.versioning import current_payload_version
 from allbrain.events import EventType
 from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash, verify_hash_chain
@@ -29,12 +28,104 @@ from allbrain.storage.event_read import event_to_read
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
 
+GRAPH_EVENT_TYPES: tuple[str, ...] = (
+    EventType.KNOWLEDGE_RELATION_ASSERTED.value,
+    EventType.KNOWLEDGE_RELATION_RETRACTED.value,
+    EventType.QUARANTINE_LIFTED.value,
+    "KNOWLEDGE_RELATION_ASSERTED",
+    "KNOWLEDGE_RELATION_RETRACTED",
+    "QUARANTINE_LIFTED",
+)
+
 
 def _canonical_event_type(value: str) -> str:
     try:
         return normalize_event_type_name(value)
     except ValueError:
         return value
+
+
+def _normalize_filter_path(file_path: str) -> str:
+    normalized = file_path.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if normalized != "/":
+        normalized = normalized.rstrip("/")
+    return normalized
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _apply_path_and_text_filters(
+    statement: Any,
+    *,
+    file_path: str | None = None,
+    text_query: str | None = None,
+) -> Any:
+    if file_path is not None:
+        norm_path = _normalize_filter_path(file_path)
+        if norm_path:
+            norm_col = func.replace(col(Event.file_path), "\\", "/")
+            escaped = _escape_like(norm_path)
+            prefix_pattern = f"{escaped}%" if norm_path == "/" else f"{escaped}/%"
+            statement = statement.where(
+                or_(
+                    norm_col == norm_path,
+                    norm_col.like(prefix_pattern, escape="\\"),
+                )
+            )
+    if text_query is not None:
+        cleaned_query = text_query.strip()
+        if cleaned_query:
+            escaped_q = _escape_like(cleaned_query.lower())
+            like_pattern = f"%{escaped_q}%"
+            statement = statement.where(
+                or_(
+                    func.lower(col(Event.payload_json)).like(like_pattern, escape="\\"),
+                    func.lower(func.coalesce(col(Event.task_hint), "")).like(like_pattern, escape="\\"),
+                    func.lower(func.coalesce(col(Event.file_path), "")).like(like_pattern, escape="\\"),
+                )
+            )
+    return statement
+
+
+def _apply_event_filters(
+    statement: Any,
+    *,
+    session_id: int | None = None,
+    agent_id: str | None = None,
+    type: str | None = None,
+    types: list[str] | set[str] | None = None,
+    exclude_types: list[str] | set[str] | None = None,
+    file_path: str | None = None,
+    text_query: str | None = None,
+    branch: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> Any:
+    if session_id is not None:
+        statement = statement.where(Event.session_id == session_id)
+    if agent_id is not None:
+        statement = statement.where(Event.agent_id == agent_id)
+    if type is not None:
+        statement = statement.where(Event.type == _canonical_event_type(type))
+    if types:
+        canonical_types = sorted({_canonical_event_type(item) for item in types if item})
+        if canonical_types:
+            statement = statement.where(col(Event.type).in_(canonical_types))
+    if exclude_types:
+        canonical_excluded = sorted({_canonical_event_type(item) for item in exclude_types if item})
+        if canonical_excluded:
+            statement = statement.where(col(Event.type).not_in(canonical_excluded))
+    if branch is not None:
+        statement = statement.where(Event.branch == branch)
+    if since is not None:
+        statement = statement.where(col(Event.created_at) >= since)
+    if until is not None:
+        statement = statement.where(col(Event.created_at) <= until)
+    return _apply_path_and_text_filters(statement, file_path=file_path, text_query=text_query)
 
 
 class EventRepository:
@@ -153,6 +244,24 @@ class EventRepository:
         """Append an event and return its public read model."""
         return event_to_read(self.append_event(**kwargs))
 
+    def _validate_relation_payload(
+        self, db: DbSession, *, project_id: int | None, event_type: str, payload: dict[str, Any]
+    ) -> None:
+        if event_type == EventType.KNOWLEDGE_RELATION_ASSERTED.value:
+            KnowledgeRelation.model_validate(payload)
+            return
+        if event_type == EventType.KNOWLEDGE_RELATION_RETRACTED.value:
+            retraction = KnowledgeRelationRetraction.model_validate(payload)
+            target = db.get(Event, retraction.source_event_id)
+            if (
+                target is None
+                or target.project_id != project_id
+                or _canonical_event_type(target.type) != EventType.KNOWLEDGE_RELATION_ASSERTED.value
+            ):
+                raise UserInputError(
+                    "source_event_id must reference a knowledge relation assertion in the same project"
+                )
+
     def _append_event_core(
         self,
         db: DbSession,
@@ -174,34 +283,27 @@ class EventRepository:
         session = self.sessions.get_session(db, session_id)
         if session is None:
             raise UserInputError(f"session_id {session_id} does not exist")
-        if caused_by is not None and db.get(Event, caused_by) is None:
-            raise UserInputError(f"caused_by event {caused_by} does not exist")
 
         project = self.projects.get_or_create_project(db, project_path)
         if session.project_id != project.id:
             raise UserInputError("session_id does not belong to project_path")
+        if caused_by is not None:
+            parent = db.get(Event, caused_by)
+            if parent is None or parent.project_id != project.id:
+                raise UserInputError(f"caused_by event {caused_by} does not exist in project")
 
         # Defense-in-depth: always redact secrets from payload at storage layer
         payload = sanitize_payload(payload)
-        if type == EventType.KNOWLEDGE_RELATION_ASSERTED.value:
-            KnowledgeRelation.model_validate(payload)
-        if type == EventType.KNOWLEDGE_RELATION_RETRACTED.value:
-            retraction = KnowledgeRelationRetraction.model_validate(payload)
-            target = db.get(Event, retraction.source_event_id)
-            if (
-                target is None
-                or target.project_id != project.id
-                or _canonical_event_type(target.type) != EventType.KNOWLEDGE_RELATION_ASSERTED.value
-            ):
-                raise UserInputError(
-                    "source_event_id must reference a knowledge relation assertion in the same project"
-                )
+        self._validate_relation_payload(db, project_id=project.id, event_type=type, payload=payload)
         if not isinstance(payload, dict):
             payload = {"value": payload}
 
         # Lightweight tamper-evidence: chain hash over previous event payload.
         prev_hash = self._latest_integrity_hash(db, project_id=project.id or 0)
         payload = attach_integrity_hash(payload, prev_hash)
+        integrity_hash = extract_integrity_hash(payload)
+        meta = payload.get("_meta")
+        meta_json = _dumps_json(meta) if isinstance(meta, dict) else None
 
         bound_agent_id = agent_id or session.agent_name
         # Atomically claim the next stream position: a single UPDATE ... RETURNING
@@ -234,6 +336,8 @@ class EventRepository:
             branch=branch or bound_agent_id,
             created_at=utc_now(),
             stream_position=next_position,
+            integrity_hash=integrity_hash,
+            meta_json=meta_json,
         )
         db.add(event)
         return event
@@ -253,6 +357,8 @@ class EventRepository:
         previous = db.exec(statement).first()
         if previous is None:
             return None
+        if previous.integrity_hash:
+            return previous.integrity_hash
         try:
             payload = _loads_json(previous.payload_json)
         except Exception:
@@ -266,6 +372,10 @@ class EventRepository:
         session_id: int | None = None,
         agent_id: str | None = None,
         type: str | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
         branch: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -275,19 +385,19 @@ class EventRepository:
         if project is None:
             return []
         with open_session(self.engine) as db:
-            statement = select(Event).where(Event.project_id == project.id)
-            if session_id is not None:
-                statement = statement.where(Event.session_id == session_id)
-            if agent_id is not None:
-                statement = statement.where(Event.agent_id == agent_id)
-            if type is not None:
-                statement = statement.where(Event.type == type)
-            if branch is not None:
-                statement = statement.where(Event.branch == branch)
-            if since is not None:
-                statement = statement.where(col(Event.created_at) >= since)
-            if until is not None:
-                statement = statement.where(col(Event.created_at) <= until)
+            statement = _apply_event_filters(
+                select(Event).where(Event.project_id == project.id),
+                session_id=session_id,
+                agent_id=agent_id,
+                type=type,
+                types=types,
+                exclude_types=exclude_types,
+                file_path=file_path,
+                text_query=text_query,
+                branch=branch,
+                since=since,
+                until=until,
+            )
             # Order by the database-authoritative stream position rather than
             # UUIDv7 id so clock skew across hosts cannot reorder events.
             statement = statement.order_by(col(Event.stream_position).desc(), col(Event.id).desc()).limit(limit)
@@ -316,6 +426,23 @@ class EventRepository:
                 if event.caused_by and not is_quarantined(_loads_json(event.payload_json))
             }
 
+    @staticmethod
+    def _summary_session_ids(event: EventRead) -> set[int] | None:
+        payload_session_id = event.payload.get("session_id", event.session_id)
+        if isinstance(payload_session_id, str) and payload_session_id.isascii() and payload_session_id.isdigit():
+            try:
+                payload_session_id = int(payload_session_id)
+            except ValueError:
+                return None
+        if (
+            type(payload_session_id) is not int
+            or not 1 <= payload_session_id <= 9223372036854775807
+            or type(event.session_id) is not int
+            or not 1 <= event.session_id <= 9223372036854775807
+        ):
+            return None
+        return {event.session_id, payload_session_id}
+
     def _unsafe_summary_ids(
         self,
         db: DbSession,
@@ -330,22 +457,11 @@ class EventRepository:
         for event in events:
             if event.type != EventType.SESSION_SUMMARY.value:
                 continue
-            payload_session_id = event.payload.get("session_id", event.session_id)
-            if isinstance(payload_session_id, str) and payload_session_id.isascii() and payload_session_id.isdigit():
-                try:
-                    payload_session_id = int(payload_session_id)
-                except ValueError:
-                    unsafe.add(event.id)
-                    continue
-            if (
-                type(payload_session_id) is not int
-                or not 1 <= payload_session_id <= 9223372036854775807
-                or type(event.session_id) is not int
-                or not 1 <= event.session_id <= 9223372036854775807
-            ):
+            event_sessions = self._summary_session_ids(event)
+            if event_sessions is None:
                 unsafe.add(event.id)
                 continue
-            sources[event.id] = {event.session_id, payload_session_id}
+            sources[event.id] = event_sessions
         session_ids = set().union(*sources.values()) if sources else set()
         unchecked = session_ids - session_safety.keys()
         if unchecked:
@@ -379,6 +495,11 @@ class EventRepository:
         *,
         project_path: str | Path | None,
         since: datetime | None = None,
+        since_position: int | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
         limit: int = 50,
         exclude_unsafe_summaries: bool = False,
     ) -> list[EventRead]:
@@ -394,9 +515,16 @@ class EventRepository:
         batch_size = max(100, min(limit, 500))
         with open_session(self.engine) as db:
             while len(visible) < limit:
-                statement = select(Event).where(Event.project_id == project.id)
-                if since is not None:
-                    statement = statement.where(col(Event.created_at) >= since)
+                statement = _apply_event_filters(
+                    select(Event).where(Event.project_id == project.id),
+                    types=types,
+                    exclude_types=exclude_types,
+                    file_path=file_path,
+                    text_query=text_query,
+                    since=since,
+                )
+                if since_position is not None:
+                    statement = statement.where(col(Event.stream_position) > since_position)
                 if position is not None:
                     statement = statement.where(col(Event.stream_position) < position)
                 rows = db.exec(statement.order_by(col(Event.stream_position).desc()).limit(batch_size)).all()
@@ -431,7 +559,7 @@ class EventRepository:
             raise UserInputError("batch_size must be an integer between 1 and 5000")
         events: list[EventRead] = []
         scanned = 0
-        canonical_path = canonicalize_project_path(project_path)
+        canonical_path = self.projects.resolve_project_path(project_path)
         with open_session(self.engine) as db:
             if self.engine.dialect.name == "sqlite":
                 db.connection().exec_driver_sql("BEGIN")
@@ -440,29 +568,28 @@ class EventRepository:
             project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
             if project is None:
                 return [], 0
+            scanned = int(db.exec(select(func.count(col(Event.id))).where(Event.project_id == project.id)).one())
             position: int | None = None
             while True:
-                statement = select(Event).where(Event.project_id == project.id)
+                statement = select(Event).where(
+                    Event.project_id == project.id,
+                    col(Event.type).in_(GRAPH_EVENT_TYPES),
+                )
                 if position is not None:
                     statement = statement.where(col(Event.stream_position) > position)
                 rows = db.exec(statement.order_by(col(Event.stream_position)).limit(batch_size)).all()
                 if not rows:
                     break
-                scanned += len(rows)
-                events.extend(
-                    event_to_read(row) for row in rows
-                    if _canonical_event_type(row.type) in (
-                        EventType.KNOWLEDGE_RELATION_ASSERTED.value, EventType.KNOWLEDGE_RELATION_RETRACTED.value,
-                        EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED",
-                    )
-                )
+                events.extend(event_to_read(row) for row in rows)
                 position = rows[-1].stream_position
                 if len(rows) < batch_size:
                     break
             promoted = {
-                event.caused_by for event in events
+                event.caused_by
+                for event in events
                 if event.type in (EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED")
-                and not event.quarantined and event.caused_by
+                and not event.quarantined
+                and event.caused_by
             }
             return [event for event in events if not event.quarantined or event.id in promoted], scanned
 
@@ -473,6 +600,10 @@ class EventRepository:
         session_id: int | None = None,
         agent_id: str | None = None,
         type: str | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
         branch: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -493,19 +624,19 @@ class EventRepository:
         if project is None:
             return [], False
         with open_session(self.engine) as db:
-            statement = select(Event).where(Event.project_id == project.id)
-            if session_id is not None:
-                statement = statement.where(Event.session_id == session_id)
-            if agent_id is not None:
-                statement = statement.where(Event.agent_id == agent_id)
-            if type is not None:
-                statement = statement.where(Event.type == type)
-            if branch is not None:
-                statement = statement.where(Event.branch == branch)
-            if since is not None:
-                statement = statement.where(col(Event.created_at) >= since)
-            if until is not None:
-                statement = statement.where(col(Event.created_at) <= until)
+            statement = _apply_event_filters(
+                select(Event).where(Event.project_id == project.id),
+                session_id=session_id,
+                agent_id=agent_id,
+                type=type,
+                types=types,
+                exclude_types=exclude_types,
+                file_path=file_path,
+                text_query=text_query,
+                branch=branch,
+                since=since,
+                until=until,
+            )
             if cursor is not None:
                 cursor_position = self._cursor_stream_position(
                     db,
@@ -566,7 +697,7 @@ class EventRepository:
             if agent_id is not None:
                 statement = statement.where(Event.agent_id == agent_id)
             if type is not None:
-                statement = statement.where(Event.type == type)
+                statement = statement.where(Event.type == _canonical_event_type(type))
             if branch is not None:
                 statement = statement.where(Event.branch == branch)
             if since is not None:
@@ -677,14 +808,15 @@ class EventRepository:
         event_cursor: str,
         cursor_name: str,
     ) -> int:
-        cursor = db.get(Event, event_cursor)
-        if cursor is None:
+        row = db.exec(select(Event.project_id, Event.stream_position).where(Event.id == event_cursor)).first()
+        if row is None:
             raise UserInputError(f"{cursor_name} {event_cursor} does not exist")
-        if cursor.project_id != project_id:
+        cursor_project_id, stream_position = row
+        if cursor_project_id != project_id:
             raise UserInputError(f"{cursor_name} {event_cursor} does not belong to project")
-        if cursor.stream_position is None:
+        if stream_position is None:
             raise UserInputError(f"{cursor_name} {event_cursor} has no stream_position")
-        return cursor.stream_position
+        return stream_position
 
     def get_event(self, event_id: str) -> EventRead | None:
         with open_session(self.engine) as db:
@@ -692,6 +824,23 @@ class EventRepository:
             if event is None:
                 return None
             return event_to_read(event)
+
+    def get_events(self, *, project_path: str | Path | None, event_ids: list[str]) -> list[EventRead]:
+        """Return existing events by ID in caller-supplied order, project-scoped.
+
+        Missing IDs are silently skipped; order always matches *event_ids*.
+        """
+        project = self.projects.get_project_by_path(project_path)
+        if project is None or not event_ids:
+            return []
+        with open_session(self.engine) as db:
+            rows = db.exec(
+                select(Event).where(
+                    Event.project_id == project.id, col(Event.id).in_(event_ids)
+                )
+            ).all()
+        by_id = {row.id: row for row in rows}
+        return [event_to_read(by_id[event_id]) for event_id in event_ids if event_id in by_id]
 
     def list_events_by_agents(
         self, *, project_path: str | Path | None, limit: int = 5000

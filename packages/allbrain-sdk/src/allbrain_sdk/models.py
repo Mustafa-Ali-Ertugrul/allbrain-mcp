@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ResourceRead(BaseModel):
@@ -46,7 +46,7 @@ class PromptDescriptor(BaseModel):
     arguments: list[dict[str, Any]] = Field(default_factory=list)
 
 
-ToolProfile = Literal["minimal", "memory", "collaboration", "reasoning", "core", "full"]
+ToolProfile = Literal["minimal", "memory", "collaboration", "reasoning", "coding", "research", "core", "full"]
 
 
 class AllBrainConfig(BaseModel):
@@ -150,11 +150,28 @@ class DecisionPipelineResult(BaseModel):
 class ContextPackResult(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    project: dict[str, Any] | None = None
     project_resume: dict[str, Any] = Field(default_factory=dict)
-    sessions: list[dict[str, Any]] = Field(default_factory=list)
-    memory: list[dict[str, Any]] = Field(default_factory=list)
+    sessions: dict[str, Any] | list[Any] = Field(default_factory=dict)
+    memory: dict[str, Any] | list[Any] = Field(default_factory=dict)
+    knowledge_graph: dict[str, Any] = Field(default_factory=dict)
     recent_events: list[dict[str, Any]] = Field(default_factory=list)
+    pinned_memories: list[dict[str, Any]] = Field(default_factory=list)
+    staleness: dict[str, Any] | None = None
+    sources: dict[str, Any] = Field(default_factory=dict)
     git: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_shapes(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            normalized = dict(data)
+            if "project" in normalized and "project_resume" not in normalized:
+                normalized["project_resume"] = normalized["project"] or {}
+            elif "project_resume" in normalized and "project" not in normalized:
+                normalized["project"] = normalized["project_resume"]
+            return normalized
+        return data
 
 
 class ConflictResult(BaseModel):

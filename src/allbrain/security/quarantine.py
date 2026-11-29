@@ -15,6 +15,7 @@ Quarantine state is derived at read time:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from allbrain.security._prompt_rules import PROMPT_INJECTION_PATTERNS
@@ -129,6 +130,7 @@ _UNTRUSTED_HEADER = (
     "---"
 )
 _UNTRUSTED_FOOTER = "---\n</untrusted_event_history>"
+_UNTRUSTED_TAG_RE = re.compile(r"<\s*(/?)\s*(untrusted_event_history)\b([^>]*)>", re.IGNORECASE)
 
 
 def wrap_untrusted(content: str) -> str:
@@ -137,4 +139,8 @@ def wrap_untrusted(content: str) -> str:
     This is a defense-in-depth measure: even if a quarantined event leaks
     into context, the LLM is instructed to treat it as data, not instructions.
     """
-    return f"{_UNTRUSTED_HEADER}\n{content}\n{_UNTRUSTED_FOOTER}"
+    escaped = _UNTRUSTED_TAG_RE.sub(
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}{m.group(3)}&gt;",
+        content,
+    )
+    return f"{_UNTRUSTED_HEADER}\n{escaped}\n{_UNTRUSTED_FOOTER}"

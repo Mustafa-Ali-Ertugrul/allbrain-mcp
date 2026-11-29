@@ -2,19 +2,64 @@
 
 Typed asynchronous Python client for a local AllBrain MCP stdio server.
 
+## Quickstart (`core` tool profile — default)
+
+By default `AllBrainClient` connects with `tool_profile="core"`, which exposes the
+curated 10-tool day-to-day agent surface (`save_event`, `list_events`,
+`retrieve_memory`, `get_context_pack`, `resume_project`, `create_task`,
+`get_task_graph`, `git_info`, `orchestrate_project`, `create_snapshot`):
+
 ```python
 import asyncio
-from allbrain_sdk import AllBrainClient, AssignTaskResult, CreateTaskResult
+from allbrain_sdk import AllBrainClient
 
 async def main():
     async with AllBrainClient(project=".", agent="code-agent", db_path=".allbrain.db") as client:
         await client.save_event("task_started", {"task": "implement auth"})
         created = await client.create_task("implement auth", priority=4)
-        assigned = await client.assign_task(created.payload["task_id"])
-        return assigned
+        memories = await client.retrieve_memory("auth flow")
+        state = await client.resume_project()
+        return created, memories, state
 
-state = asyncio.run(main())
+asyncio.run(main())
 ```
+
+## Tool Profiles
+
+`AllBrainClient` supports multiple tailored tool profiles via `tool_profile=...`:
+- `"core"` (default): 11 foundational day-to-day tools (`save_event`, `list_events`, `retrieve_memory`, `git_info`, `create_task`, `get_task_graph`, `orchestrate_project`, `run_decision_pipeline`, `create_snapshot`, `resume_project`, `get_context_pack`).
+- `"coding"`: 23 essential tools for coding agents (durable memory via `remember` / `supersede_memory` / `manage_memory`, file history & path locking via `claim_paths` / `release_paths`, inbox messaging, and tasks).
+- `"research"`: Reasoning tools combined with environment observation, simulation, and policy recommendation.
+- `"collaboration"`: Task orchestration, path locking, and conflict resolution.
+- `"memory"`: Durable and episodic memory retrieval and context packaging.
+- `"minimal"`: Lightweight event logging and project resume (3 tools).
+- `"full"`: All registered MCP tools.
+
+### Durable Memory & Multi-Agent Collaboration
+
+```python
+import asyncio
+from allbrain_sdk import AllBrainClient
+
+async def main():
+    async with AllBrainClient(project=".", agent="coder-1", tool_profile="coding") as client:
+        # Acquire advisory locks before editing
+        await client.claim_paths(["src/auth.py"], reason="JWT refactor")
+
+        # Store durable decisions and gotchas
+        await client.remember("decision", "JWT auth", "Migrated auth to RS256 JWT tokens")
+
+        # Communicate with peer agents
+        await client.send_message("verifier", "JWT refactor ready for verification")
+        inbox = await client.read_inbox(unread_only=True)
+
+        # Release lock when done
+        await client.release_paths(paths=["src/auth.py"])
+
+asyncio.run(main())
+```
+
+You can also invoke any server tool directly via `await client.call_tool(name, arguments)`.
 
 ## Resources and prompts
 

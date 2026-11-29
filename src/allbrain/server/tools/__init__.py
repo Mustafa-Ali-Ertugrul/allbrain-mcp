@@ -12,7 +12,7 @@ import allbrain.server.tools
 
 logger = logging.getLogger(__name__)
 
-ToolProfile = Literal["core", "full", "minimal", "memory", "collaboration", "reasoning"]
+ToolProfile = Literal["core", "full", "minimal", "memory", "collaboration", "reasoning", "coding", "research"]
 
 CORE_TOOL_NAMES = frozenset(
     {
@@ -61,12 +61,53 @@ REASONING_TOOL_NAMES = MEMORY_TOOL_NAMES | {
 }
 
 
+CODING_TOOL_NAMES = frozenset(
+    {
+        "get_context_pack",
+        "remember",
+        "supersede_memory",
+        "manage_memory",
+        "retrieve_memory",
+        "get_file_history",
+        "get_event",
+        "list_events",
+        "save_event",
+        "query_knowledge_graph",
+        "upsert_relation",
+        "git_info",
+        "create_task",
+        "update_task",
+        "claim_task",
+        "complete_task",
+        "handoff_task",
+        "get_task_graph",
+        "claim_paths",
+        "release_paths",
+        "list_locks",
+        "send_message",
+        "read_inbox",
+    }
+)
+
+RESEARCH_TOOL_NAMES = REASONING_TOOL_NAMES | {
+    "observe_world",
+    "simulate_action",
+    "rank_alternatives",
+    "explain_decision",
+    "estimate_confidence",
+    "detect_knowledge_gaps",
+    "recommend_policy",
+}
+
+
 def _allowed_for_profile(profile: ToolProfile) -> frozenset[str] | None:
     mapping: dict[ToolProfile, frozenset[str]] = {
         "minimal": MINIMAL_TOOL_NAMES,
         "memory": MEMORY_TOOL_NAMES,
         "collaboration": COLLABORATION_TOOL_NAMES,
         "reasoning": REASONING_TOOL_NAMES,
+        "coding": CODING_TOOL_NAMES,
+        "research": RESEARCH_TOOL_NAMES,
     }
     return mapping.get(profile)  # type: ignore[arg-type]
 
@@ -96,7 +137,7 @@ class _ProfiledToolRegistrar:
 
 
 def register_all_tools(mcp: Any, context: Any, *, tool_profile: ToolProfile = "full") -> frozenset[str]:
-    valid_profiles = {"core", "full", "minimal", "memory", "collaboration", "reasoning"}
+    valid_profiles = {"core", "full", "minimal", "memory", "collaboration", "reasoning", "coding", "research"}
     if tool_profile not in valid_profiles:
         raise ValueError(f"Unknown tool profile: {tool_profile}")
     if tool_profile == "core":
@@ -120,7 +161,7 @@ def register_all_tools(mcp: Any, context: Any, *, tool_profile: ToolProfile = "f
             logger.exception("Failed to load and register tools from domain module: %s", module_name)
             raise
 
-    if tool_profile in ("core",) and registrar.registered != CORE_TOOL_NAMES:
-        missing = sorted(CORE_TOOL_NAMES - registrar.registered)
-        raise RuntimeError(f"Core MCP tool profile is incomplete: {missing}")
+    if tool_profile in ("core", "coding") and allowed is not None and registrar.registered != allowed:
+        missing = sorted(allowed - registrar.registered)
+        raise RuntimeError(f"{tool_profile.capitalize()} MCP tool profile is incomplete: {missing}")
     return frozenset(registrar.registered)

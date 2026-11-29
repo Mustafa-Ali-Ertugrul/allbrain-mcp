@@ -92,7 +92,7 @@ def _measure(node: FunctionNode) -> tuple[int, int]:
 
 def _read_tree(path: Path) -> ast.Module | None:
     try:
-        source = path.read_text(encoding="utf-8")
+        source = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         print(f"ERROR: Failed to read {path}: {exc}", file=sys.stderr)
         return None

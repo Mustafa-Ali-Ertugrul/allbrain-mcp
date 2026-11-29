@@ -1,4 +1,4 @@
-﻿# Sprint 15 Multi-Agent Collaboration & Negotiation Architecture
+# Sprint 15 Multi-Agent Collaboration & Negotiation Architecture
 
 Sprint 15 makes agents first-class collaborators instead of isolated task executors. Collaboration remains event-sourced: teams, delegations, negotiations, proposals, votes, consensus decisions, and supervisor interventions are derived from events.
 

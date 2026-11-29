@@ -2,19 +2,31 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sys
 import urllib.parse
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any
 
 from allbrain.config import default_db_path
 from allbrain.domains.memory.ui import GraphExplorer, MetricsDashboard
-from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+from allbrain.events import EventType
+from allbrain.models.schemas import UserInputError
+from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
+from allbrain.security.quarantine import is_effectively_quarantined
+from allbrain.storage import BrainRepository, init_db
+from allbrain.storage.collab_repository import VALID_APPROVAL_DECISIONS, VALID_APPROVAL_STATUSES
+from allbrain.storage.database import resolve_engine
 
 _DEFAULT_EVENTS_LIMIT = 50
 _MAX_EVENTS_LIMIT = 1000
+_MAX_POST_BODY_BYTES = 64 * 1024
+_ACTIVE_HEARTBEAT_WINDOW = timedelta(minutes=5)
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s]+")
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -27,7 +39,10 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
          background: #0d1117; color: #c9d1d9; padding: 20px; }
   h1 { color: #58a6ff; font-size: 1.5rem; margin-bottom: 4px; }
-  .subtitle { color: #8b949e; font-size: 0.9rem; margin-bottom: 20px; }
+  .subtitle { color: #8b949e; font-size: 0.9rem; margin-bottom: 16px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .toolbar select { background: #161b22; color: #c9d1d9; border: 1px solid #30363d;
+                    border-radius: 6px; padding: 4px 8px; font-size: 0.85rem; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
   .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; }
   .card h2 { font-size: 1rem; color: #58a6ff; margin-bottom: 12px;
@@ -41,7 +56,12 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   .badge-ok { background: #1b4721; color: #7ee787; }
   .badge-warn { background: #4d3400; color: #d29922; }
   .badge-err { background: #49241e; color: #f85149; }
-  .ttrunc { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
+         padding: 2px 8px; font-size: 0.75rem; cursor: pointer; margin-right: 4px; }
+  .btn:hover { border-color: #58a6ff; color: #58a6ff; }
+  .btn-ok { border-color: #238636; color: #7ee787; }
+  .btn-err { border-color: #da3633; color: #f85149; }
+  .ttrunc { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nav a { color: #58a6ff; text-decoration: none; margin-right: 16px; font-size: 0.85rem; }
   .nav a:hover { text-decoration: underline; }
   .nav { margin-bottom: 16px; }
@@ -53,20 +73,49 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <h1>AllBrain Dashboard</h1>
 <div class="subtitle" id="subtitle">loading...</div>
+<div class="toolbar">
+  <label for="projectSelect">Project:</label>
+  <select id="projectSelect" onchange="onProjectChange()"></select>
+</div>
 <div class="nav">
-  <a href="#" onclick="showTab('overview')">Overview</a>
-  <a href="#" onclick="showTab('events')">Events</a>
-  <a href="#" onclick="showTab('graph')">Graph</a>
+  <a href="#" onclick="showTab('overview'); return false;">Overview</a>
+  <a href="#" onclick="showTab('events'); return false;">Events</a>
+  <a href="#" onclick="showTab('tasks-locks'); return false;">Tasks &amp; Locks</a>
+  <a href="#" onclick="showTab('approvals-quarantine'); return false;">Approvals &amp; Quarantine</a>
+  <a href="#" onclick="showTab('graph'); return false;">Graph</a>
   <span class="refresh" onclick="refresh()">↻ refresh</span>
 </div>
 <div id="overview" class="tab-content"></div>
 <div id="events" class="tab-content" style="display:none"></div>
+<div id="tasks-locks" class="tab-content" style="display:none"></div>
+<div id="approvals-quarantine" class="tab-content" style="display:none"></div>
 <div id="graph" class="tab-content" style="display:none"></div>
 <script>
-async function api(path) {
-  const tok = new URLSearchParams(location.search).get('token') || sessionStorage.getItem('ab_token');
-  if (tok) sessionStorage.setItem('ab_token', tok);
-  const r = await fetch(path, tok ? { headers: { 'Authorization': 'Bearer ' + tok } } : {});
+let selectedProject = '';
+
+function takeUrlToken() {
+  // Move a ?token=... URL parameter into sessionStorage and strip it from the
+  // address bar so it does not linger in history, bookmarks or Referer headers.
+  const params = new URLSearchParams(location.search);
+  const urlTok = params.get('token');
+  if (!urlTok) return null;
+  sessionStorage.setItem('ab_token', urlTok);
+  params.delete('token');
+  const remainingSearch = params.toString();
+  history.replaceState(null, '', location.pathname + (remainingSearch ? '?' + remainingSearch : '') + location.hash);
+  return urlTok;
+}
+function withProject(path) {
+  if (!selectedProject) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return path + sep + 'project=' + encodeURIComponent(selectedProject);
+}
+async function api(path, options) {
+  const tok = takeUrlToken() || sessionStorage.getItem('ab_token');
+  const headers = Object.assign({}, (options && options.headers) || {});
+  if (tok) headers['Authorization'] = 'Bearer ' + tok;
+  const fetchOpts = Object.assign({}, options || {}, { headers });
+  const r = await fetch(withProject(path), fetchOpts);
   if (r.status === 401) {
     document.getElementById('subtitle').textContent =
       'unauthorized — open the dashboard URL printed by the CLI (it includes the token)';
@@ -75,17 +124,57 @@ async function api(path) {
   if (!r.ok) throw new Error(r.statusText);
   return r.json();
 }
+async function apiPost(path, body) {
+  return api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
 function esc(s) { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; }
 
 function showTab(name) {
   document.querySelectorAll('.tab-content').forEach(el => el.style.display = 'none');
-  document.getElementById(name).style.display = '';
+  const target = document.getElementById(name);
+  if (target) target.style.display = '';
+}
+
+function onProjectChange() {
+  const sel = document.getElementById('projectSelect');
+  selectedProject = sel.value || '';
+  refresh();
+}
+
+async function loadProjects() {
+  const data = await api('/api/projects');
+  const sel = document.getElementById('projectSelect');
+  const projects = data.projects || [];
+  if (!selectedProject && data.active_project) {
+    selectedProject = data.active_project;
+  }
+  let html = '';
+  for (const p of projects) {
+    const val = p.canonical_project_path || '';
+    const isSel = val === selectedProject ? ' selected' : '';
+    html += `<option value="${esc(val)}"${isSel}>${esc(p.name || val)} (${esc(val)})</option>`;
+  }
+  if (!html) {
+    html = '<option value="">(no projects)</option>';
+  }
+  sel.innerHTML = html;
 }
 
 async function refresh() {
   const subtitle = document.getElementById('subtitle');
   subtitle.textContent = 'refreshing...';
-  await Promise.all([renderOverview(), renderEvents(), renderGraph()]);
+  await loadProjects();
+  await Promise.all([
+    renderOverview(),
+    renderEvents(),
+    renderTasksAndLocks(),
+    renderApprovalsAndQuarantine(),
+    renderGraph(),
+  ]);
   subtitle.textContent = 'last updated: ' + new Date().toLocaleTimeString();
 }
 
@@ -94,21 +183,21 @@ async function renderOverview() {
   const el = document.getElementById('overview');
   let html = '<div class="grid">';
   html += `<div class="card"><h2>Database</h2>
-    <div class="stat"><span>Events</span><span class="val">${data.event_count}</span></div>
-    <div class="stat"><span>Sessions</span><span class="val">${data.session_count}</span></div>
-    <div class="stat"><span>Conflicts</span><span class="val">${data.conflict_count}</span></div>
-    <div class="stat"><span>Agents</span><span class="val">${data.agent_count}</span></div>
-    <div class="stat"><span>DB size</span><span class="val">${data.db_size_mb} MB</span></div>
+    <div class="stat"><span>Events</span><span class="val">${esc(data.event_count)}</span></div>
+    <div class="stat"><span>Sessions</span><span class="val">${esc(data.session_count)}</span></div>
+    <div class="stat"><span>Conflicts</span><span class="val">${esc(data.conflict_count)}</span></div>
+    <div class="stat"><span>Agents</span><span class="val">${esc(data.agent_count)}</span></div>
+    <div class="stat"><span>DB size</span><span class="val">${esc(data.db_size_mb)} MB</span></div>
   </div>`;
   html += `<div class="card"><h2>Agents</h2>`;
   for (const a of (data.agents || [])) {
-    const cls = a.status === 'active' ? 'badge-ok' : 'badge-warn';
+    const cls = a.status === 'active' ? 'badge-ok' : (a.status === 'stale' ? 'badge-warn' : 'badge-err');
     html += `<div class="stat"><span>${esc(a.name)}</span><span class="badge ${cls}">${esc(a.status)}</span></div>`;
   }
   html += '</div>';
   html += `<div class="card"><h2>Leaderboard</h2>`;
   for (const l of (data.leaderboard || [])) {
-    html += `<div class="stat"><span>${esc(l.agent)}</span><span class="val">${l.events} events</span></div>`;
+    html += `<div class="stat"><span>${esc(l.agent)}</span><span class="val">${esc(l.events)} events</span></div>`;
   }
   html += '</div></div>';
   el.innerHTML = html;
@@ -120,7 +209,7 @@ async function renderEvents() {
   let html = '<div class="card"><h2>Recent Events</h2>'
     + '<table><tr><th>Time</th><th>Agent</th><th>Type</th><th>Payload</th></tr>';
   for (const e of (data.events || [])) {
-    const p = typeof e.payload === 'object' ? JSON.stringify(e.payload).slice(0, 120) : esc(e.payload);
+    const p = esc(typeof e.payload === 'object' ? JSON.stringify(e.payload).slice(0, 120) : (e.payload ?? ''));
     html += `<tr><td>${esc(e.created_at || '').slice(11,19)}</td>
       <td>${esc(e.agent_id || e.agent_name || '')}</td>
       <td>${esc(e.type)}</td>
@@ -130,13 +219,75 @@ async function renderEvents() {
   el.innerHTML = html;
 }
 
+async function renderTasksAndLocks() {
+  const [tasksData, locksData] = await Promise.all([api('/api/tasks'), api('/api/locks')]);
+  const el = document.getElementById('tasks-locks');
+  let html = '<div class="grid">';
+  html += `<div class="card"><h2>Tasks</h2>
+    <div class="stat"><span>Open tasks</span><span class="val">${esc((tasksData.open_tasks || []).length)}</span></div>
+    <div class="stat"><span>Completed</span><span class="val">${esc(tasksData.completed_count)}</span></div>
+    <table><tr><th>ID</th><th>Status</th><th>Owner</th><th>Goal</th></tr>`;
+  for (const t of (tasksData.open_tasks || [])) {
+    html += `<tr><td class="ttrunc">${esc(t.task_id)}</td>
+      <td><span class="badge badge-warn">${esc(t.status)}</span></td>
+      <td>${esc(t.owner || '-')}</td>
+      <td class="ttrunc">${esc(t.goal || '')}</td></tr>`;
+  }
+  html += '</table></div>';
+
+  html += `<div class="card"><h2>Active Path Locks (${esc(locksData.count || 0)})</h2>
+    <table><tr><th>Path</th><th>Owner</th><th>Expires</th><th>Action</th></tr>`;
+  for (const lk of (locksData.locks || [])) {
+    html += `<tr><td class="ttrunc">${esc(lk.path_pattern)}</td>
+      <td>${esc(lk.owner_agent)}</td>
+      <td>${esc(lk.expires_at || '').slice(11,19)}</td>
+      <td><button class="btn btn-err" data-action="release-lock" data-id="${esc(lk.id)}">Release</button></td></tr>`;
+  }
+  html += '</table></div></div>';
+  el.innerHTML = html;
+}
+
+async function renderApprovalsAndQuarantine() {
+  const [approvalsData, quarantineData] = await Promise.all([api('/api/approvals'), api('/api/quarantine')]);
+  const el = document.getElementById('approvals-quarantine');
+  let html = '<div class="grid">';
+  html += `<div class="card"><h2>Approvals (${esc(approvalsData.count || 0)})</h2>
+    <table><tr><th>Action</th><th>By</th><th>Status</th><th>Summary</th><th>Decide</th></tr>`;
+  for (const ap of (approvalsData.approvals || [])) {
+    const cls = ap.status === 'approved' ? 'badge-ok' : (ap.status === 'rejected' ? 'badge-err' : 'badge-warn');
+    const btns = ap.status === 'pending'
+      ? `<button class="btn btn-ok" data-action="approve" data-id="${esc(ap.id)}">Approve</button>`
+        + `<button class="btn btn-err" data-action="reject" data-id="${esc(ap.id)}">Reject</button>`
+      : esc(ap.decided_by || '-');
+    html += `<tr><td>${esc(ap.action)}</td>
+      <td>${esc(ap.requested_by)}</td>
+      <td><span class="badge ${cls}">${esc(ap.status)}</span></td>
+      <td class="ttrunc">${esc(ap.summary)}</td>
+      <td>${btns}</td></tr>`;
+  }
+  html += '</table></div>';
+
+  html += `<div class="card"><h2>Quarantined Events (${esc(quarantineData.count || 0)})</h2>
+    <table><tr><th>ID</th><th>Type</th><th>Agent</th><th>Payload</th><th>Action</th></tr>`;
+  for (const q of (quarantineData.events || [])) {
+    const qp = esc(typeof q.payload === 'object' ? JSON.stringify(q.payload).slice(0, 120) : (q.payload ?? ''));
+    html += `<tr><td class="ttrunc">${esc(q.id)}</td>
+      <td>${esc(q.type)}</td>
+      <td>${esc(q.agent_id || '')}</td>
+      <td class="ttrunc">${qp}</td>
+      <td><button class="btn btn-ok" data-action="promote" data-id="${esc(q.id)}">Promote</button></td></tr>`;
+  }
+  html += '</table></div></div>';
+  el.innerHTML = html;
+}
+
 async function renderGraph() {
   const data = await api('/api/graph');
   const el = document.getElementById('graph');
   let html = '<div class="grid">';
   html += `<div class="card"><h2>Graph</h2>
-    <div class="stat"><span>Nodes</span><span class="val">${data.node_count}</span></div>
-    <div class="stat"><span>Edges</span><span class="val">${data.edge_count}</span></div>
+    <div class="stat"><span>Nodes</span><span class="val">${esc(data.node_count)}</span></div>
+    <div class="stat"><span>Edges</span><span class="val">${esc(data.edge_count)}</span></div>
     <div class="stat"><span>Has cycle</span><span class="val">${data.has_cycle ? 'yes' : 'no'}</span></div>
   </div>`;
   html += `<div class="card"><h2>Failed Paths</h2>`;
@@ -147,27 +298,87 @@ async function renderGraph() {
   el.innerHTML = html;
 }
 
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const id = btn.dataset.id;
+  if (!id) return;
+  if (action === 'release-lock') {
+    await apiPost('/api/locks/release', { lock_id: id });
+  } else if (action === 'approve') {
+    await apiPost('/api/approvals/decide', { approval_id: id, decision: 'approved' });
+  } else if (action === 'reject') {
+    await apiPost('/api/approvals/decide', { approval_id: id, decision: 'rejected' });
+  } else if (action === 'promote') {
+    await apiPost('/api/quarantine/promote', { event_id: id });
+  }
+  await refresh();
+});
+
 refresh();
 </script>
 </body>
 </html>"""
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _session_agent_status(session: Any, now: datetime) -> str:
+    if session.status == "active":
+        heartbeat = session.last_heartbeat_at or session.started_at
+        if heartbeat is not None and _normalize_utc(heartbeat) >= now - _ACTIVE_HEARTBEAT_WINDOW:
+            return "active"
+        return "stale"
+    if session.status == "stale":
+        return "stale"
+    return "closed"
+
+
+def _compute_agent_statuses(
+    sessions: list[Any],
+    event_agents: set[str],
+    now: datetime,
+) -> list[dict[str, str]]:
+    latest_status: dict[str, str] = {}
+    active_agents: set[str] = set()
+    for sess in sessions:
+        name = sess.agent_name or "?"
+        computed = _session_agent_status(sess, now)
+        if computed == "active":
+            active_agents.add(name)
+        if name not in latest_status:
+            latest_status[name] = computed
+    for name in active_agents:
+        latest_status[name] = "active"
+    for name in event_agents:
+        latest_status.setdefault(name, "closed")
+    return [{"name": name, "status": latest_status[name]} for name in sorted(latest_status)]
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     repo: BrainRepository | None = None
     auth_token: str | None = None
     allowed_origins: set[str] = set()
+    db_path: Path | None = None
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        # CORS: never reflect arbitrary origins. Only explicitly allowlisted
-        # origins (ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS) get an ACAO header;
-        # the bundled HTML page is same-origin and needs none.
+    def _send_cors_headers(self) -> bool:
+        """Emit ACAO/Vary only for explicitly allowlisted origins; never reflect arbitrary ones."""
         origin = self.headers.get("Origin")
         if origin and origin in self.allowed_origins:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
+            return True
+        return False
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        # CORS: only explicitly allowlisted origins (ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS)
+        # get an ACAO header; the bundled HTML page is same-origin and needs none.
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(json.dumps(data, default=str, indent=2).encode())
 
@@ -178,10 +389,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(html.encode())
 
     def _authorized(self) -> bool:
-        """Bearer-token check for /api endpoints (constant-time comparison)."""
+        """Bearer-token check for /api endpoints (constant-time comparison).
+
+        Fails closed: a handler without a configured token rejects every request.
+        """
         token = self.auth_token
         if not token:
-            return True
+            return False
         supplied = self.headers.get("Authorization", "")
         if supplied.startswith("Bearer ") and _constant_time_eq(supplied[len("Bearer ") :], token):
             return True
@@ -189,24 +403,38 @@ class DashboardHandler(BaseHTTPRequestHandler):
         candidate = query.get("token", [""])[0]
         return bool(candidate) and _constant_time_eq(candidate, token)
 
-    def _get_events(self, limit: int = 100) -> list:
+    def _query_params(self) -> dict[str, list[str]]:
+        return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+    def _selected_project_path(self, explicit: str | None = None) -> str | None:
+        candidate = (explicit or "").strip()
+        if not candidate:
+            candidate = self._query_params().get("project", [""])[0].strip()
+        if candidate:
+            if self.repo is not None:
+                project = self.repo.get_project_by_path(candidate)
+                if project is not None:
+                    return project.canonical_project_path
+            return candidate
+        return self._dashboard_project_path()
+
+    def _get_events(self, limit: int = 100, project_path: str | None = None) -> list[dict[str, Any]]:
         from allbrain.models.schemas import EventRead
 
         if self.repo is None:
             return []
-        project_path = self._dashboard_project_path()
-        if project_path is None:
+        resolved = project_path if project_path is not None else self._selected_project_path()
+        if resolved is None:
             return []
-        events = self.repo.list_events(project_path=project_path, limit=limit)
+        events = self.repo.list_visible_events(project_path=resolved, limit=limit)
         return [EventRead.model_validate(e).model_dump(mode="json") for e in events]
 
     def _dashboard_project_path(self) -> str | None:
         """Resolve the project the dashboard displays.
 
         The default DB can hold several projects; show the one with the most
-        recent event (fallback: newest project). This also repairs the
-        previous ``list_events()`` call that omitted the required
-        ``project_path`` argument and broke every /api endpoint.
+        recent event (fallback: newest project). ``stream_position`` is
+        per-project, so recency is judged by ``created_at`` (tie-break: id).
         """
         from sqlmodel import col, select
 
@@ -217,8 +445,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         with self.repo.engine.connect() as conn:
             recent = conn.execute(
                 select(Project.canonical_project_path)
-                .join(Event, Event.project_id == Project.id)
-                .order_by(col(Event.stream_position).desc())
+                .join(Event, col(Event.project_id) == col(Project.id))
+                .order_by(col(Event.created_at).desc(), col(Event.id).desc())
                 .limit(1)
             ).first()
             if recent is not None:
@@ -228,65 +456,290 @@ class DashboardHandler(BaseHTTPRequestHandler):
             ).first()
             return str(fallback[0]) if fallback is not None else None
 
+    def _db_size_mb(self) -> float:
+        db_path_attr = getattr(self, "db_path", None)
+        if db_path_attr is not None:
+            db_file = Path(db_path_attr)
+            return db_file.stat().st_size / (1024 * 1024) if db_file.exists() else 0.0
+        if self.repo is not None and self.repo.engine.dialect.name == "sqlite":
+            database = self.repo.engine.url.database
+            if database and database != ":memory:":
+                db_file = Path(database)
+                return db_file.stat().st_size / (1024 * 1024) if db_file.exists() else 0.0
+        return 0.0
+
+    def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            return None, (415, "Content-Type must be application/json")
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return None, (400, "Content-Length header is required")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None, (400, "invalid Content-Length")
+        if length < 0:
+            return None, (400, "invalid Content-Length")
+        if length > _MAX_POST_BODY_BYTES:
+            return None, (413, "request body too large (max 64 KB)")
+        raw = self.rfile.read(length) if length > 0 else b""
+        if len(raw) > _MAX_POST_BODY_BYTES:
+            return None, (413, "request body too large (max 64 KB)")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, (400, "invalid JSON body")
+        if not isinstance(parsed, dict):
+            return None, (400, "JSON body must be an object")
+        return parsed, None
+
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/index.html"):
             return self._send_html(_HTML_PAGE)
         if path == "/health":
             return self._send_json({"status": "ok"})
-        if path.startswith("/api/"):
-            if not self._authorized():
-                return self._send_json({"error": "unauthorized"}, 401)
-            if path == "/api/overview":
-                return self._overview()
-            if path == "/api/events":
-                return self._events()
-            if path == "/api/graph":
-                return self._graph()
-            if path == "/api/metrics":
-                return self._metrics()
+        if not path.startswith("/api/"):
             return self._send_json({"error": "not found"}, 404)
-        self._send_json({"error": "not found"}, 404)
+        if not self._authorized():
+            return self._send_json({"error": "unauthorized"}, 401)
+        routes = {
+            "/api/overview": self._overview,
+            "/api/events": self._events,
+            "/api/graph": self._graph,
+            "/api/metrics": self._metrics,
+            "/api/projects": self._projects,
+            "/api/tasks": self._tasks,
+            "/api/locks": self._locks,
+            "/api/approvals": self._approvals,
+            "/api/quarantine": self._quarantine,
+        }
+        handler = routes.get(path)
+        if handler is None:
+            return self._send_json({"error": "not found"}, 404)
+        handler()
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if not path.startswith("/api/"):
+            return self._send_json({"error": "not found"}, 404)
+        if not self._authorized():
+            return self._send_json({"error": "unauthorized"}, 401)
+        routes = {
+            "/api/quarantine/promote": self._post_quarantine_promote,
+            "/api/approvals/decide": self._post_approvals_decide,
+            "/api/locks/release": self._post_locks_release,
+        }
+        handler = routes.get(path)
+        if handler is None:
+            return self._send_json({"error": "not found"}, 404)
+        body, err = self._read_json_body()
+        if err is not None:
+            return self._send_json({"error": err[1]}, err[0])
+        handler(body or {})
+
+    def do_OPTIONS(self) -> None:
+        """CORS preflight: grant GET/POST + Authorization/Content-Type only to allowlisted origins."""
+        self.send_response(204)
+        if self._send_cors_headers():
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _overview(self) -> None:
-        from sqlmodel import select as sql_select
+        from sqlalchemy import func, select
 
         from allbrain.storage.repository import Event as EventModel
         from allbrain.storage.repository import Session as SessionModel
 
         if self.repo is None:
             return self._send_json({"error": "no repo"})
-        events = self._get_events()
+        project_path = self._selected_project_path()
+        events = self._get_events(project_path=project_path)
         with self.repo.engine.connect() as conn:
-            session_count = len(conn.execute(sql_select(SessionModel)).fetchall())
-            event_count = len(conn.execute(sql_select(EventModel)).fetchall())
-        db_path = default_db_path()
-        db_size = db_path.stat().st_size / (1024 * 1024) if db_path.exists() else 0.0
-        agent_names: set[str] = set()
-        for e in events:
-            name = e.get("agent_id") or e.get("agent_name") or "?"
-            agent_names.add(name)
-        leaderboard: list[dict] = []
+            session_count = conn.execute(select(func.count()).select_from(SessionModel)).scalar_one()
+            event_count = conn.execute(select(func.count()).select_from(EventModel)).scalar_one()
+        sessions = self.repo.list_sessions(project_path=project_path, limit=500) if project_path else []
         seen: dict[str, int] = {}
-        for e in events:
-            name = e.get("agent_id") or e.get("agent_name") or "?"
+        for event in events:
+            name = event.get("agent_id") or event.get("agent_name") or "?"
             seen[name] = seen.get(name, 0) + 1
-        for name, count in sorted(seen.items(), key=lambda x: -x[1]):
-            leaderboard.append({"agent": name, "events": count})
+        agents = _compute_agent_statuses(sessions, set(seen.keys()), datetime.now(UTC))
+        leaderboard = [{"agent": name, "events": count} for name, count in sorted(seen.items(), key=lambda x: -x[1])]
         self._send_json(
             {
+                "project": project_path,
                 "event_count": event_count,
                 "session_count": session_count,
                 "conflict_count": sum(1 for e in events if e.get("type", "").startswith("conflict")),
-                "agent_count": len(agent_names),
-                "agents": [{"name": n, "status": "active"} for n in sorted(agent_names)],
+                "agent_count": len(agents),
+                "agents": agents,
                 "leaderboard": leaderboard,
-                "db_size_mb": round(db_size, 2),
+                "db_size_mb": round(self._db_size_mb(), 2),
             }
         )
 
+    def _projects(self) -> None:
+        from sqlmodel import col, select
+
+        from allbrain.models.entities import Project
+
+        if self.repo is None:
+            return self._send_json({"projects": [], "active_project": None})
+        with self.repo.engine.connect() as conn:
+            rows = conn.execute(
+                select(Project.id, Project.canonical_project_path, Project.name).order_by(col(Project.id).desc())
+            ).all()
+        projects = [{"id": row[0], "canonical_project_path": str(row[1]), "name": str(row[2])} for row in rows]
+        self._send_json({"projects": projects, "active_project": self._selected_project_path()})
+
+    def _tasks(self) -> None:
+        if self.repo is None:
+            return self._send_json({"open_tasks": [], "completed_count": 0, "queue_counts": {}})
+        project_path = self._selected_project_path()
+        if project_path is None:
+            return self._send_json({"project": None, "open_tasks": [], "completed_count": 0, "queue_counts": {}})
+        events = self.repo.list_visible_events(
+            project_path=project_path,
+            types=TASK_EVENT_TYPES,
+            limit=_MAX_EVENTS_LIMIT,
+        )
+        state = TaskStateReducer().build(events)
+        tasks_map = state.get("tasks", {})
+        open_tasks = [tasks_map[tid] for tid in state.get("open_task_ids", []) if tid in tasks_map]
+        self._send_json(
+            {
+                "project": project_path,
+                "open_tasks": open_tasks,
+                "completed_count": len(state.get("completed_task_ids", [])),
+                "queue_counts": self.repo.queue_state_counts(),
+                "total_tasks": len(tasks_map),
+            }
+        )
+
+    def _locks(self) -> None:
+        if self.repo is None:
+            return self._send_json({"locks": [], "count": 0})
+        project_path = self._selected_project_path()
+        if project_path is None:
+            return self._send_json({"project": None, "locks": [], "count": 0})
+        locks = self.repo.collab.list_active_locks(project_path)
+        self._send_json({"project": project_path, "locks": locks, "count": len(locks)})
+
+    def _approvals(self) -> None:
+        if self.repo is None:
+            return self._send_json({"approvals": [], "count": 0})
+        project_path = self._selected_project_path()
+        status_filter = self._query_params().get("status", [None])[0]
+        if status_filter is not None and status_filter not in VALID_APPROVAL_STATUSES:
+            return self._send_json({"error": f"invalid approval status: {status_filter}"}, 400)
+        if project_path is None:
+            return self._send_json({"project": None, "approvals": [], "count": 0})
+        approvals = self.repo.collab.list_approvals(project_path, status=status_filter)
+        self._send_json({"project": project_path, "approvals": approvals, "count": len(approvals)})
+
+    def _quarantine(self) -> None:
+        if self.repo is None:
+            return self._send_json({"events": [], "count": 0})
+        project_path = self._selected_project_path()
+        if project_path is None:
+            return self._send_json({"project": None, "events": [], "count": 0})
+        raw_events = self.repo.list_events(project_path=project_path, limit=500)
+        promoted_ids = self.repo.get_promoted_event_ids(project_path=project_path)
+        quarantined = [ev.model_dump(mode="json") for ev in raw_events if is_effectively_quarantined(ev, promoted_ids)]
+        self._send_json({"project": project_path, "events": quarantined, "count": len(quarantined)})
+
+    def _post_quarantine_promote(self, body: dict[str, Any]) -> None:
+        if self.repo is None:
+            return self._send_json({"error": "no repo"}, 500)
+        event_id = body.get("event_id")
+        if not isinstance(event_id, str) or not event_id.strip():
+            return self._send_json({"error": "event_id must be a non-empty string"}, 400)
+        event_id = event_id.strip()
+        explicit_project = body.get("project") if isinstance(body.get("project"), str) else None
+        project_path = self._selected_project_path(explicit_project)
+        if project_path is None:
+            return self._send_json({"error": "project not found"}, 404)
+        project = self.repo.get_project_by_path(project_path)
+        target = self.repo.get_event(event_id)
+        if project is None or target is None or target.project_id != project.id:
+            return self._send_json({"error": f"event {event_id} not found in selected project"}, 404)
+        session = self.repo.create_session(project_path, "dashboard-ui")
+        try:
+            lifted = self.repo.append_event(
+                project_path=project_path,
+                session_id=session.id or 0,
+                type=EventType.QUARANTINE_LIFTED.value,
+                source="dashboard_ui",
+                agent_id="dashboard-ui",
+                payload={"promoted_event_id": event_id, "reason": "dashboard_promotion"},
+                caused_by=event_id,
+                importance=5,
+            )
+        finally:
+            if session.id is not None:
+                self.repo.close_session(session.id, status="closed", reason="dashboard_action")
+        self._send_json({"ok": True, "promoted_event_id": event_id, "event_id": lifted.id})
+
+    def _post_approvals_decide(self, body: dict[str, Any]) -> None:
+        if self.repo is None:
+            return self._send_json({"error": "no repo"}, 500)
+        approval_id = body.get("approval_id")
+        decision = body.get("decision")
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            return self._send_json({"error": "approval_id must be a non-empty string"}, 400)
+        if not isinstance(decision, str) or decision not in VALID_APPROVAL_DECISIONS:
+            return self._send_json({"error": "decision must be 'approved' or 'rejected'"}, 400)
+        comment = body.get("comment")
+        if comment is not None and not isinstance(comment, str):
+            return self._send_json({"error": "comment must be a string"}, 400)
+        decided_by_raw = body.get("decided_by")
+        decided_by = (
+            decided_by_raw.strip() if isinstance(decided_by_raw, str) and decided_by_raw.strip() else "dashboard"
+        )
+        explicit_project = body.get("project") if isinstance(body.get("project"), str) else None
+        project_path = self._selected_project_path(explicit_project)
+        if project_path is None:
+            return self._send_json({"error": "project not found"}, 404)
+        try:
+            resolved = self.repo.collab.resolve_approval(
+                project_path,
+                approval_id=approval_id.strip(),
+                decision=decision,
+                decided_by=decided_by,
+                comment=comment,
+            )
+        except UserInputError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        if resolved is None:
+            return self._send_json({"error": "approval not found"}, 404)
+        self._send_json({"ok": True, "approval": resolved})
+
+    def _post_locks_release(self, body: dict[str, Any]) -> None:
+        if self.repo is None:
+            return self._send_json({"error": "no repo"}, 500)
+        lock_id = body.get("lock_id")
+        owner_agent = body.get("owner_agent")
+        clean_lock_id = lock_id.strip() if isinstance(lock_id, str) and lock_id.strip() else None
+        clean_owner = owner_agent.strip() if isinstance(owner_agent, str) and owner_agent.strip() else None
+        if clean_lock_id is None and clean_owner is None:
+            return self._send_json({"error": "lock_id or owner_agent is required"}, 400)
+        explicit_project = body.get("project") if isinstance(body.get("project"), str) else None
+        project_path = self._selected_project_path(explicit_project)
+        if project_path is None:
+            return self._send_json({"error": "project not found"}, 404)
+        result = self.repo.collab.release_paths(
+            project_path,
+            owner_agent=clean_owner,
+            lock_ids=[clean_lock_id] if clean_lock_id else None,
+            force=True,
+        )
+        self._send_json({"ok": True, **result})
+
     def _events(self) -> None:
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        query = self._query_params()
         raw = query.get("limit", [str(_DEFAULT_EVENTS_LIMIT)])[0]
         try:
             limit = int(raw)
@@ -325,7 +778,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(metrics)
 
     def log_message(self, format: str, *args: Any) -> None:
-        sys.stderr.write(f"[dashboard] {args[0]} {args[1]} {args[2]}\n")
+        try:
+            message = format % args
+        except (TypeError, ValueError):
+            message = " ".join(str(arg) for arg in args)
+        sys.stderr.write(f"[dashboard] {_redact_token(message)}\n")
+
+
+def _redact_token(text: str) -> str:
+    """Strip ``token=...`` query values so bearer tokens never reach logs."""
+    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", text)
 
 
 def _constant_time_eq(supplied: str, expected: str) -> bool:
@@ -333,10 +795,26 @@ def _constant_time_eq(supplied: str, expected: str) -> bool:
     return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
-def start_dashboard(host: str = "127.0.0.1", port: int = 8080) -> None:
-    engine = create_engine_for_path(default_db_path())
+def start_dashboard(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    db_path: str | Path | None = None,
+    database_url: str | None = None,
+) -> None:
+    effective_url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+    resolved_db = Path(db_path).expanduser() if db_path is not None else default_db_path()
+    engine = resolve_engine(db_path=resolved_db, database_url=effective_url or None)
     init_db(engine)
     DashboardHandler.repo = BrainRepository(engine)
+    if effective_url:
+        db_file = (
+            engine.url.database
+            if engine.dialect.name == "sqlite" and engine.url.database not in {None, ":memory:"}
+            else None
+        )
+        DashboardHandler.db_path = Path(db_file) if db_file else None
+    else:
+        DashboardHandler.db_path = resolved_db
 
     # F3 hardening: every dashboard start requires a bearer token. A fresh
     # random token is generated per start (printed in the URL below); set

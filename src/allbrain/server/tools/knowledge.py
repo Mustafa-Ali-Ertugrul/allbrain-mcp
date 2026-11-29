@@ -34,11 +34,147 @@ from allbrain.server.tools.decorators import handle_tool_errors
 logger = logging.getLogger(__name__)
 
 
-def _uncertainty_manager(context: BrainContext, project_path: str) -> UncertaintyManager:
+_OUTCOME_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        EventType.TASK_COMPLETED.value,
+        EventType.TASK_FAILED.value,
+        EventType.TASK_BLOCKED.value,
+        EventType.PIPELINE_RUN_COMPLETED.value,
+        EventType.PIPELINE_RUN_FAILED.value,
+        EventType.SUBTASK_COMPLETED.value,
+        EventType.SUBTASK_FAILED.value,
+        EventType.AGENT_EXECUTION_COMPLETED.value,
+        EventType.AGENT_EXECUTION_FAILED.value,
+        EventType.RUNTIME_FEEDBACK_RECORDED.value,
+    }
+)
+
+_FEEDBACK_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        EventType.RUNTIME_FEEDBACK_RECORDED.value,
+        EventType.TASK_COMPLETED.value,
+        EventType.TASK_FAILED.value,
+        EventType.AGENT_EXECUTION_COMPLETED.value,
+        EventType.AGENT_EXECUTION_FAILED.value,
+    }
+)
+
+_SAMPLE_EVENT_TYPES: frozenset[str] = _OUTCOME_EVENT_TYPES | frozenset(
+    {
+        EventType.WORLD_SIMULATION_RUN.value,
+        EventType.COUNTERFACTUAL_EVALUATED.value,
+        EventType.SCENARIO_EVALUATED.value,
+        EventType.FORESIGHT_EVALUATED.value,
+        EventType.DECISION_EXPLAINED.value,
+        EventType.FINAL_DECISION_RECORDED.value,
+    }
+)
+
+
+def _load_visible_events(
+    context: BrainContext,
+    *,
+    limit: int = 5000,
+    session_id: int | None = None,
+) -> list[Any]:
+    repo = context.repository
     try:
-        events = context.repository.list_events(project_path=context.project_path, limit=5000)
+        if hasattr(repo, "list_visible_events"):
+            kwargs: dict[str, Any] = {"project_path": context.project_path, "limit": limit}
+            if session_id is not None:
+                kwargs["session_id"] = session_id
+            return repo.list_visible_events(**kwargs)
+        kwargs = {"project_path": context.project_path, "limit": limit}
+        if session_id is not None:
+            kwargs["session_id"] = session_id
+        return repo.list_events(**kwargs)
     except Exception:
-        events = []
+        return []
+
+
+def _matches_decision(event: Any, decision_id: str) -> bool:
+    if not decision_id:
+        return False
+    if str(getattr(event, "id", "")) == decision_id:
+        return True
+    payload = getattr(event, "payload", None)
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        str(payload.get(key) or "") == decision_id
+        for key in ("decision_id", "analysis_id", "foresight_analysis_id", "run_id", "task_id")
+    )
+
+
+def _extract_indicator(event: Any) -> float | None:
+    etype = str(getattr(event, "type", ""))
+    payload = getattr(event, "payload", None)
+    if not isinstance(payload, dict):
+        return None
+    val: Any = None
+    if etype == EventType.WORLD_SIMULATION_RUN.value:
+        pred = payload.get("prediction")
+        val = pred.get("success_probability") if isinstance(pred, dict) else None
+    elif etype in {EventType.COUNTERFACTUAL_EVALUATED.value, EventType.COUNTERFACTUAL_RECOMMENDATION.value}:
+        target = payload.get("best") if isinstance(payload.get("best"), dict) else payload
+        pred = target.get("alternative_prediction") or target.get("actual_prediction")
+        val = pred.get("success_probability") if isinstance(pred, dict) else None
+    elif etype in {EventType.SCENARIO_EVALUATED.value, EventType.SCENARIO_RECOMMENDED.value}:
+        target = payload.get("best_case") if isinstance(payload.get("best_case"), dict) else payload
+        pred = target.get("prediction")
+        val = pred.get("success_probability") if isinstance(pred, dict) else None
+    elif etype in {EventType.FORESIGHT_EVALUATED.value, EventType.FORESIGHT_RECOMMENDED.value}:
+        target = payload.get("best_plan") if isinstance(payload.get("best_plan"), dict) else payload
+        val = target.get("predicted_success")
+    elif etype == EventType.DECISION_EXPLAINED.value:
+        conf = payload.get("confidence")
+        val = conf.get("confidence") if isinstance(conf, dict) else conf
+    elif etype in {EventType.FINAL_DECISION_RECORDED.value, EventType.ECONOMIC_EVALUATION_COMPLETED.value}:
+        val = payload.get("confidence")
+    elif etype == EventType.GOVERNANCE_PRECHECK_COMPLETED.value:
+        gov = payload.get("governance_decision")
+        val = gov.get("confidence") if isinstance(gov, dict) else payload.get("confidence")
+    if isinstance(val, int | float) and not isinstance(val, bool) and 0.0 <= float(val) <= 1.0:
+        return float(val)
+    return None
+
+
+def _derive_uncertainty_inputs(events: list[Any], decision_id: str) -> dict[str, Any]:
+    domain_events = [
+        e for e in events if str(getattr(e, "type", "")) not in {"tool_call", "session_started", "session_closed"}
+    ]
+    scoped = [e for e in domain_events if _matches_decision(e, decision_id)]
+    active_events = scoped if scoped else domain_events
+
+    has_outcomes = any(str(getattr(e, "type", "")) in _OUTCOME_EVENT_TYPES for e in domain_events)
+    historical: float | None = observed_success_rate(domain_events) if has_outcomes else None
+
+    indicators = [ind for e in active_events if (ind := _extract_indicator(e)) is not None]
+    sample_count = sum(1 for e in active_events if str(getattr(e, "type", "")) in _SAMPLE_EVENT_TYPES)
+    has_feedback = any(str(getattr(e, "type", "")) in _FEEDBACK_EVENT_TYPES for e in active_events)
+
+    if indicators:
+        evidence = round(sum(indicators) / len(indicators), 6)
+        sample_quality = round(max(indicators), 6)
+    elif historical is not None:
+        evidence = historical
+        sample_quality = historical
+    else:
+        evidence = 0.0
+        sample_quality = 0.0
+
+    return {
+        "historical": historical,
+        "evidence": evidence,
+        "layer_indicators": indicators,
+        "sample_count": sample_count,
+        "sample_quality": sample_quality,
+        "has_feedback": has_feedback,
+    }
+
+
+def _uncertainty_manager(context: BrainContext, project_path: str, *, limit: int = 5000) -> UncertaintyManager:
+    events = _load_visible_events(context, limit=limit)
     return UncertaintyManager(calibration_events=events)
 
 
@@ -47,15 +183,15 @@ def estimate_uncertainty_impl(context: BrainContext, **kwargs: Any) -> ToolResul
     data = EstimateUncertaintyInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    manager = _uncertainty_manager(context, project_path)
-    historical = observed_success_rate(manager._calibration_events) if manager._calibration_events else 0.7
+    manager = _uncertainty_manager(context, project_path, limit=data.limit)
+    derived = _derive_uncertainty_inputs(manager._calibration_events, data.decision_id)
     estimate = manager.estimate(
-        historical=historical,
-        evidence=0.7,
-        layer_indicators=[],
-        sample_count=1,
-        sample_quality=0.7,
-        has_feedback=False,
+        historical=derived["historical"],
+        evidence=derived["evidence"],
+        layer_indicators=derived["layer_indicators"],
+        sample_count=derived["sample_count"],
+        sample_quality=derived["sample_quality"],
+        has_feedback=derived["has_feedback"],
         analysis_id=data.decision_id,
     )
     audit_tool_call(
@@ -69,16 +205,24 @@ def detect_knowledge_gaps_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     data = DetectKnowledgeGapsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    manager = _uncertainty_manager(context, project_path)
-    gaps = manager.detect_gaps(sample_count=0, historical=None, layer_indicators=[], has_feedback=False)
+    manager = _uncertainty_manager(context, project_path, limit=data.limit)
+    derived = _derive_uncertainty_inputs(manager._calibration_events, data.decision_id)
+    gaps = manager.detect_gaps(
+        sample_count=derived["sample_count"],
+        historical=derived["historical"],
+        layer_indicators=derived["layer_indicators"],
+        has_feedback=derived["has_feedback"],
+    )
     audit_tool_call(
         context, tool_name="detect_knowledge_gaps", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
     )
     return ToolResult(ok=True, data={"gaps": [gap.model_dump(mode="json") for gap in gaps]})
 
 
-def _lookup_uncertainty_gaps(context: BrainContext, decision_id: str, project_path: str) -> list[dict[str, Any]]:
-    events = context.repository.list_events(project_path=context.project_path, limit=5000)
+def _lookup_uncertainty_gaps(
+    context: BrainContext, decision_id: str, project_path: str, *, limit: int = 5000
+) -> list[dict[str, Any]]:
+    events = _load_visible_events(context, limit=limit)
     for event in events:
         if (
             event.type == EventType.UNCERTAINTY_ESTIMATED.value
@@ -324,15 +468,15 @@ def register_tools(mcp, context: BrainContext) -> None:
         based on the Value of Information (VOI) table. Returns gain, cost, and net
         value of information.
 
-        Use this to prioritize actions by their learning value. High-gain actions
-        are worth taking early in exploration. For a belief-aware version that
-        considers posterior distributions, use `estimate_information_gain_v2`.
+        Use this to prioritize actions by their learning value. Supported actions are
+        'request_feedback', 'collect_history', 'run_simulation', 'gather_samples',
+        and 'observe_environment'.
 
         Side effects: Read-only operation. Uses static VOI table lookup.
 
         Args:
-            action: The investigation action to evaluate (e.g., "run_experiment",
-                   "query_database", "interview_stakeholder").
+            action: One of 'request_feedback', 'collect_history', 'run_simulation',
+                   'gather_samples', or 'observe_environment'.
             limit: Max events to consider (default 5000).
 
         Returns:

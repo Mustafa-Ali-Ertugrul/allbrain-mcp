@@ -1,19 +1,196 @@
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Mapping
+from contextvars import ContextVar
 from time import perf_counter
 from typing import Any
 
+from fastmcp.server.context import Context as FastMCPContext
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import ToolResult as FastMCPToolResult
 from uuid6 import uuid7
 
 from allbrain.events import EventType
+from allbrain.models.schemas import ToolResult
+from allbrain.security import rate_limit as _rate_limit
+from allbrain.security.input_guard import sanitize_input_value
+from allbrain.security.quarantine import mark_quarantined, scan_prompt_injection
+from allbrain.security.rate_limit import RateLimitError, check_tool_rate
 from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
 from allbrain.server.call_context import tool_call_id
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_session import ensure_session_started, record_git_changes
 
 logger = logging.getLogger(__name__)
+
+_ORIG_CHECK_TOOL_RATE = check_tool_rate
+_SELF_RATE_LIMITED_TOOLS = frozenset(
+    {
+        "save_event",
+        "save_events",
+        "list_events",
+        "get_event",
+        "review_quarantined",
+        "promote_event",
+        "create_task",
+        "assign_task",
+        "update_task",
+        "delete_task",
+        "claim_task",
+        "renew_task_lease",
+        "complete_task",
+        "fail_task",
+    }
+)
+
+_READ_ONLY_TOOLS = frozenset(
+    {
+        "list_events",
+        "get_event",
+        "retrieve_memory",
+        "get_context_pack",
+        "query_knowledge_graph",
+        "get_task_graph",
+        "get_file_history",
+        "git_info",
+        "resume_project",
+        "resume_with_intent",
+        "list_locks",
+        "read_inbox",
+        "list_approvals",
+        "review_quarantined",
+        "summarize_sessions",
+        "compare_agents",
+        "get_observability_dashboard",
+        "get_system_metrics",
+        "get_reliability_status",
+        "workflow_info",
+        "ui_view",
+        "orchestrate_project",
+        "preview_claimable_tasks",
+        "claim_paths",
+        "release_paths",
+    }
+)
+
+
+def _audit_read_tools_enabled() -> bool:
+    return os.environ.get("ALLBRAIN_AUDIT_READ_TOOLS", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _should_audit_start(tool_name: str, tool_args: dict[str, Any]) -> bool:
+    if tool_name == "save_events":
+        return False
+    if tool_name not in _READ_ONLY_TOOLS:
+        return True
+    if _audit_read_tools_enabled():
+        return True
+    return bool(scan_prompt_injection(tool_args))
+
+
+def _should_audit_outcome(
+    tool_name: str,
+    *,
+    audited_start: bool,
+    ok: bool,
+    error: str | None,
+) -> bool:
+    if audited_start or tool_name not in _READ_ONLY_TOOLS:
+        return True
+    if _audit_read_tools_enabled():
+        return True
+    return bool(not ok and error and scan_prompt_injection(error))
+
+
+_MAX_TRACE_LABEL_LEN = 128
+_TRACE_LABEL_KEYS = ("run_id", "subagent_id", "parent_run_id")
+_TRACE_LABEL_SAFE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
+)
+_trace_labels: ContextVar[dict[str, str]] = ContextVar("allbrain_trace_labels", default={})
+
+
+def _extract_trace_labels(meta: Any) -> dict[str, str]:
+    if isinstance(meta, Mapping):
+        mapping = meta
+    elif meta is not None and hasattr(meta, "model_dump"):
+        try:
+            mapping = meta.model_dump(exclude_none=True)
+        except Exception:
+            return {}
+    else:
+        return {}
+    if not isinstance(mapping, Mapping):
+        return {}
+    labels: dict[str, str] = {}
+    for key in _TRACE_LABEL_KEYS:
+        value = mapping.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        if len(value) > _MAX_TRACE_LABEL_LEN:
+            continue
+        if any(ch not in _TRACE_LABEL_SAFE for ch in value):
+            continue
+        labels[key] = value
+    return labels
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    return isinstance(exc, (RateLimitError, _rate_limit.RateLimitError))
+
+
+def _rate_limit_response(context: MiddlewareContext[Any], exc: BaseException) -> Any:
+    payload = ToolResult(
+        ok=False,
+        error=sanitize_text(str(exc)),
+        error_code="rate_limited",
+    ).model_dump(mode="json")
+    if isinstance(context.fastmcp_context, FastMCPContext):
+        return FastMCPToolResult(structured_content=payload)
+    return payload
+
+
+def _enforce_rate_limit(context: MiddlewareContext[Any], tool_name: str) -> Any | None:
+    if tool_name in _SELF_RATE_LIMITED_TOOLS:
+        return None
+    check_fn = check_tool_rate if check_tool_rate is not _ORIG_CHECK_TOOL_RATE else _rate_limit.check_tool_rate
+    try:
+        check_fn(tool_name)
+    except Exception as exc:
+        if _is_rate_limit_error(exc):
+            return _rate_limit_response(context, exc)
+        raise
+    return None
+
+
+def _build_tool_call_audit_payload(
+    *,
+    call_id: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    server_instance_id: str,
+) -> dict[str, Any]:
+    if tool_name == "save_event":
+        audit_args: dict[str, Any] = {k: v for k, v in tool_args.items() if k != "payload"}
+        raw_payload = tool_args.get("payload")
+        if isinstance(raw_payload, dict):
+            audit_args["payload_keys"] = sorted(str(k) for k in raw_payload)
+    else:
+        audit_args = dict(tool_args)
+    injection_hits = scan_prompt_injection(audit_args)
+    sanitized_args = sanitize_input_value(audit_args)
+    payload: dict[str, Any] = {
+        "call_id": call_id,
+        "tool_name": tool_name,
+        "tool_args": sanitized_args,
+        "status": "started",
+        "server_instance_id": server_instance_id,
+    }
+    if injection_hits:
+        return mark_quarantined(payload)
+    return payload
 
 
 class AllBrainMiddleware(Middleware):
@@ -28,72 +205,172 @@ class AllBrainMiddleware(Middleware):
         return await call_next(context)
 
     async def on_call_tool(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
-        session = ensure_session_started(self.brain)
         tool_name, tool_args = _tool_request(context.message)
+        limited = _enforce_rate_limit(context, tool_name)
+        if limited is not None:
+            return limited
+        session = ensure_session_started(self.brain)
         call_id = str(uuid7())
         started = perf_counter()
-        try:
-            if tool_name != "save_events":
-                self.brain.repository.append_event(
-                    project_path=self.brain.project_path,
-                    session_id=session.id or 0,
-                    type=EventType.TOOL_CALL.value,
-                    source="allbrain",
-                    payload={
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "tool_args": tool_args,
-                        "status": "started",
-                        "server_instance_id": self.brain.server_instance_id,
-                    },
-                )
-        except Exception:
-            logger.debug("audit write failed (tool_call_started)", exc_info=True)
+        trace_labels = _extract_trace_labels(_call_request_meta(context))
+        label_token = _trace_labels.set(trace_labels) if trace_labels else None
+        audited_start = _maybe_record_start(
+            self.brain,
+            session,
+            call_id=call_id,
+            tool_name=tool_name,
+            tool_args=tool_args,
+        )
         call_token = tool_call_id.set(call_id)
         try:
             result = await call_next(context)
         except BaseException as exc:
-            try:
-                _record_outcome(
-                    self.brain,
-                    session,
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    ok=False,
-                    duration_ms=int((perf_counter() - started) * 1000),
-                    error_type=type(exc).__name__,
-                    error=None if tool_name == "save_events" else str(exc),
-                )
-            except Exception:
-                logger.debug("audit write failed (tool_call_outcome_error)", exc_info=True)
-            raise
-        finally:
-            tool_call_id.reset(call_token)
-        ok, error = _result_outcome(result)
-        try:
-            _record_outcome(
+            _maybe_record_outcome(
                 self.brain,
                 session,
                 call_id=call_id,
                 tool_name=tool_name,
-                ok=ok,
+                audited_start=audited_start,
+                ok=False,
                 duration_ms=int((perf_counter() - started) * 1000),
-                error_type=None if ok else "tool_error",
-                error=None if tool_name == "save_events" else error,
+                error_type=type(exc).__name__,
+                error=None if tool_name == "save_events" else str(exc),
+                trace_labels=trace_labels,
             )
-        except Exception:
-            logger.debug("audit write failed (tool_call_outcome)", exc_info=True)
-        try:
-            record_git_changes(self.brain, session, confidence="medium")
-        except Exception:
-            logger.debug("audit write failed (record_git_changes)", exc_info=True)
-        try:
-            self.brain.repository.touch_session(session.id or 0)
-        except Exception:
-            logger.debug("audit write failed (touch_session)", exc_info=True)
+            if _is_rate_limit_error(exc):
+                return _rate_limit_response(context, exc)
+            raise
+        finally:
+            tool_call_id.reset(call_token)
+            if label_token is not None:
+                _trace_labels.reset(label_token)
+        ok, error = _result_outcome(result)
+        _maybe_record_outcome(
+            self.brain,
+            session,
+            call_id=call_id,
+            tool_name=tool_name,
+            audited_start=audited_start,
+            ok=ok,
+            duration_ms=int((perf_counter() - started) * 1000),
+            error_type=None if ok else "tool_error",
+            error=None if tool_name == "save_events" else error,
+            trace_labels=trace_labels,
+        )
+        _post_call_maintenance(self.brain, session, tool_name=tool_name)
         # Auto-snapshot is owned by write-tool paths (maybe_auto_snapshot after
         # append_event), not middleware — avoids double checks on every call.
         return result
+
+
+def _maybe_record_start(
+    brain: BrainContext,
+    session: Any,
+    *,
+    call_id: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+) -> bool:
+    if not _should_audit_start(tool_name, tool_args):
+        return False
+    try:
+        brain.repository.append_event(
+            project_path=brain.project_path,
+            session_id=session.id or 0,
+            type=EventType.TOOL_CALL.value,
+            source="allbrain",
+            payload=_build_tool_call_audit_payload(
+                call_id=call_id,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                server_instance_id=brain.server_instance_id,
+            ),
+        )
+        return True
+    except Exception:
+        logger.debug("audit write failed (tool_call_started)", exc_info=True)
+        return False
+
+
+def _maybe_record_outcome(
+    brain: BrainContext,
+    session: Any,
+    *,
+    call_id: str,
+    tool_name: str,
+    audited_start: bool,
+    ok: bool,
+    duration_ms: int,
+    error_type: str | None,
+    error: str | None,
+    trace_labels: dict[str, str] | None = None,
+) -> None:
+    force_trace = bool(trace_labels) and tool_name in _READ_ONLY_TOOLS and not audited_start
+    if not _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error):
+        if not force_trace:
+            return
+        _record_trace_outcome(
+            brain,
+            session,
+            call_id=call_id,
+            tool_name=tool_name,
+            ok=ok,
+            duration_ms=duration_ms,
+            trace_labels=trace_labels,
+        )
+        return
+    try:
+        _record_outcome(
+            brain,
+            session,
+            call_id=call_id,
+            tool_name=tool_name,
+            ok=ok,
+            duration_ms=duration_ms,
+            error_type=error_type,
+            error=error,
+            trace_labels=trace_labels,
+        )
+    except Exception:
+        logger.debug("audit write failed (tool_call_outcome)", exc_info=True)
+
+
+def _record_trace_outcome(
+    context: BrainContext,
+    session: Any,
+    *,
+    call_id: str,
+    tool_name: str,
+    ok: bool,
+    duration_ms: int,
+    trace_labels: dict[str, str],
+) -> None:
+    payload: dict[str, Any] = {
+        "call_id": call_id,
+        "tool_name": tool_name,
+        "ok": bool(ok),
+        "duration_ms": max(0, int(duration_ms)),
+        "trace_labels": dict(trace_labels),
+    }
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=session.id or 0,
+        type=EventType.TOOL_CALL_OUTCOME.value,
+        source="allbrain",
+        payload=payload,
+    )
+
+
+def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str) -> None:
+    if tool_name not in _READ_ONLY_TOOLS:
+        try:
+            record_git_changes(brain, session, confidence="medium")
+        except Exception:
+            logger.debug("audit write failed (record_git_changes)", exc_info=True)
+    try:
+        brain.repository.touch_session(session.id or 0)
+    except Exception:
+        logger.debug("audit write failed (touch_session)", exc_info=True)
 
 
 def _record_outcome(
@@ -106,6 +383,7 @@ def _record_outcome(
     duration_ms: int,
     error_type: str | None,
     error: str | None,
+    trace_labels: dict[str, str] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "call_id": call_id,
@@ -113,11 +391,18 @@ def _record_outcome(
         "ok": ok,
         "duration_ms": max(0, duration_ms),
     }
+    if trace_labels:
+        payload["trace_labels"] = dict(trace_labels)
     if error_type:
         payload["error_type"] = error_type
     if error:
+        injection_hits = scan_prompt_injection(error)
         safe_error = sanitize_valerr_msg(sanitize_text(error))
+        if injection_hits:
+            safe_error = str(sanitize_input_value(safe_error))
         payload["error"] = (safe_error[:2000] + "…") if len(safe_error) > 2000 else safe_error
+        if injection_hits:
+            payload = mark_quarantined(payload)
     context.repository.append_event(
         project_path=context.project_path,
         session_id=session.id or 0,
@@ -148,6 +433,15 @@ def _tool_request(message: Any) -> tuple[str, dict[str, Any]]:
         name = getattr(params, "name", "unknown")
         arguments = getattr(params, "arguments", None) or {}
     return str(name), dict(arguments) if isinstance(arguments, dict) else {}
+
+
+def _call_request_meta(context: MiddlewareContext[Any]) -> Any:
+    fastmcp_context = context.fastmcp_context
+    if isinstance(fastmcp_context, FastMCPContext):
+        request_context = fastmcp_context.request_context
+        if request_context is not None:
+            return request_context.meta
+    return None
 
 
 def _result_outcome(result: Any) -> tuple[bool, str | None]:

@@ -32,6 +32,12 @@ from allbrain_sdk.models import (
 )
 
 
+def _template_uri(item: Any) -> Any:
+    """Resource template URI across MCP naming variants (``uriTemplate`` / ``uri_template``)."""
+    value = getattr(item, "uriTemplate", None)
+    return value if value is not None else getattr(item, "uri_template", "")
+
+
 class AllBrainClient:
     """Typed async facade over an AllBrain MCP stdio process."""
 
@@ -110,6 +116,44 @@ class AllBrainClient:
         payload = await self._call("save_event", arguments)
         return EventRecord.model_validate(payload)
 
+    async def list_events_page(
+        self,
+        *,
+        session_id: int | None = None,
+        event_type: str | None = None,
+        agent_id: str | None = None,
+        branch: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+        summary: bool = False,
+        include_quarantined: bool = False,
+        order: str = "asc",
+    ) -> dict[str, Any]:
+        """Return the raw ``list_events`` page (events plus pagination metadata)."""
+        arguments: dict[str, Any] = {"limit": limit}
+        optional: dict[str, Any] = {
+            "session_id": session_id,
+            "type": event_type,
+            "agent_id": agent_id,
+            "branch": branch,
+            "since": since,
+            "until": until,
+            "cursor": cursor,
+        }
+        arguments.update({key: value for key, value in optional.items() if value is not None})
+        if summary:
+            arguments["summary"] = True
+        if include_quarantined:
+            arguments["include_quarantined"] = True
+        if order != "asc":
+            arguments["order"] = order
+        payload = await self._call("list_events", arguments)
+        if isinstance(payload, dict):
+            return payload
+        return {"events": list(payload)}
+
     async def list_events(
         self,
         *,
@@ -120,24 +164,191 @@ class AllBrainClient:
         since: str | None = None,
         until: str | None = None,
         limit: int = 50,
+        cursor: str | None = None,
+        summary: bool = False,
+        include_quarantined: bool = False,
+        order: str = "asc",
     ) -> list[EventRecord]:
-        arguments: dict[str, Any] = {"limit": limit}
-        if session_id is not None:
-            arguments["session_id"] = session_id
-        if event_type is not None:
-            arguments["type"] = event_type
-        if agent_id is not None:
-            arguments["agent_id"] = agent_id
-        if branch is not None:
-            arguments["branch"] = branch
+        page = await self.list_events_page(
+            session_id=session_id,
+            event_type=event_type,
+            agent_id=agent_id,
+            branch=branch,
+            since=since,
+            until=until,
+            limit=limit,
+            cursor=cursor,
+            summary=summary,
+            include_quarantined=include_quarantined,
+            order=order,
+        )
+        return [EventRecord.model_validate(item) for item in page.get("events", [])]
+
+    async def save_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Atomically append 1-100 events (each item accepts ``save_event`` fields)."""
+        return dict(await self._call("save_events", {"events": events}))
+
+    async def retrieve_memory(
+        self,
+        query: str,
+        *,
+        scope: str = "project",
+        kind: str | None = None,
+        file_path: str | None = None,
+        since: str | None = None,
+        top_k: int = 5,
+        limit: int = 500,
+        all_projects: bool = False,
+        include_embeddings: bool = False,
+        include_superseded: bool = False,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "query": query,
+            "scope": scope,
+            "top_k": top_k,
+            "limit": limit,
+            "all_projects": all_projects,
+            "include_embeddings": include_embeddings,
+            "include_superseded": include_superseded,
+        }
+        if kind is not None:
+            arguments["kind"] = kind
+        if file_path is not None:
+            arguments["file_path"] = file_path
+        if since is not None:
+            arguments["since"] = since
+        return dict(await self._call("retrieve_memory", arguments))
+
+    async def git_info(
+        self,
+        *,
+        info_type: str = "context",
+        limit: int = 20,
+        since: str | None = None,
+        until: str | None = None,
+        include_diff: bool = False,
+        paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "info_type": info_type,
+            "limit": limit,
+            "include_diff": include_diff,
+        }
         if since is not None:
             arguments["since"] = since
         if until is not None:
             arguments["until"] = until
-        payload = await self._call("list_events", arguments)
-        # list_events now returns a ListEventsPage dict (events key contains the list)
-        events = payload.get("events", []) if isinstance(payload, dict) else payload
-        return [EventRecord.model_validate(item) for item in events]
+        if paths is not None:
+            arguments["paths"] = paths
+        return dict(await self._call("git_info", arguments))
+
+    async def resume_with_intent(
+        self,
+        *,
+        limit: int = 5000,
+        include_git: bool = True,
+        use_snapshot: bool = True,
+        detail: str = "slim",
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "limit": limit,
+            "include_git": include_git,
+            "use_snapshot": use_snapshot,
+            "detail": detail,
+        }
+        return dict(await self._call("resume_with_intent", arguments))
+
+    async def orchestrate_project(
+        self,
+        *,
+        limit: int = 200,
+        include_git: bool = True,
+        detail: str = "slim",
+    ) -> dict[str, Any]:
+        arguments = {"limit": limit, "include_git": include_git, "detail": detail}
+        return dict(await self._call("orchestrate_project", arguments))
+
+    async def create_snapshot(
+        self,
+        *,
+        limit: int = 1000,
+        include_derived: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        arguments = {"limit": limit, "include_derived": include_derived, "force": force}
+        return dict(await self._call("create_snapshot", arguments))
+
+    async def query_knowledge_graph(
+        self,
+        *,
+        entity: str | None = None,
+        as_of: str | None = None,
+        limit: int = 500,
+        full_history: bool = False,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"limit": limit, "full_history": full_history}
+        if entity is not None:
+            arguments["entity"] = entity
+        if as_of is not None:
+            arguments["as_of"] = as_of
+        return dict(await self._call("query_knowledge_graph", arguments))
+
+    async def claim_task(self, *, workflow_id: str | None = None, lease_ttl_seconds: int = 120) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"lease_ttl_seconds": lease_ttl_seconds}
+        if workflow_id is not None:
+            arguments["workflow_id"] = workflow_id
+        return dict(await self._call("claim_task", arguments))
+
+    async def renew_task_lease(
+        self,
+        queue_item_id: str,
+        lease_id: str,
+        *,
+        lease_ttl_seconds: int = 120,
+    ) -> dict[str, Any]:
+        arguments = {"queue_item_id": queue_item_id, "lease_id": lease_id, "lease_ttl_seconds": lease_ttl_seconds}
+        return dict(await self._call("renew_task_lease", arguments))
+
+    async def complete_task(
+        self,
+        queue_item_id: str,
+        lease_id: str,
+        output: str,
+        *,
+        artifacts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"queue_item_id": queue_item_id, "lease_id": lease_id, "output": output}
+        if artifacts is not None:
+            arguments["artifacts"] = artifacts
+        return dict(await self._call("complete_task", arguments))
+
+    async def fail_task(
+        self,
+        queue_item_id: str,
+        lease_id: str,
+        reason: str,
+        *,
+        requeue: bool = True,
+    ) -> dict[str, Any]:
+        arguments = {"queue_item_id": queue_item_id, "lease_id": lease_id, "reason": reason, "requeue": requeue}
+        return dict(await self._call("fail_task", arguments))
+
+    async def close_session(self, session_id: int, *, reason: str = "manual") -> dict[str, Any]:
+        return dict(await self._call("close_session", {"session_id": session_id, "reason": reason}))
+
+    async def summarize_sessions(
+        self,
+        *,
+        limit: int = 150,
+        include_empty: bool = False,
+        detail_limit: int = 20,
+    ) -> dict[str, Any]:
+        arguments = {"limit": limit, "include_empty": include_empty, "detail_limit": detail_limit}
+        return dict(await self._call("summarize_sessions", arguments))
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        """Call any AllBrain MCP tool by name and return the unwrapped envelope data."""
+        return await self._call(name, dict(arguments or {}))
 
     async def resume_project(
         self,
@@ -145,11 +356,15 @@ class AllBrainClient:
         limit: int = 5000,
         include_git: bool = True,
         use_snapshot: bool = True,
+        detail: str | None = None,
+        include_quarantined: bool = False,
     ) -> ResumeProjectResult:
-        payload = await self._call(
-            "resume_project",
-            {"limit": limit, "include_git": include_git, "use_snapshot": use_snapshot},
-        )
+        arguments: dict[str, Any] = {"limit": limit, "include_git": include_git, "use_snapshot": use_snapshot}
+        if detail is not None:
+            arguments["detail"] = detail
+        if include_quarantined:
+            arguments["include_quarantined"] = True
+        payload = await self._call("resume_project", arguments)
         return ResumeProjectResult.model_validate(payload)
 
     async def create_task(
@@ -200,8 +415,15 @@ class AllBrainClient:
         enable_uncertainty: bool = False,
         enable_information_seeking: bool = False,
         limit: int = 5000,
+        simulate_before_execute: bool = False,
+        counterfactual_limit: int | None = None,
+        regret_threshold: float | None = None,
+        scenarios_limit: int | None = None,
+        scenario_recommendation_threshold: float | None = None,
+        foresight_limit: int | None = None,
+        max_horizon: int | None = None,
     ) -> DecisionPipelineResult:
-        arguments = {
+        arguments: dict[str, Any] = {
             "objective": objective,
             "execute_mode": execute_mode,
             "risk_threshold": risk_threshold,
@@ -213,6 +435,17 @@ class AllBrainClient:
             "enable_information_seeking": enable_information_seeking,
             "limit": limit,
         }
+        if simulate_before_execute:
+            arguments["simulate_before_execute"] = True
+        extras: dict[str, Any] = {
+            "counterfactual_limit": counterfactual_limit,
+            "regret_threshold": regret_threshold,
+            "scenarios_limit": scenarios_limit,
+            "scenario_recommendation_threshold": scenario_recommendation_threshold,
+            "foresight_limit": foresight_limit,
+            "max_horizon": max_horizon,
+        }
+        arguments.update({key: value for key, value in extras.items() if value is not None})
         return DecisionPipelineResult.model_validate(await self._call("run_decision_pipeline", arguments))
 
     async def get_context_pack(
@@ -227,8 +460,12 @@ class AllBrainClient:
         event_limit: int = 30,
         session_limit: int = 20,
         session_detail_limit: int = 8,
+        full_history: bool = False,
+        max_tokens: int | None = None,
+        exclude_audit: bool = True,
+        include_global_memory: bool = True,
     ) -> ContextPackResult:
-        arguments = {
+        arguments: dict[str, Any] = {
             "window_hours": window_hours,
             "limit": limit,
             "include_git": include_git,
@@ -236,11 +473,17 @@ class AllBrainClient:
             "event_limit": event_limit,
             "session_limit": session_limit,
             "session_detail_limit": session_detail_limit,
+            "exclude_audit": exclude_audit,
+            "include_global_memory": include_global_memory,
         }
+        if full_history:
+            arguments["full_history"] = True
         if task_id is not None:
             arguments["task_id"] = task_id
         if query is not None:
             arguments["query"] = query
+        if max_tokens is not None:
+            arguments["max_tokens"] = max_tokens
         return ContextPackResult.model_validate(await self._call("get_context_pack", arguments))
 
     async def detect_conflicts(
@@ -252,6 +495,244 @@ class AllBrainClient:
         return ConflictResult.model_validate(
             await self._call("detect_conflicts", {"limit": limit, "threshold": threshold})
         )
+
+    async def remember(
+        self,
+        kind: str,
+        title: str,
+        content: str,
+        *,
+        rationale: str | None = None,
+        files: list[str] | None = None,
+        tags: list[str] | None = None,
+        importance: int = 3,
+        pinned: bool = False,
+        scope: str = "project",
+        supersedes: str | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "kind": kind,
+            "title": title,
+            "content": content,
+            "importance": importance,
+            "pinned": pinned,
+            "scope": scope,
+        }
+        if rationale is not None:
+            arguments["rationale"] = rationale
+        if files is not None:
+            arguments["files"] = files
+        if tags is not None:
+            arguments["tags"] = tags
+        if supersedes is not None:
+            arguments["supersedes"] = supersedes
+        return dict(await self._call("remember", arguments))
+
+    async def supersede_memory(
+        self,
+        old_memory_id: str,
+        title: str,
+        content: str,
+        *,
+        rationale: str | None = None,
+        files: list[str] | None = None,
+        tags: list[str] | None = None,
+        importance: int | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "old_memory_id": old_memory_id,
+            "title": title,
+            "content": content,
+        }
+        if rationale is not None:
+            arguments["rationale"] = rationale
+        if files is not None:
+            arguments["files"] = files
+        if tags is not None:
+            arguments["tags"] = tags
+        if importance is not None:
+            arguments["importance"] = importance
+        if pinned is not None:
+            arguments["pinned"] = pinned
+        return dict(await self._call("supersede_memory", arguments))
+
+    async def manage_memory(
+        self,
+        memory_id: str,
+        action: str = "pin",
+    ) -> dict[str, Any]:
+        return dict(await self._call("manage_memory", {"memory_id": memory_id, "action": action}))
+
+    async def get_file_history(
+        self,
+        path: str,
+        *,
+        limit: int = 25,
+        include_symbols: bool = True,
+    ) -> dict[str, Any]:
+        return dict(
+            await self._call("get_file_history", {"path": path, "limit": limit, "include_symbols": include_symbols})
+        )
+
+    async def get_event(self, event_id: str) -> dict[str, Any]:
+        return dict(await self._call("get_event", {"event_id": event_id}))
+
+    async def upsert_relation(
+        self,
+        subject: str,
+        predicate: str,
+        object: str,
+        *,
+        cardinality: str = "one",
+        valid_from: str | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "subject": subject,
+            "predicate": predicate,
+            "object": object,
+            "cardinality": cardinality,
+        }
+        if valid_from is not None:
+            arguments["valid_from"] = valid_from
+        return dict(await self._call("upsert_relation", arguments))
+
+    async def claim_paths(
+        self,
+        paths: list[str],
+        *,
+        task_id: str | None = None,
+        reason: str | None = None,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"paths": paths, "ttl_seconds": ttl_seconds}
+        if task_id is not None:
+            arguments["task_id"] = task_id
+        if reason is not None:
+            arguments["reason"] = reason
+        return dict(await self._call("claim_paths", arguments))
+
+    async def release_paths(
+        self,
+        *,
+        paths: list[str] | None = None,
+        lock_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {}
+        if paths is not None:
+            arguments["paths"] = paths
+        if lock_ids is not None:
+            arguments["lock_ids"] = lock_ids
+        return dict(await self._call("release_paths", arguments))
+
+    async def list_locks(self, *, path_prefix: str | None = None) -> dict[str, Any]:
+        arguments: dict[str, Any] = {}
+        if path_prefix is not None:
+            arguments["path_prefix"] = path_prefix
+        return dict(await self._call("list_locks", arguments))
+
+    async def send_message(
+        self,
+        to_agent: str,
+        body: str,
+        *,
+        subject: str | None = None,
+        channel: str = "direct",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        requires_ack: bool = False,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "to_agent": to_agent,
+            "body": body,
+            "channel": channel,
+            "requires_ack": requires_ack,
+        }
+        if subject is not None:
+            arguments["subject"] = subject
+        if thread_id is not None:
+            arguments["thread_id"] = thread_id
+        if task_id is not None:
+            arguments["task_id"] = task_id
+        return dict(await self._call("send_message", arguments))
+
+    async def read_inbox(
+        self,
+        *,
+        unread_only: bool = False,
+        channel: str | None = None,
+        thread_id: str | None = None,
+        limit: int = 50,
+        mark_read: bool = False,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "unread_only": unread_only,
+            "limit": limit,
+            "mark_read": mark_read,
+        }
+        if channel is not None:
+            arguments["channel"] = channel
+        if thread_id is not None:
+            arguments["thread_id"] = thread_id
+        return dict(await self._call("read_inbox", arguments))
+
+    async def ack_message(self, message_id: str) -> dict[str, Any]:
+        return dict(await self._call("ack_message", {"message_id": message_id}))
+
+    async def wait_for_events(
+        self,
+        *,
+        since_position: int | None = None,
+        types: list[str] | None = None,
+        task_id: str | None = None,
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if since_position is not None:
+            arguments["since_position"] = since_position
+        if types is not None:
+            arguments["types"] = types
+        if task_id is not None:
+            arguments["task_id"] = task_id
+        return dict(await self._call("wait_for_events", arguments))
+
+    async def request_approval(
+        self,
+        action: str,
+        summary: str,
+        *,
+        task_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"action": action, "summary": summary}
+        if task_id is not None:
+            arguments["task_id"] = task_id
+        if details is not None:
+            arguments["details"] = details
+        return dict(await self._call("request_approval", arguments))
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        decision: str,
+        *,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"approval_id": approval_id, "decision": decision}
+        if comment is not None:
+            arguments["comment"] = comment
+        return dict(await self._call("resolve_approval", arguments))
+
+    async def list_approvals(
+        self,
+        *,
+        status: str | None = "pending",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"limit": limit}
+        if status is not None:
+            arguments["status"] = status
+        return dict(await self._call("list_approvals", arguments))
 
     async def list_resources(self) -> list[ResourceDescriptor]:
         if self._client is None:
@@ -273,7 +754,7 @@ class AllBrainClient:
         templates = await self._client.list_resource_templates()
         return [
             ResourceTemplateDescriptor(
-                uri_template=str(item.uriTemplate),
+                uri_template=str(_template_uri(item)),
                 name=item.name,
                 description=item.description,
                 mime_type=item.mimeType,

@@ -28,8 +28,13 @@ def normalize_event_type_name(value: str) -> str:
             return EventType(candidate).value
         except ValueError:
             continue
-    allowed = ", ".join(event_type.value for event_type in EventType)
-    raise ValueError(f"unknown event type '{value}'. Allowed types: {allowed}")
+    # Keep unknown-type validation errors concise for agent context budgets.
+    raise ValueError(
+        f"unknown event type '{value}'. Common types: "
+        "task_created, task_started, task_completed, task_failed, goal_set, "
+        "file_modified, failure, evidence_recorded, knowledge_relation_asserted "
+        "(see allbrain://schema/events for full list)"
+    )
 
 
 class EventType(StrEnum):

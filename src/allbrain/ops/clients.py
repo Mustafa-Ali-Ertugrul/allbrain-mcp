@@ -328,7 +328,7 @@ def list_allbrain_processes() -> list[dict[str, Any]]:
         return []
 
     found: list[dict[str, Any]] = []
-    cli_start = re.compile(r"(?:^|[\s/\\])allbrain(?:\.exe)?\s+start\b", re.I)
+    cli_start = re.compile(r"(?:^|[\s/\\])(?:allbrain|allbrain-mcp|allbrain-agent-runtime)(?:\.exe)?\s+start\b", re.I)
     for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
         try:
             cmdline = proc.info.get("cmdline") or []

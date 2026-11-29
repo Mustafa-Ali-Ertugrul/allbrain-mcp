@@ -116,7 +116,7 @@ requires-dist = [
     { name = "aio-pika", marker = "extra == 'distributed'", specifier = ">=9.0.0,<10.0" },
     { name = "alembic", specifier = ">=1.16.0,<2.0" },
     { name = "fastmcp", specifier = ">=3.4.2,<3.5" },
-    { name = "gitpython", specifier = ">=3.1.0,<4.0" },
+    { name = "gitpython", specifier = ">=3.1.58,<4.0" },
     { name = "orjson", specifier = ">=3.10,<4.0" },
     { name = "psutil", specifier = ">=5.9.0,<6.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2.0,<4.0" },

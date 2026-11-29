@@ -137,7 +137,7 @@ def run_decision_pipeline_impl(context: BrainContext, **kwargs: Any) -> ToolResu
 
 
 def register_tools(mcp, context: BrainContext) -> None:
-    @mcp.tool
+    @mcp.tool(annotations={"readOnlyHint": True, "title": "orchestrate_project"})
     def orchestrate_project(
         limit: int = DEFAULT_PIPELINE_EVENT_LIMIT,
         include_git: bool = True,
@@ -145,6 +145,11 @@ def register_tools(mcp, context: BrainContext) -> None:
         detail: str = "slim",
     ) -> dict[str, Any]:
         """Build orchestration view (tasks, agents, state). Read-only.
+
+        The tool reads project state (snapshots and event replay) and returns an
+        orchestration view without mutating tasks or agents. readOnlyHint
+        describes this intent; it does not promise the lifecycle never writes
+        telemetry, since the call still appends an audit tool_call event.
 
         Args:
             limit: Max events to process (default 10000).
@@ -157,7 +162,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         )
         return result.model_dump(mode="json")
 
-    @mcp.tool
+    @mcp.tool(annotations={"readOnlyHint": False, "title": "run_decision_pipeline"})
     def run_decision_pipeline(
         objective: dict[str, Any],
         execute_mode: str = "event_only",
@@ -188,13 +193,17 @@ def register_tools(mcp, context: BrainContext) -> None:
         simpler individual analyses, use the standalone tools (evaluate_plan,
         generate_scenarios, etc.) instead.
 
-        Side effects: Records decision events; if execute_mode='queued_runtime', may
-        enqueue follow-up tasks for runtime execution.
+        Side effects: Records decision events (pipeline run started, task assignment
+        and selection decision events). With the default execute_mode='event_only'
+        these task and decision events are appended but no worker is enqueued; only
+        execute_mode='queued_runtime' enqueues follow-up tasks via QueueCoordinator.
+        simulate_before_execute runs the world simulation and records simulation
+        events and can block the pipeline; it is not a dry-run.
 
         Args:
             objective: The decision objective dict describing what to decide.
-            execute_mode: 'event_only' (record only), 'queued_runtime' (queue tasks),
-                          'simulate', or 'validate' (default 'event_only').
+            execute_mode: 'event_only' (record only), 'mock_runtime' (simulate runtime),
+                          or 'queued_runtime' (queue tasks) (default 'event_only').
             limit: Maximum events to process (default 10000).
             simulate_before_execute: Simulate effects before committing (default False).
             risk_threshold: Maximum acceptable risk score 0-1 (default 0.7).
@@ -207,9 +216,10 @@ def register_tools(mcp, context: BrainContext) -> None:
             enable_foresight: Run foresight planning (default False).
             foresight_limit: Max action chains per branch (default 5).
             max_horizon: Max planning depth (default 5).
-            enable_meta_reasoning: Apply meta-reasoning over results (default False).
-            enable_uncertainty: Estimate epistemic/aleatoric uncertainty (default False).
-            enable_information_seeking: Identify information gaps (default False).
+            enable_meta_reasoning: Apply meta-reasoning; requires enable_foresight=True.
+            enable_uncertainty: Estimate uncertainty; requires foresight and meta_reasoning.
+            enable_information_seeking: Identify info gaps; requires foresight, meta_reasoning,
+                                        and enable_uncertainty=True (default False).
 
         Returns:
             Pipeline results with ranked recommendation, scenario evaluations,

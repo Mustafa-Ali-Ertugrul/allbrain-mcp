@@ -37,8 +37,22 @@ class DecisionPreparationStep:
             "reduces_interpretability": objective.get("reduces_interpretability", False),
             "capability": objective.get("capability"),
         }
-        state.governance = services.governance.review(
+        project_path = (
+            getattr(getattr(state, "options", None), "project_path", None)
+            or getattr(getattr(state, "bus", None), "project_path", None)
+            or getattr(getattr(state, "context", None), "project_path", None)
+        )
+        governance_service = (
+            services.governance_for_project(project_path)
+            if hasattr(services, "governance_for_project")
+            else services.governance
+        )
+        agent_id = str(
+            objective.get("agent_id") or getattr(getattr(state, "context", None), "agent_name", None) or "system"
+        )
+        state.governance = governance_service.review(
             {
+                "agent_id": agent_id,
                 "trigger_source": "runtime_pipeline",
                 "proposal_batch_id": state.run_id,
                 "system_area": objective.get("system_area", "runtime"),
@@ -75,10 +89,11 @@ class DecisionPreparationStep:
         state.publish(EventType.STRATEGIC_PLAN_CREATED.value, state.strategic_plan, caused_by=state.last_event_id)
         state.decomposition = services.decomposition.decompose(state.objective, state.strategic_plan, state.economic)
         state.publish(EventType.GOAL_DECOMPOSITION_COMPLETED.value, state.decomposition, caused_by=state.last_event_id)
-        self._emit_task_graph(state)
         state.execution_plan = services.execution.plan(state.objective, state.economic, state.decomposition)
-        state.publish(EventType.EXECUTION_PLAN_CREATED.value, state.execution_plan, caused_by=state.last_event_id)
         state.arbitration = services.arbitration.arbitrate(state.governance, state.economic, state.execution_plan)
+        if self._compute_decision(state)["action"] in {"accept", "modify"}:
+            self._emit_task_graph(state)
+        state.publish(EventType.EXECUTION_PLAN_CREATED.value, state.execution_plan, caused_by=state.last_event_id)
         if state.arbitration["conflicts"]:
             state.publish(EventType.ARBITRATION_COMPLETED.value, state.arbitration, caused_by=state.last_event_id)
 
@@ -99,35 +114,47 @@ class DecisionPreparationStep:
             caused_by=state.last_event_id,
             importance=int(objective.get("priority", 3) or 3),
         )
-        for subtask in state.decomposition["subtasks"]:
+        subtasks = state.decomposition.get("subtasks", [])
+        valid_ids = {task_id}
+        for subtask in subtasks:
+            node_id = subtask.get("node_id")
+            if isinstance(node_id, str) and node_id:
+                valid_ids.add(node_id)
             state.bus.publish(
                 type=EventType.SUBTASK_CREATED.value,
                 payload={"run_id": state.run_id, **subtask},
                 caused_by=state.last_event_id,
             )
-        for edge in state.decomposition["edges"]:
+        for edge in state.decomposition.get("edges", []):
+            depends_on = edge.get("depends_on") or edge.get("from")
+            node_id = edge.get("node_id") or edge.get("to")
+            if not isinstance(depends_on, str) or not isinstance(node_id, str):
+                continue
+            if depends_on not in valid_ids or node_id not in valid_ids or depends_on == node_id:
+                continue
             state.bus.publish(
                 type=EventType.TASK_DEPENDENCY_ADDED.value,
                 payload={
                     "run_id": state.run_id,
                     "task_id": task_id,
-                    "depends_on": edge["from"],
-                    "node_id": edge["to"],
+                    "depends_on": depends_on,
+                    "node_id": node_id,
                 },
                 caused_by=state.last_event_id,
             )
 
     @staticmethod
-    def _record_final_decision(state: PipelineRunState) -> bool:
-        state.transition(RuntimeStatus.DECISION, "final_decision")
+    def _compute_decision(state: PipelineRunState) -> dict[str, object]:
         governance = state.governance["governance_decision"]
-        decision = {
+        decision: dict[str, object] = {
             "action": "accept",
             "reason": "pipeline_ready",
             "confidence": min(state.economic["confidence"], governance["confidence"]),
         }
         if governance["decision"] in {"reject_expansion", "require_restructuring", "escalate_to_supervision"}:
             decision = {"action": "reject", "reason": governance["decision"], "confidence": governance["confidence"]}
+        elif governance["decision"] == "delay_expansion":
+            decision = {"action": "delay", "reason": governance["decision"], "confidence": governance["confidence"]}
         elif state.arbitration["action"] == "reject":
             decision = {
                 "action": "reject",
@@ -146,6 +173,12 @@ class DecisionPreparationStep:
                 "reason": "constraints_applied",
                 "confidence": state.arbitration["confidence"],
             }
+        return decision
+
+    @staticmethod
+    def _record_final_decision(state: PipelineRunState) -> bool:
+        state.transition(RuntimeStatus.DECISION, "final_decision")
+        decision = DecisionPreparationStep._compute_decision(state)
         state.final_decision = decision
         state.publish(
             EventType.FINAL_DECISION_RECORDED.value,
@@ -155,7 +188,7 @@ class DecisionPreparationStep:
         )
         if decision["action"] in {"accept", "modify"}:
             return True
-        state.transition(RuntimeStatus.BLOCKED, decision["reason"])
+        state.transition(RuntimeStatus.BLOCKED, str(decision["reason"]))
         state.publish(
             EventType.PIPELINE_RUN_COMPLETED.value,
             {"status": "BLOCKED", "final_decision": decision},

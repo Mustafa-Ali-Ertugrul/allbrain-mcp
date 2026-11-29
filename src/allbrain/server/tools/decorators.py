@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -14,11 +15,24 @@ from allbrain.models.schemas import ToolResult, UserInputError
 from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
 
 try:
+    from allbrain.security.rate_limit import RateLimitError
+except ImportError:  # pragma: no cover - isolated stub imports in unit tests
+    RateLimitError = None  # type: ignore[assignment,misc]
+
+try:
     from fastmcp.exceptions import ToolError
 except ImportError:  # pragma: no cover - FastMCP always present at runtime
     ToolError = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if RateLimitError is not None and isinstance(exc, RateLimitError):
+        return True
+    live_mod = sys.modules.get("allbrain.security.rate_limit")
+    live_cls = getattr(live_mod, "RateLimitError", None) if live_mod is not None else None
+    return isinstance(live_cls, type) and isinstance(exc, live_cls)
 
 
 def _client_error_result(exc: Exception) -> ToolResult | None:
@@ -34,6 +48,12 @@ def _client_error_result(exc: Exception) -> ToolResult | None:
             ok=False,
             error=sanitize_text(str(exc)),
             error_code="user_input_error",
+        )
+    if _is_rate_limit_error(exc):
+        return ToolResult(
+            ok=False,
+            error=sanitize_text(str(exc)),
+            error_code="rate_limited",
         )
     return None
 

@@ -21,7 +21,7 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.16.0,<2.0",
     "fastmcp>=3.4.2,<3.5",
-    "GitPython>=3.1.0,<4.0",
+    "GitPython>=3.1.58,<4.0",
     "orjson>=3.10,<4.0",
     "psutil>=5.9.0,<6.0",
     "pydantic>=2.10,<3.0",
@@ -116,6 +116,8 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM"]
 "__init__.py" = ["F401"]
 
 [tool.pyright]
+venvPath = "."
+venv = ".venv"
 include = [
     "src/allbrain/models",
     "src/allbrain/security",
