@@ -30,6 +30,13 @@ def _current_project_id(context: BrainContext) -> int | None:
     return project.id if project is not None else None
 
 
+def _find_existing_queue_item(db, key: str, project_id: int) -> QueueItemRecord | None:
+    existing = db.exec(select(QueueItemRecord).where(QueueItemRecord.idempotency_key == key)).first()
+    if existing is not None and existing.project_id == project_id:
+        return existing
+    return None
+
+
 class QueueManager:
     """Handles enqueue operations and idempotency."""
 
@@ -110,8 +117,8 @@ class QueueManager:
         key = f"{idempotency_prefix}:p{project_id}:{resolved_workflow}:{task_id}:{agent_id}"
         try:
             with open_write_session(self.context.repository.engine) as db:
-                existing = db.exec(select(QueueItemRecord).where(QueueItemRecord.idempotency_key == key)).first()
-                if existing is not None and existing.project_id == project_id:
+                existing = _find_existing_queue_item(db, key, project_id)
+                if existing is not None:
                     return _record_data(existing)
                 record = QueueItemRecord(
                     id=str(uuid7()),
@@ -137,8 +144,8 @@ class QueueManager:
                 return _record_data(record)
         except IntegrityError:
             with open_session(self.context.repository.engine) as db:
-                existing = db.exec(select(QueueItemRecord).where(QueueItemRecord.idempotency_key == key)).first()
-                if existing is not None and existing.project_id == project_id:
+                existing = _find_existing_queue_item(db, key, project_id)
+                if existing is not None:
                     return _record_data(existing)
                 raise
 

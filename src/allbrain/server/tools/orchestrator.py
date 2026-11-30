@@ -136,7 +136,7 @@ def run_decision_pipeline_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     return ToolResult(ok=True, data=result)
 
 
-def register_tools(mcp, context: BrainContext) -> None:
+def _register_orchestrate_project_tool(mcp, context: BrainContext) -> None:
     @mcp.tool(annotations={"readOnlyHint": True, "title": "orchestrate_project"})
     def orchestrate_project(
         limit: int = DEFAULT_PIPELINE_EVENT_LIMIT,
@@ -162,6 +162,8 @@ def register_tools(mcp, context: BrainContext) -> None:
         )
         return result.model_dump(mode="json")
 
+
+def _register_run_decision_pipeline_tool(mcp, context: BrainContext) -> None:
     @mcp.tool(annotations={"readOnlyHint": False, "title": "run_decision_pipeline"})
     def run_decision_pipeline(
         objective: dict[str, Any],
@@ -246,3 +248,8 @@ def register_tools(mcp, context: BrainContext) -> None:
             enable_information_seeking=enable_information_seeking,
         )
         return result.model_dump(mode="json")
+
+
+def register_tools(mcp, context: BrainContext) -> None:
+    _register_orchestrate_project_tool(mcp, context)
+    _register_run_decision_pipeline_tool(mcp, context)

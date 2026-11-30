@@ -157,8 +157,7 @@ def fail_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     )
 
 
-def register_tools(mcp, context: BrainContext) -> None:
-
+def _register_claim_task_tool(mcp, context: BrainContext) -> None:
     @mcp.tool
     def claim_task(
         task_id: str | None = None,
@@ -200,6 +199,10 @@ def register_tools(mcp, context: BrainContext) -> None:
             include_shared_pool=include_shared_pool,
             rescue_expired=rescue_expired,
         ).model_dump(mode="json")
+
+
+def register_tools(mcp, context: BrainContext) -> None:
+    _register_claim_task_tool(mcp, context)
 
     @mcp.tool
     def renew_task_lease(queue_item_id: str, lease_id: str, lease_ttl_seconds: int = 120) -> dict[str, Any]:
