@@ -35,6 +35,7 @@ class OrchestratedResumeEngine:
         metrics: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         metrics = metrics if metrics is not None else self.metrics_reducer.reduce(events or [])
+        task_state = self._normalize_task_state(task_state)
         task_graph = self.task_graph_builder.build(task_state)
         assignment_view = {"agent_queue": task_state["agent_queue"]}
         decision_view = self._decision_view(task_state, events=events or [], metrics=metrics)
@@ -49,6 +50,21 @@ class OrchestratedResumeEngine:
             "scheduler_state": {"agent_state": agent_state},
             "decision_view": decision_view,
         }
+
+    @staticmethod
+    def _normalize_task_state(task_state: dict[str, Any]) -> dict[str, Any]:
+        normalized = dict(task_state)
+        normalized.setdefault("tasks", {})
+        normalized.setdefault("dependencies", [])
+        normalized.setdefault("handoffs", [])
+        normalized.setdefault("agent_queue", {})
+        for key, empty in (("tasks", {}), ("dependencies", []), ("handoffs", []), ("agent_queue", {})):
+            if not isinstance(normalized[key], type(empty)):
+                normalized[key] = empty
+        for key in ("open_task_ids", "completed_task_ids", "deleted_task_ids"):
+            value = normalized.get(key)
+            normalized[key] = list(value) if isinstance(value, list) else []
+        return normalized
 
     def _decision_view(
         self,

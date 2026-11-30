@@ -8,7 +8,6 @@ from allbrain.events import EventType
 from allbrain.models.schemas import (
     BaseInputModel,
     ClaimTaskInput,
-    ClaimableTaskPreview,
     PreviewClaimableTasksInput,
     ToolResult,
     UserInputError,
@@ -25,6 +24,7 @@ _CLIENT_QUEUE_ERRORS = (
     "lease has expired",
     "lease_ttl_seconds must be",
     "No active session is available",
+    "project does not exist",
 )
 
 
@@ -172,19 +172,25 @@ def register_tools(mcp, context: BrainContext) -> None:
         Use this in worker/actor patterns where multiple agents compete for tasks.
         Only one agent can successfully claim a given queue_item at a time.
 
-        When task_id is provided the match is exact: only that task is considered,
-        no expired-lease recovery of other tasks runs, and there is no fallback to
-        any other task. Without task_id the legacy pool claim is preserved.
+        When task_id is provided the match is exact: only that task (within the
+        caller's project) is considered, an expired lease on exactly that task is
+        rescued when rescue_expired is true (no other task's lease is touched),
+        and there is no fallback to any other task. Without task_id the legacy
+        pool claim is preserved, with expired-lease recovery limited to the
+        caller's project.
+
+        Side effects: Creates TASK_STARTED/lease events in the event log.
 
         Args:
-            task_id: Optional exact task ID to claim (no fallback when omitted).
+            task_id: Optional exact task ID to claim (no fallback when provided).
             workflow_id: Optional workflow ID to claim a task for (allows scoping).
             lease_ttl_seconds: Lease duration in seconds (default 120).
             include_shared_pool: Also consider shared-pool items with agent_id="any".
             rescue_expired: Rescue expired/requeued items from other workers.
 
         Returns:
-            Claim result with queue_item_id, lease_id, and task details if successful.
+            Claim result with queue_item_id, lease_id, and task details, or None
+            when no eligible task is available.
         """
         return claim_task_impl(
             context,
@@ -277,20 +283,25 @@ def register_tools(mcp, context: BrainContext) -> None:
             requeue=requeue,
         ).model_dump(mode="json")
 
-    @mcp.tool
+    @mcp.tool(annotations={"readOnlyHint": True})
     def preview_claimable_tasks(
         workflow_id: str | None = None,
         include_shared_pool: bool = True,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """Preview claimable queue items without acquiring a lease.
+        """Read-only preview of claimable queue items without acquiring a lease.
 
-        Read-only: no lease is acquired, no expired-lease recovery runs, and no
+        No lease is acquired, no expired-lease recovery runs, and no domain
         events are written. Items whose lease expired are still recorded as
         ``leased`` and therefore do not appear here; they become claimable only
-        after a regular ``claim`` recovers them (the expired view reflects the
-        committed state, not a post-recovery state). Eligibility and ordering are
-        shared with ``claim_task``.
+        after a regular ``claim`` recovers them (the preview reflects committed
+        state, not a post-recovery state). Eligibility and ordering are shared
+        with ``claim_task`` and limited to the caller's project; queue rows
+        without a proven project scope are never shown.
+
+        Session/audit exception: like every tool, this call ensures an active
+        session exists, which may create a session record — the only write it
+        can cause. No queue, lease, or task events are produced.
 
         Args:
             workflow_id: Optional workflow ID to scope the preview.

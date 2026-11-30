@@ -465,7 +465,15 @@ async def test_workflow_methods_and_updated_parameters() -> None:
         "query_knowledge_graph",
         {"limit": 50, "full_history": True, "entity": "auth", "as_of": "2026-07-02T00:00:00Z"},
     )
-    assert fake.calls[3] == ("claim_task", {"lease_ttl_seconds": 60, "workflow_id": "wf-1"})
+    assert fake.calls[3] == (
+        "claim_task",
+        {
+            "lease_ttl_seconds": 60,
+            "include_shared_pool": True,
+            "rescue_expired": True,
+            "workflow_id": "wf-1",
+        },
+    )
     assert fake.calls[4] == ("renew_task_lease", {"queue_item_id": "q-1", "lease_id": "l-1", "lease_ttl_seconds": 90})
     assert fake.calls[5] == (
         "complete_task",
@@ -537,3 +545,78 @@ async def test_all_new_coordination_and_memory_sdk_methods() -> None:
         "list_approvals",
         "resume_with_intent",
     ]
+
+
+@pytest.mark.asyncio
+async def test_save_events_forwards_batch_key() -> None:
+    client = AllBrainClient(project=".", agent="code-agent")
+    fake = FakeMCPClient([response({"ok": True, "data": {"count": 2, "batch_key": "k-1"}})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.save_events(
+        [{"type": "note", "payload": {"k": "v"}}], batch_key="k-1"
+    )
+    assert result == {"count": 2, "batch_key": "k-1"}
+    assert fake.calls == [
+        (
+            "save_events",
+            {"events": [{"type": "note", "payload": {"k": "v"}}], "batch_key": "k-1"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_save_events_without_batch_key_stays_legacy() -> None:
+    client = AllBrainClient(project=".", agent="code-agent")
+    fake = FakeMCPClient([response({"ok": True, "data": {"count": 1}})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.save_events([{"type": "note", "payload": {"k": "v"}}])
+    assert result == {"count": 1}
+    assert fake.calls == [
+        ("save_events", {"events": [{"type": "note", "payload": {"k": "v"}}]})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_quarantined_memories_sdk() -> None:
+    client = AllBrainClient(project=".", agent="reviewer")
+    fake = FakeMCPClient([response({"ok": True, "data": {"memories": [], "count": 0}})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.list_quarantined_memories(scope="project", limit=10)
+    assert result == {"memories": [], "count": 0}
+    assert fake.calls == [("list_quarantined_memories", {"scope": "project", "limit": 10})]
+
+
+@pytest.mark.asyncio
+async def test_promote_memory_sdk() -> None:
+    client = AllBrainClient(project=".", agent="reviewer")
+    fake = FakeMCPClient([response({"ok": True, "data": {"id": "mem-1", "status": "active"}})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.promote_memory("mem-1")
+    assert result == {"id": "mem-1", "status": "active"}
+    assert fake.calls == [("promote_memory", {"memory_id": "mem-1"})]
+
+
+@pytest.mark.asyncio
+async def test_review_quarantined_sdk() -> None:
+    client = AllBrainClient(project=".", agent="reviewer")
+    fake = FakeMCPClient([response({"ok": True, "data": []})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.review_quarantined(limit=20)
+    assert result == []
+    assert fake.calls == [("review_quarantined", {"limit": 20})]
+
+
+@pytest.mark.asyncio
+async def test_promote_event_sdk() -> None:
+    client = AllBrainClient(project=".", agent="reviewer")
+    fake = FakeMCPClient([response({"ok": True, "data": {"id": "ev-lifted"}})])  # type: ignore[assignment]
+    client._client = fake  # type: ignore[assignment]
+
+    result = await client.promote_event("ev-123")
+    assert result == {"id": "ev-lifted"}
+    assert fake.calls == [("promote_event", {"event_id": "ev-123"})]

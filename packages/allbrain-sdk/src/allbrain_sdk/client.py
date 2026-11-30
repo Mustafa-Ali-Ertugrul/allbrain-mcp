@@ -39,7 +39,15 @@ def _template_uri(item: Any) -> Any:
 
 
 class AllBrainClient:
-    """Typed async facade over an AllBrain MCP stdio process."""
+    """Typed async facade over an AllBrain MCP stdio process.
+
+    ``tool_profile`` defaults to ``"core"``, a narrow profile that
+    intentionally excludes queue lifecycle tools
+    (``claim_task``, ``preview_claimable_tasks``, ``renew_task_lease``,
+    ``fail_task``, ...).  Use ``tool_profile="coding"`` or
+    ``tool_profile="full"`` when the agent needs queue operations; the
+    default ``"core"`` contract is not changed by this.
+    """
 
     def __init__(
         self,
@@ -184,9 +192,82 @@ class AllBrainClient:
         )
         return [EventRecord.model_validate(item) for item in page.get("events", [])]
 
-    async def save_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
-        """Atomically append 1-100 events (each item accepts ``save_event`` fields)."""
-        return dict(await self._call("save_events", {"events": events}))
+    async def save_events(
+        self, events: list[dict[str, Any]], batch_key: str | None = None
+    ) -> dict[str, Any]:
+        """Atomically append 1-100 events (each item accepts ``save_event`` fields).
+
+        ``batch_key`` is an optional, typed, bounded, opaque idempotency key at
+        batch level. When provided, the same project plus the same trusted
+        agent plus the same key plus the same canonical ordered request is
+        written exactly once: a retry replays the original event IDs and order
+        with no duplicate writes. The same key with a different request is
+        rejected and writes nothing. Omit ``batch_key`` for legacy
+        non-idempotent batches; retries are not idempotent then.
+        """
+        arguments: dict[str, Any] = {"events": events}
+        if batch_key is not None:
+            arguments["batch_key"] = batch_key
+        return dict(await self._call("save_events", arguments))
+
+    async def list_quarantined_memories(
+        self, *, scope: str = "project", limit: int = 50
+    ) -> dict[str, Any]:
+        """List quarantined durable memories for security review.
+
+        Quarantined memories are excluded from normal retrieve/context until
+        explicitly promoted through ``promote_memory``.
+
+        Args:
+            scope: Memory scope to search ("project", "global", or "all").
+            limit: Maximum number of quarantined memories to return (1-100).
+
+        Returns:
+            ``{"memories": [...], "count": n}`` for the reviewable set.
+        """
+        return dict(
+            await self._call(
+                "list_quarantined_memories", {"scope": scope, "limit": limit}
+            )
+        )
+
+    async def promote_memory(self, memory_id: str) -> dict[str, Any]:
+        """Promote a quarantined durable memory back to active status.
+
+        The memory must be quarantined and in scope. Self-promotion is not
+        allowed: the calling agent cannot promote a memory it created.
+
+        Returns:
+            The updated memory record.
+        """
+        return dict(await self._call("promote_memory", {"memory_id": memory_id}))
+
+    async def review_quarantined(self, *, limit: int = 50) -> dict[str, Any]:
+        """List events that were quarantined for prompt injection detection.
+
+        Returns events whose payload triggered prompt injection patterns.
+        These are stored but excluded from default ``list_events`` output.
+
+        Args:
+            limit: Maximum number of quarantined events to return (1-100).
+
+        Returns:
+            A list of quarantined event records with their quarantine status.
+        """
+        return await self._call("review_quarantined", {"limit": limit})
+
+    async def promote_event(self, event_id: str) -> dict[str, Any]:
+        """Promote a quarantined event by appending a quarantine_lifted event.
+
+        This does NOT mutate the original event. Instead, a new
+        ``quarantine_lifted`` event is appended to the event log with
+        ``caused_by`` pointing to the quarantined event. After promotion, the
+        event reappears in default ``list_events`` output.
+
+        Returns:
+            The created quarantine_lifted event record.
+        """
+        return dict(await self._call("promote_event", {"event_id": event_id}))
 
     async def retrieve_memory(
         self,
@@ -293,11 +374,44 @@ class AllBrainClient:
             arguments["as_of"] = as_of
         return dict(await self._call("query_knowledge_graph", arguments))
 
-    async def claim_task(self, *, workflow_id: str | None = None, lease_ttl_seconds: int = 120) -> dict[str, Any]:
-        arguments: dict[str, Any] = {"lease_ttl_seconds": lease_ttl_seconds}
+    async def claim_task(
+        self,
+        *,
+        task_id: str | None = None,
+        workflow_id: str | None = None,
+        lease_ttl_seconds: int = 120,
+        include_shared_pool: bool = True,
+        rescue_expired: bool = True,
+    ) -> dict[str, Any] | None:
+        """Claim a task; returns None when no eligible task is available.
+
+        ``task_id`` makes the claim exact (only that task, only its own expired
+        lease rescued); without it the pool claim runs.
+        """
+        arguments: dict[str, Any] = {
+            "lease_ttl_seconds": lease_ttl_seconds,
+            "include_shared_pool": include_shared_pool,
+            "rescue_expired": rescue_expired,
+        }
+        if task_id is not None:
+            arguments["task_id"] = task_id
         if workflow_id is not None:
             arguments["workflow_id"] = workflow_id
-        return dict(await self._call("claim_task", arguments))
+        payload = await self._call("claim_task", arguments, allow_none=True)
+        return dict(payload) if payload is not None else None
+
+    async def preview_claimable_tasks(
+        self,
+        *,
+        workflow_id: str | None = None,
+        include_shared_pool: bool = True,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read-only preview of claimable tasks (no lease, no recovery)."""
+        arguments: dict[str, Any] = {"include_shared_pool": include_shared_pool, "limit": limit}
+        if workflow_id is not None:
+            arguments["workflow_id"] = workflow_id
+        return dict(await self._call("preview_claimable_tasks", arguments))
 
     async def renew_task_lease(
         self,
@@ -839,7 +953,7 @@ class AllBrainClient:
     async def investigate_conflict_prompt(self, session_id: int) -> PromptResult:
         return await self.get_prompt("investigate_conflict", session_id=session_id)
 
-    async def _call(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+    async def _call(self, tool_name: str, arguments: dict[str, Any], *, allow_none: bool = False) -> Any:
         if self._client is None:
             raise AllBrainProtocolError("Client is not connected; use 'async with' or await connect()")
         result = await self._client.call_tool(tool_name, arguments)
@@ -852,5 +966,7 @@ class AllBrainClient:
         if not envelope.ok:
             raise AllBrainToolError(envelope.error or f"AllBrain tool '{tool_name}' failed")
         if envelope.data is None:
+            if allow_none:
+                return None
             raise AllBrainProtocolError(f"AllBrain tool '{tool_name}' returned no data")
         return envelope.data

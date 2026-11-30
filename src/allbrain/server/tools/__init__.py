@@ -38,7 +38,13 @@ MINIMAL_TOOL_NAMES = frozenset(
     }
 )
 
-MEMORY_TOOL_NAMES = MINIMAL_TOOL_NAMES | {"retrieve_memory", "get_context_pack", "query_knowledge_graph"}
+MEMORY_TOOL_NAMES = MINIMAL_TOOL_NAMES | {
+    "retrieve_memory",
+    "get_context_pack",
+    "query_knowledge_graph",
+    "list_quarantined_memories",
+    "promote_memory",
+}
 
 COLLABORATION_TOOL_NAMES = MEMORY_TOOL_NAMES | {
     "create_task",
@@ -72,6 +78,7 @@ CODING_TOOL_NAMES = frozenset(
         "get_event",
         "list_events",
         "save_event",
+        "save_events",
         "query_knowledge_graph",
         "upsert_relation",
         "git_info",
@@ -84,6 +91,9 @@ CODING_TOOL_NAMES = frozenset(
         "claim_paths",
         "release_paths",
         "list_locks",
+        "preview_claimable_tasks",
+        "renew_task_lease",
+        "fail_task",
         "send_message",
         "read_inbox",
     }

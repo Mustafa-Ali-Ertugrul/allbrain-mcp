@@ -75,6 +75,9 @@ class SnapshotRecord(SQLModel, table=True):
 
 class QueueItemRecord(SQLModel, table=True):
     id: str = Field(primary_key=True)
+    # Project scope: new rows always carry the enqueueing project; legacy rows
+    # stay NULL and fail closed for claim/preview/recovery (see Alembic 0007).
+    project_id: int | None = Field(default=None, foreign_key="project.id", index=True)
     idempotency_key: str = Field(index=True, unique=True)
     workflow_id: str = Field(index=True)
     task_id: str = Field(index=True)

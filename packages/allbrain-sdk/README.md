@@ -28,7 +28,7 @@ asyncio.run(main())
 
 `AllBrainClient` supports multiple tailored tool profiles via `tool_profile=...`:
 - `"core"` (default): 11 foundational day-to-day tools (`save_event`, `list_events`, `retrieve_memory`, `git_info`, `create_task`, `get_task_graph`, `orchestrate_project`, `run_decision_pipeline`, `create_snapshot`, `resume_project`, `get_context_pack`).
-- `"coding"`: 23 essential tools for coding agents (durable memory via `remember` / `supersede_memory` / `manage_memory`, file history & path locking via `claim_paths` / `release_paths`, inbox messaging, and tasks).
+- `"coding"`: 27 essential tools for coding agents (durable memory via `remember` / `supersede_memory` / `manage_memory`, file history & path locking via `claim_paths` / `release_paths`, inbox messaging, tasks, and batched `save_events`).
 - `"research"`: Reasoning tools combined with environment observation, simulation, and policy recommendation.
 - `"collaboration"`: Task orchestration, path locking, and conflict resolution.
 - `"memory"`: Durable and episodic memory retrieval and context packaging.

@@ -44,6 +44,8 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ghu_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_user"),
     (re.compile(r"ghr_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_refresh"),
     (re.compile(r"ghs_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_server_to_server"),
+    (re.compile(r"github_pat_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "github_pat_fine_grained"),
+    (re.compile(r"glpat-[a-zA-Z0-9]{20,}", re.IGNORECASE), "gitlab_pat"),
     (re.compile(r"AKIA[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key"),
     (re.compile(r"xox[baprs]-[a-zA-Z0-9-]+", re.IGNORECASE), "slack_token"),
     # Extended patterns
@@ -60,6 +62,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{20,}"), "stripe"),
     (re.compile(r"\bAC[a-fA-F0-9]{32}\b", re.IGNORECASE), "twilio"),
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "google_api_key"),
+    (re.compile(r"\b(?:authorization:\s*)?bearer\s+[A-Za-z0-9._\-+/=]{10,}", re.IGNORECASE), "bearer_token"),
 ]
 
 

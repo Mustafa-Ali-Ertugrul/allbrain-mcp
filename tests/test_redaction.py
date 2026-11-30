@@ -247,3 +247,114 @@ def test_sanitize_valerr_msg_masks_residual_secret_pattern() -> None:
     msg = f"boom detail without input_value but has {secret}"
     cleaned = sanitize_valerr_msg(msg)
     assert secret not in cleaned
+
+
+def test_github_pat_fine_grained_masked() -> None:
+    result = sanitize_payload({"note": "github_pat_" + "a" * 60})
+    assert result["note"] == "********"
+
+
+def test_github_pat_fine_grained_classified(caplog) -> None:
+    caplog.set_level(INFO)
+    sanitize_payload({"note": "github_pat_" + "a" * 60})
+
+    records = [record for record in caplog.records if record.message == "secret_redacted"]
+    assert records
+    assert "github_pat_fine_grained" in records[-1].types
+
+
+def test_glpat_gitlab_pat_masked() -> None:
+    result = sanitize_payload({"note": "glpat-" + "A" * 40})
+    assert result["note"] == "********"
+
+
+def test_glpat_gitlab_pat_classified(caplog) -> None:
+    caplog.set_level(INFO)
+    sanitize_payload({"note": "glpat-" + "A" * 40})
+
+    records = [record for record in caplog.records if record.message == "secret_redacted"]
+    assert records
+    assert "gitlab_pat" in records[-1].types
+
+
+def test_raw_bearer_token_masked_in_text() -> None:
+    from allbrain.security.redaction import sanitize_text
+
+    cleaned = sanitize_text("Authorization: Bearer hFj9s2kL8mN3pQ7r")
+    assert "hFj9s2kL8mN3pQ7r" not in cleaned
+    assert "********" in cleaned
+
+
+def test_raw_bearer_token_masked_in_payload() -> None:
+    result = sanitize_payload({"log": "Authorization: Bearer hFj9s2kL8mN3pQ7r"})
+    assert "hFj9s2kL8mN3pQ7r" not in result["log"]
+    assert "********" in result["log"]
+
+
+def test_raw_bearer_token_case_insensitive() -> None:
+    from allbrain.security.redaction import sanitize_text
+
+    cleaned = sanitize_text("bearer Hfj9S2kL8mN3pQ7r")
+    assert "Hfj9S2kL8mN3pQ7r" not in cleaned
+    assert "********" in cleaned
+
+
+def test_raw_bearer_token_classified(caplog) -> None:
+    from allbrain.security.redaction import sanitize_text
+
+    caplog.set_level(INFO)
+    sanitize_text("Authorization: Bearer hFj9s2kL8mN3pQ7r")
+
+    records = [record for record in caplog.records if record.message == "secret_redacted"]
+    assert records
+    assert "bearer_token" in records[-1].types
+
+
+def test_short_bearer_token_not_masked() -> None:
+    from allbrain.security.redaction import sanitize_text
+
+    cleaned = sanitize_text("bearer tok")
+    assert cleaned == "bearer tok"
+
+
+def test_plain_bearer_word_not_masked() -> None:
+    from allbrain.security.redaction import sanitize_text
+
+    cleaned = sanitize_text("the bearer of the letter arrived")
+    assert cleaned == "the bearer of the letter arrived"
+
+
+# --------------------------------------------------------------------------- #
+# Generic secret claim: honest limitation documentation
+# --------------------------------------------------------------------------- #
+
+
+def test_generic_key_value_not_redacted_without_secret_pattern() -> None:
+    """Generic keys (e.g. "key") only redact values matching a known secret pattern.
+
+    A generic key=value pair whose value does not match any secret pattern is
+    NOT redacted. This is an honest, documented limitation: generic key=value
+    redaction is value-pattern dependent, not key-name dependent.
+    """
+    result = sanitize_payload({"key": "plain-non-secret-value"})
+    assert result["key"] == "plain-non-secret-value"
+
+
+def test_generic_key_value_redacted_when_value_matches_secret_pattern() -> None:
+    """Generic keys redact values that match a known secret pattern."""
+    result = sanitize_payload({"key": make_openai_key()})
+    assert result["key"] == "********"
+
+
+def test_generic_query_param_not_redacted_without_secret_pattern() -> None:
+    """Generic query params (non-sensitive names) only redact values matching a secret pattern."""
+    result = sanitize_payload({"url": "https://example.com/callback?foo=plainvalue&safe=1"})
+    assert "plainvalue" in result["url"]
+    assert "safe=1" in result["url"]
+
+
+def test_generic_query_param_redacted_when_value_matches_secret_pattern() -> None:
+    secret = make_openai_key()
+    result = sanitize_payload({"url": f"https://example.com/callback?foo={secret}"})
+    assert secret not in result["url"]
+    assert "********" in result["url"]

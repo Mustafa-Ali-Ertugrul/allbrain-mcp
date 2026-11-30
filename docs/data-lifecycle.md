@@ -105,6 +105,26 @@ When multiple agents connect to the same database, all events and sessions are v
 - Shared database (`~/.allbrain/allbrain.db`): every agent sees everything.
 - Isolated databases (`--db-path agent-specific.db`): each agent sees only its own data.
 
+## Export / data portability
+
+Event and memory data can be moved out of AllBrain without touching the running server:
+
+```shell
+# Read-only export of sessions, events, and optional memories to JSONL
+allbrain export --output export.jsonl --project . --db-path ~/.allbrain/allbrain.db
+
+# Events and sessions only
+allbrain export --output events.jsonl --project . --no-memories
+
+# Re-import into another project or database
+allbrain import export.jsonl --project ../other-project --db-path ../other-project/.allbrain.db
+```
+
+- `allbrain export` writes one JSON object per line with `record_type` of `session`, `event`, or `memory` and never writes to the source database. Memories are included by default; pass `--no-memories` to exclude them. The result includes `exported_sessions`, `exported_events`, and `exported_memories`.
+- `allbrain import` re-hydrates records into a target project/database: duplicate event ids are skipped, missing session references fall back to an import session, and stream positions are reassigned.
+- This CLI pair is the supported contract for event/memory data portability. There is no MCP-server export tool, and no importer exists for external providers. AllBrain does not send data to external services.
+- Acceptance criteria: export produces valid JSONL covering every session and event of the project (plus optional memories) with an accurate count summary; import preserves event order by stream position and is safe to re-run (duplicate ids are skipped).
+
 ## Security boundaries
 
 - All data is stored locally in SQLite.

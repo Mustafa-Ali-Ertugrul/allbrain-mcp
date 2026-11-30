@@ -35,8 +35,8 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.storage.database import open_write_session
 from allbrain.storage._json import loads as _loads_json
+from allbrain.storage.database import open_write_session
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
@@ -58,10 +58,9 @@ class SaveEventsInput(BaseInputModel):
     def _validate_batch_key(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
-        if not cleaned:
+        if not value.strip():
             raise ValueError("batch_key must be non-empty when provided")
-        return cleaned
+        return value
 
 
 class ReviewQuarantinedInput(BaseInputModel):
@@ -168,7 +167,10 @@ def _prepare_batch_events(
 @handle_tool_errors
 def save_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("save_events")
-    _validate_batch_size(kwargs)
+    sized = kwargs
+    if kwargs.get("batch_key") is None:
+        sized = {key: value for key, value in kwargs.items() if key != "batch_key"}
+    _validate_batch_size(sized)
     quarantined_indices = _scan_raw_batch_quarantine(kwargs.get("events"))
     request = SaveEventsInput.model_validate(kwargs)
     if request.batch_key is not None:
@@ -176,26 +178,19 @@ def save_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return _save_events_legacy(context, request, quarantined_indices)
 
 
-def _canonical_request_hash(events: list[dict[str, Any]]) -> str:
-    """Canonical SHA-256 over the ordered batch request (session_id excluded).
+def _canonical_request_hash(prepared: list[tuple[SaveEventInput, int]]) -> str:
+    """Canonical SHA-256 over the ordered, validated batch request.
 
-    Excluding session_id lets a retry resurface from a different session of
-    the same agent while the ordered event contents remain the authority.
+    The hash is taken over the prepared items: after default normalization
+    (an omitted ``source`` equals ``source="agent"``) and after quarantine
+    marking, so retries that normalize to the same stored outcome match
+    while requests whose quarantine outcome differs conflict. ``session_id``
+    is excluded: a retry may resurface from a different session of the same
+    agent while the ordered event contents remain the authority.
     """
     canonical = [
-        {
-            "agent_id": raw.get("agent_id"),
-            "branch": raw.get("branch"),
-            "caused_by": raw.get("caused_by"),
-            "file_path": raw.get("file_path"),
-            "impact_score": raw.get("impact_score"),
-            "importance": raw.get("importance"),
-            "payload": raw.get("payload"),
-            "source": raw.get("source"),
-            "task_hint": raw.get("task_hint"),
-            "type": raw.get("type"),
-        }
-        for raw in events
+        {key: value for key, value in data.model_dump(mode="json").items() if key != "session_id"}
+        for data, _session_id in prepared
     ]
     blob = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -239,33 +234,44 @@ def _save_events_keyed(
 
     Claims a receipt row for ``(project, agent, batch_key)`` inside the write
     transaction before any event is written; the unique constraint decides
-    which concurrent writer wins. Same key plus the same canonical ordered
-    request replays the original event IDs without duplicate writes. Same key
-    plus a different request conflicts with no writes. A failed batch rolls
-    the receipt back, so the key is never poisoned.
+    which concurrent writer wins. The claim starts in the ``claimed``
+    status and is finalized to ``completed`` with the produced event IDs in
+    the same transaction. Same key plus the same canonical ordered request
+    replays the original event IDs without duplicate writes; a receipt that
+    is not completed, or does not record the complete original batch, never
+    replays partially. Same key plus a different request conflicts with no
+    writes. A failed batch rolls the receipt back, so the key is never
+    poisoned.
     """
     batch_key = request.batch_key
     assert batch_key is not None
     agent_id = context.agent_name
-    request_hash = _canonical_request_hash(request.events)
     prepared = _prepare_batch_events(context, request.events, quarantined_indices)
+    request_hash = _canonical_request_hash(prepared)
     saved: list[dict[str, Any]] | None = None
     for attempt in range(_MAX_KEYED_RETRIES):
         try:
             with open_write_session(context.repository.engine) as db:
                 project = context.repository.projects.get_or_create_project(db, context.project_path)
+                project_id = project.id
+                if project_id is None:
+                    raise RuntimeError(
+                        f"project id was not assigned for {context.project_path!r}"
+                    )
                 receipt = context.repository.batch_receipts.get_by_key(
-                    db, project_id=project.id or 0, agent_id=agent_id, batch_key=batch_key
+                    db, project_id=project_id, agent_id=agent_id, batch_key=batch_key
                 )
                 if receipt is not None:
                     if receipt.request_hash == request_hash:
-                        return _replay_stored_batch(context, receipt)
+                        return _replay_stored_batch(
+                            context, receipt, expected_count=len(prepared)
+                        )
                     raise UserInputError(
                         f"Batch key {batch_key!r} is already bound to a different request"
                     )
                 receipt = context.repository.batch_receipts.insert_receipt(
                     db,
-                    project_id=project.id or 0,
+                    project_id=project_id,
                     agent_id=agent_id,
                     batch_key=batch_key,
                     request_hash=request_hash,
@@ -305,16 +311,35 @@ def _save_events_keyed(
     return ToolResult(ok=True, data=result_data)
 
 
-def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord) -> ToolResult:
-    """Return the original events of a completed receipt without writing."""
-    event_ids = _loads_json(receipt.event_ids_json) or []
+def _replay_stored_batch(
+    context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int
+) -> ToolResult:
+    """Return the original events of a completed receipt without writing.
+
+    Replay is all-or-nothing: the receipt must be completed, must record
+    exactly the expected number of original event IDs, and every recorded
+    ID must still resolve in order. Anything less is an explicit error,
+    never a partial ok.
+    """
+    batch_key = receipt.batch_key
+    if receipt.status != "completed":
+        raise UserInputError(f"Batch key {batch_key!r} is claimed but not completed")
+    event_ids = _loads_json(receipt.event_ids_json) if receipt.event_ids_json else None
+    if (
+        not isinstance(event_ids, list)
+        or len(event_ids) != expected_count
+        or not all(isinstance(event_id, str) and event_id for event_id in event_ids)
+    ):
+        raise UserInputError(f"Batch key {batch_key!r} does not record a complete batch")
     stored = context.repository.get_events(project_path=context.project_path, event_ids=event_ids)
+    if [event.id for event in stored] != event_ids:
+        raise UserInputError(f"Batch key {batch_key!r} original events are no longer available")
     return ToolResult(
         ok=True,
         data={
             "events": [event.model_dump(mode="json") for event in stored],
             "count": len(stored),
-            "batch_key": receipt.batch_key,
+            "batch_key": batch_key,
         },
     )
 
@@ -553,6 +578,8 @@ def promote_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project = context.repository.get_project_by_path(context.project_path)
     target = context.repository.get_event(data.event_id)
     if project is None or target is None or target.project_id != project.id:
+        return ToolResult(ok=False, error=f"Event {data.event_id} not found")
+    if target.agent_id == context.agent_name:
         return ToolResult(ok=False, error=f"Event {data.event_id} not found")
     from allbrain.events.schemas import EventType
 

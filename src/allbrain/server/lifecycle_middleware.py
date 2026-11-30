@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
-from contextvars import ContextVar
 from time import perf_counter
 from typing import Any
 
@@ -70,8 +69,6 @@ _READ_ONLY_TOOLS = frozenset(
         "ui_view",
         "orchestrate_project",
         "preview_claimable_tasks",
-        "claim_paths",
-        "release_paths",
     }
 )
 
@@ -109,8 +106,6 @@ _TRACE_LABEL_KEYS = ("run_id", "subagent_id", "parent_run_id")
 _TRACE_LABEL_SAFE = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
 )
-_trace_labels: ContextVar[dict[str, str]] = ContextVar("allbrain_trace_labels", default={})
-
 
 def _extract_trace_labels(meta: Any) -> dict[str, str]:
     if isinstance(meta, Mapping):
@@ -213,7 +208,6 @@ class AllBrainMiddleware(Middleware):
         call_id = str(uuid7())
         started = perf_counter()
         trace_labels = _extract_trace_labels(_call_request_meta(context))
-        label_token = _trace_labels.set(trace_labels) if trace_labels else None
         audited_start = _maybe_record_start(
             self.brain,
             session,
@@ -242,8 +236,6 @@ class AllBrainMiddleware(Middleware):
             raise
         finally:
             tool_call_id.reset(call_token)
-            if label_token is not None:
-                _trace_labels.reset(label_token)
         ok, error = _result_outcome(result)
         _maybe_record_outcome(
             self.brain,
@@ -305,19 +297,9 @@ def _maybe_record_outcome(
     error: str | None,
     trace_labels: dict[str, str] | None = None,
 ) -> None:
+    should_audit = _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error)
     force_trace = bool(trace_labels) and tool_name in _READ_ONLY_TOOLS and not audited_start
-    if not _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error):
-        if not force_trace:
-            return
-        _record_trace_outcome(
-            brain,
-            session,
-            call_id=call_id,
-            tool_name=tool_name,
-            ok=ok,
-            duration_ms=duration_ms,
-            trace_labels=trace_labels,
-        )
+    if not should_audit and not force_trace:
         return
     try:
         _record_outcome(
@@ -333,32 +315,6 @@ def _maybe_record_outcome(
         )
     except Exception:
         logger.debug("audit write failed (tool_call_outcome)", exc_info=True)
-
-
-def _record_trace_outcome(
-    context: BrainContext,
-    session: Any,
-    *,
-    call_id: str,
-    tool_name: str,
-    ok: bool,
-    duration_ms: int,
-    trace_labels: dict[str, str],
-) -> None:
-    payload: dict[str, Any] = {
-        "call_id": call_id,
-        "tool_name": tool_name,
-        "ok": bool(ok),
-        "duration_ms": max(0, int(duration_ms)),
-        "trace_labels": dict(trace_labels),
-    }
-    context.repository.append_event(
-        project_path=context.project_path,
-        session_id=session.id or 0,
-        type=EventType.TOOL_CALL_OUTCOME.value,
-        source="allbrain",
-        payload=payload,
-    )
 
 
 def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str) -> None:

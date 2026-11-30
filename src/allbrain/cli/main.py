@@ -382,26 +382,25 @@ def run_mcp_server(
             raise typer.Exit(code=2)
         if os.environ.get("ALLBRAIN_DATABASE_URL", "").strip():
             console.log(
-                "[yellow]INFO --sandbox ignores ALLBRAIN_DATABASE_URL; "
-                "using isolated temporary SQLite.[/yellow]"
+                "[yellow]INFO --sandbox ignores ALLBRAIN_DATABASE_URL; using isolated temporary SQLite.[/yellow]"
             )
         from allbrain.cli.sandbox import cleanup_sandbox, create_sandbox_engine
 
         engine, repository, sandbox_db = create_sandbox_engine(project_path)
-        context = BrainContext(
-            repository=repository,
-            project_path=project_path,
-            active_session=None,
-            agent_name=agent,
-            central_audit_enabled=True,
-        )
-        reconciled = reconcile_stale_sessions(context)
-        if reconciled:
-            console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-        console.log(f"AllBrain MCP started (sandbox) for {project_path}")
-        server = create_mcp_server(context, tool_profile=tool_profile)
-        _patch_stdio_newlines_for_windows()
         try:
+            context = BrainContext(
+                repository=repository,
+                project_path=project_path,
+                active_session=None,
+                agent_name=agent,
+                central_audit_enabled=True,
+            )
+            reconciled = reconcile_stale_sessions(context)
+            if reconciled:
+                console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
+            console.log(f"AllBrain MCP started (sandbox) for {project_path}")
+            server = create_mcp_server(context, tool_profile=tool_profile)
+            _patch_stdio_newlines_for_windows()
             server.run(transport="stdio", show_banner=False)
         finally:
             cleanup_sandbox(engine, repository, sandbox_db)

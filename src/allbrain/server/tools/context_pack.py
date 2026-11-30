@@ -8,7 +8,6 @@ from typing import Any
 
 from pydantic import Field
 
-from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
@@ -20,6 +19,7 @@ from allbrain.server.tools.snapshots import resume_project_impl
 from allbrain.server.tools.tasks import get_task_graph_impl
 
 _AUDIT_EVENT_TYPES: frozenset[str] = frozenset({"tool_call", "tool_call_outcome"})
+_EVIDENCE_EVENT_TYPES: frozenset[str] = frozenset({"task_completed", "evidence_recorded"})
 _PREVIEW_MAX_CHARS = 180
 
 
@@ -189,37 +189,17 @@ def _load_recent_events(
     return events, False
 
 
-def _dirty_git_files(context: BrainContext, *, include_git: bool) -> list[str]:
-    if not include_git:
-        return []
-    try:
-        fingerprint = GitBrain(context.project_path).build_fingerprint()
-    except Exception:
-        return []
-    if not isinstance(fingerprint, dict) or not fingerprint.get("is_repo"):
-        return []
-    files = fingerprint.get("files")
-    if not isinstance(files, dict):
-        return []
-    return sorted(str(path) for path in files)
-
-
 def _build_staleness(
-    context: BrainContext,
     *,
     events: list[Any],
-    include_git: bool,
     window_hours: int,
     window_fallback: bool,
     now: datetime,
 ) -> dict[str, Any]:
-    dirty = _dirty_git_files(context, include_git=include_git)
     timestamps = [parsed for event in events if (parsed := _parse_iso(getattr(event, "created_at", None))) is not None]
     latest_dt = max(timestamps) if timestamps else None
     hours_since = round(max(0.0, (now - latest_dt).total_seconds()) / 3600.0, 2) if latest_dt else None
     reasons: list[str] = []
-    if dirty:
-        reasons.append("dirty_git_files")
     if window_fallback:
         reasons.append("window_fallback")
     if hours_since is not None and hours_since > window_hours:
@@ -227,8 +207,6 @@ def _build_staleness(
     return {
         "is_stale": bool(reasons),
         "reasons": reasons,
-        "dirty_git_count": len(dirty),
-        "dirty_git_files": dirty[:20],
         "latest_event_at": latest_dt.isoformat() if latest_dt else None,
         "hours_since_last_event": hours_since,
     }
@@ -248,121 +226,125 @@ def _file_history(
     max_files: int = _FILE_HISTORY_MAX_FILES,
     max_events_per_file: int = _FILE_HISTORY_MAX_EVENTS_PER_FILE,
 ) -> list[dict[str, Any]]:
-    """File history derived from visible events only. Real ids only, never fabricated."""
+    """Latest-first per-file event history from visible events. Real ids only, never fabricated."""
     by_file: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
+    file_order: list[str] = []
+    for event in reversed(events):
         file_path = getattr(event, "file_path", None)
         if not file_path:
             continue
-        created_at = getattr(event, "created_at", None)
-        created_at_str = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
-        entry = {
-            "id": event.id,
-            "type": event.type,
-            "source": event.source,
-            "created_at": created_at_str,
-            "task_hint": event.task_hint,
-            "payload_preview": _payload_preview(event.payload),
-        }
-        by_file.setdefault(str(file_path), []).append(entry)
-    history: list[dict[str, Any]] = []
-    for file_path, file_events in by_file.items():
-        history.append(
+        path = str(file_path)
+        entries = by_file.get(path)
+        if entries is None:
+            entries = by_file[path] = []
+            file_order.append(path)
+        entries.append(
             {
-                "file_path": file_path,
-                "event_count": len(file_events),
-                "events": file_events[:max_events_per_file],
-                "latest_event_id": file_events[0]["id"] if file_events else None,
+                "id": event.id,
+                "type": event.type,
+                "source": event.source,
+                "created_at": event.created_at.isoformat(),
+                "task_hint": event.task_hint,
             }
         )
-    history.sort(
-        key=lambda item: item["events"][0]["created_at"] if item["events"] else "",
-        reverse=True,
-    )
-    return history[:max_files]
+    history: list[dict[str, Any]] = []
+    for path in file_order[:max_files]:
+        entries = by_file[path]
+        history.append(
+            {
+                "file_path": path,
+                "event_count": len(entries),
+                "events": entries[:max_events_per_file],
+                "latest_event_id": entries[0]["id"] if entries else None,
+            }
+        )
+    return history
+
+
+def _task_matching_events(events: list[Any], task_id: str | None) -> list[Any]:
+    if not task_id:
+        return []
+    matched: list[Any] = []
+    for event in events:
+        payload = getattr(event, "payload", None)
+        if isinstance(payload, dict) and payload.get("task_id") == task_id:
+            matched.append(event)
+    return matched
 
 
 def _next_step_provenance(
     *,
+    task_id: str | None,
     task: dict[str, Any] | None,
+    task_events: list[Any],
     project: dict[str, Any] | None,
-    sessions: dict[str, Any] | None,
-    memory: dict[str, Any] | None,
-    events: list[Any],
 ) -> dict[str, Any]:
-    """Next-step provenance.
+    """Next-step provenance matching the real selection logic.
 
-    ``source`` names where the next-step suggestion comes from when known.
-    ``event_id`` is a real observable event id only when certain; otherwise None.
-    Never fabricates ids or suggestions.
+    ``scope``/``source`` name what actually drives the next step: the explicit
+    task focus (``task_graph``), the resume project state (``resume_project``),
+    or ``unknown`` when the requested task is missing. Project blockers are
+    never attributed to an explicit task. ``event_id`` is a real observable
+    event id only when certain; otherwise None. Never fabricates ids.
     """
-    provenance: dict[str, Any] = {
-        "source": None,
+    if task_id:
+        if task is not None or task_events:
+            latest = task_events[-1] if task_events else None
+            task_blocked = isinstance(task, dict) and task.get("status") == "blocked"
+            event_blocked = latest is not None and getattr(latest, "type", None) == "task_blocked"
+            return {
+                "scope": "task",
+                "source": "task_graph",
+                "explicit_task": task_id,
+                "blocker": "task is blocked" if (task_blocked or event_blocked) else None,
+                "event_id": latest.id if latest is not None else None,
+            }
+        return {
+            "scope": "missing_task",
+            "source": "unknown",
+            "explicit_task": task_id,
+            "blocker": None,
+            "event_id": None,
+        }
+    project_blocked = (
+        isinstance(project, dict) and isinstance(project.get("blocked"), list) and bool(project["blocked"])
+    )
+    return {
+        "scope": "project",
+        "source": "resume_project" if isinstance(project, dict) else "unknown",
         "explicit_task": None,
-        "blocker": None,
+        "blocker": "project has blockers" if project_blocked else None,
         "event_id": None,
     }
-    latest_event_id = events[0].id if events else None
-
-    if task:
-        provenance["source"] = "task_graph"
-        provenance["event_id"] = latest_event_id
-        task_id = task.get("task_id")
-        goal = task.get("goal")
-        if isinstance(task_id, str) and task_id.strip():
-            provenance["explicit_task"] = task_id.strip()
-        elif isinstance(goal, str) and goal.strip():
-            provenance["explicit_task"] = goal.strip()
-        if task.get("status") == "blocked":
-            provenance["blocker"] = "task is blocked"
-        else:
-            blocked = project.get("blocked") if isinstance(project, dict) else None
-            if isinstance(blocked, list) and blocked:
-                first = blocked[0]
-                if isinstance(first, dict):
-                    provenance["blocker"] = first.get("goal") or first.get("task_id") or "blocked"
-                else:
-                    provenance["blocker"] = str(first)
-        return provenance
-
-    if isinstance(sessions, dict):
-        details = sessions.get("details")
-        if isinstance(details, list) and details:
-            latest_session = details[0]
-            provenance["source"] = "session_report"
-            provenance["event_id"] = latest_event_id
-            summary = latest_session.get("summary")
-            if isinstance(summary, dict):
-                goal = summary.get("goal")
-                if isinstance(goal, str) and goal.strip():
-                    provenance["explicit_task"] = goal.strip()
-            return provenance
-
-    if isinstance(memory, dict):
-        hits = memory.get("hits")
-        if isinstance(hits, list) and hits:
-            provenance["source"] = "memory"
-            provenance["event_id"] = latest_event_id
-            return provenance
-
-    if events:
-        provenance["source"] = "events"
-        provenance["event_id"] = latest_event_id
-
-    return provenance
 
 
-def _verification_evidence(*, events: list[Any]) -> dict[str, Any]:
-    """Verification evidence pointing at a real event, or None when nothing is certain."""
-    latest = events[0] if events else None
-    created_at = getattr(latest, "created_at", None) if latest else None
-    if created_at is not None and hasattr(created_at, "isoformat"):
-        created_at_str = created_at.isoformat()
-    else:
-        created_at_str = str(created_at) if created_at is not None else None
+def _verification_evidence(*, events: list[Any], task_id: str | None) -> dict[str, Any]:
+    """Verification evidence from the latest visible completion/evidence event for the exact task.
+
+    Points at a real event or returns None values; never guesses relevance
+    without an explicit task.
+    """
+    no_evidence: dict[str, Any] = {
+        "evidence_event_id": None,
+        "evidence_source": None,
+        "evidence_created_at": None,
+    }
+    if not task_id:
+        return no_evidence
+    latest = None
+    for event in events:
+        if getattr(event, "type", None) not in _EVIDENCE_EVENT_TYPES:
+            continue
+        payload = getattr(event, "payload", None)
+        if isinstance(payload, dict) and payload.get("task_id") == task_id:
+            latest = event
+    if latest is None:
+        return no_evidence
+    created_at = getattr(latest, "created_at", None)
+    created_at_str = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
     return {
-        "evidence_event_id": latest.id if latest else None,
-        "evidence_source": "recent_events" if latest else None,
+        "evidence_event_id": latest.id,
+        "evidence_source": "recent_events",
         "evidence_created_at": created_at_str,
     }
 
@@ -427,9 +409,6 @@ def _apply_trim_stage(pack: dict[str, Any], stage: int) -> None:
         _shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80)
         pack["pinned_memories"] = []
         pack["active_locks"] = []
-        staleness = pack.get("staleness")
-        if isinstance(staleness, dict):
-            staleness["dirty_git_files"] = staleness.get("dirty_git_files", [])[:3]
         _shrink_project_lists(pack.get("project"), max_items=2)
     else:
         _shrink_project_lists(pack.get("project"), max_items=0)
@@ -445,6 +424,7 @@ def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int) -> dict[str, Any
             break
     pack["trimmed"] = True
     pack["token_budget"] = max_tokens
+    pack["token_budget_exceeded"] = _pack_size(pack) > budget_chars
     return pack
 
 
@@ -522,9 +502,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         include_global_memory=data.include_global_memory,
     )
     staleness = _build_staleness(
-        context,
         events=events,
-        include_git=data.include_git,
         window_hours=data.window_hours,
         window_fallback=window_fallback,
         now=now,
@@ -566,16 +544,14 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         ),
         "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": True},
     }
-    memory_data = memory.data if memory.ok and isinstance(memory.data, dict) else None
     pack["file_history"] = _file_history(events)
     pack["next_step_provenance"] = _next_step_provenance(
+        task_id=data.task_id,
         task=task,
+        task_events=_task_matching_events(events, data.task_id),
         project=project,
-        sessions=sessions,
-        memory=memory_data,
-        events=events,
     )
-    pack["verification"] = _verification_evidence(events=events)
+    pack["verification"] = _verification_evidence(events=events, task_id=data.task_id)
     if data.max_tokens is not None:
         pack = _trim_pack_to_budget(pack, data.max_tokens)
     audit_tool_call(
@@ -606,7 +582,8 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
         Combines slim project resume, pinned durable memories, active locks,
         inbox/approval counts, staleness indicators, recent sessions, memory hits,
         temporal knowledge graph, and recent meaningful events. Supports optional
-        ``max_tokens`` budget trimming.
+        ``max_tokens`` budget trimming; when even full trimming cannot reach the
+        budget the response reports ``token_budget_exceeded: true``.
         """
         result = get_context_pack_impl(
             context,

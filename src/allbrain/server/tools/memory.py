@@ -24,6 +24,7 @@ from allbrain.models.schemas import (
     _coerce_bool,
     _coerce_iso_datetime,
 )
+from allbrain.security.quarantine import scan_prompt_injection
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -154,6 +155,7 @@ def _emit_memory_side_effects(
     *,
     record: dict[str, Any],
     session_id: int,
+    quarantined: bool = False,
 ) -> str | None:
     """Append a lightweight history event and best-effort KG relations for a durable memory."""
     now_iso = datetime.now(UTC).isoformat()
@@ -163,20 +165,30 @@ def _emit_memory_side_effects(
     event_type = EventType.FINAL_DECISION_RECORDED.value if kind == "decision" else EventType.EVIDENCE_RECORDED.value
     event_id: str | None = None
     try:
-        ev = context.repository.append_event(
-            project_path=context.project_path,
-            session_id=session_id,
-            type=event_type,
-            source="agent",
-            file_path=files[0] if files else None,
-            payload={
+        if quarantined:
+            payload: dict[str, Any] = {
+                "memory_id": record["id"],
+                "kind": kind,
+                "scope": record.get("scope", "project"),
+                "summary": "<quarantined>",
+                "_meta": {"quarantined": True},
+            }
+        else:
+            payload = {
                 "memory_id": record["id"],
                 "kind": kind,
                 "title": title,
                 "summary": str(record.get("content") or "")[:240],
                 "files": files,
                 "scope": record.get("scope", "project"),
-            },
+            }
+        ev = context.repository.append_event(
+            project_path=context.project_path,
+            session_id=session_id,
+            type=event_type,
+            source="agent",
+            file_path=files[0] if files else None,
+            payload=payload,
             agent_id=context.agent_name,
             importance=int(record.get("importance") or 3),
         )
@@ -184,7 +196,8 @@ def _emit_memory_side_effects(
     except Exception:
         logger.debug("Lightweight memory event write failed", exc_info=True)
 
-    _auto_assert_memory_relations(context, record=record, files=files, session_id=session_id, now_iso=now_iso)
+    if not quarantined:
+        _auto_assert_memory_relations(context, record=record, files=files, session_id=session_id, now_iso=now_iso)
     return event_id
 
 
@@ -246,6 +259,23 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     if data.scope not in VALID_MEMORY_SCOPES:
         raise UserInputError(f"invalid memory scope '{data.scope}'; allowed: global, project")
     bound_session_id = bind_session_id(context, None)
+    raw_payload = {
+        "content": kwargs.get("content", ""),
+        "title": kwargs.get("title", ""),
+        "rationale": kwargs.get("rationale"),
+    }
+    injection_matches = scan_prompt_injection(raw_payload)
+    quarantined = bool(injection_matches)
+    if injection_matches:
+        logger.warning(
+            "security_event",
+            extra={
+                "event": "prompt_injection_detected",
+                "matched_patterns": injection_matches,
+                "tool": "remember",
+                "action": "quarantined",
+            },
+        )
     created = context.repository.memories.create_memory(
         context.project_path,
         kind=data.kind,
@@ -259,8 +289,9 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         scope=data.scope,
         agent_id=context.agent_name,
         supersedes=data.supersedes,
+        quarantined=quarantined,
     )
-    event_id = _emit_memory_side_effects(context, record=created, session_id=bound_session_id)
+    event_id = _emit_memory_side_effects(context, record=created, session_id=bound_session_id, quarantined=quarantined)
     if event_id is not None:
         created["event_id"] = event_id
     audit_tool_call(
@@ -755,6 +786,75 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         ).model_dump(mode="json")
 
 
+def _register_list_quarantined_memories(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def list_quarantined_memories(
+        scope: Literal["project", "global", "all"] = "project",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List quarantined durable memories for security review.
+
+        Quarantined memories are excluded from normal retrieve and context
+        until explicitly promoted through ``promote_memory``.
+        """
+        if limit < 1 or limit > 100:
+            raise UserInputError("limit must be between 1 and 100")
+        bound_session_id = bind_session_id(context, None)
+        memories = context.repository.memories.list_quarantined_memories(
+            context.project_path,
+            scope=scope,
+            limit=limit,
+        )
+        audit_tool_call(
+            context,
+            tool_name="list_quarantined_memories",
+            tool_args={"scope": scope, "limit": limit},
+            session_id=bound_session_id,
+        )
+        return ToolResult(
+            ok=True, data={"memories": memories, "count": len(memories)}
+        ).model_dump(mode="json")
+
+
+@handle_tool_errors
+def promote_memory_impl(context: BrainContext, memory_id: str) -> ToolResult:
+    """Promote a quarantined durable memory back to active status.
+
+    The memory must be quarantined and in scope. Self promotion is not
+    allowed: the calling agent cannot promote a memory it created.
+    """
+    bound_session_id = bind_session_id(context, None)
+    updated = context.repository.memories.promote_memory(
+        context.project_path,
+        memory_id,
+        agent_id=context.agent_name,
+    )
+    if updated is None:
+        return ToolResult(
+            ok=False,
+            error=f"Memory {memory_id} not found, not quarantined, out of scope, or self promotion",
+            error_code="not_found",
+        )
+    audit_tool_call(
+        context,
+        tool_name="promote_memory",
+        tool_args={"memory_id": memory_id},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=updated)
+
+
+def _register_promote_memory(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def promote_memory(memory_id: str) -> dict[str, Any]:
+        """Promote a quarantined durable memory back to active status.
+
+        The memory must be quarantined and in scope. Self promotion is not
+        allowed: the calling agent cannot promote a memory it created.
+        """
+        return promote_memory_impl(context, memory_id=memory_id).model_dump(mode="json")
+
+
 def register_tools(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
     def build_memory(limit: int = 5000) -> dict[str, Any]:
@@ -766,3 +866,5 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
     _register_manage_memory(mcp, context)
     _register_get_file_history(mcp, context)
     _register_retrieve_memory(mcp, context)
+    _register_list_quarantined_memories(mcp, context)
+    _register_promote_memory(mcp, context)
