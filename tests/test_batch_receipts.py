@@ -499,7 +499,7 @@ def test_concurrent_keyed_writers_cross_process_single_batch(tmp_path: Path):
     project_root = tmp_path / "project"
     project_root.mkdir()
     process_context = multiprocessing.get_context("spawn")
-    barrier = multiprocessing.Barrier(2)
+    barrier = process_context.Barrier(2)
     results = process_context.Queue()
     processes = [
         process_context.Process(
