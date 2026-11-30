@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-from datetime import UTC, timedelta
+import sys
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
 from uuid6 import uuid7
 
 from allbrain.events import EventType
 from allbrain.models.entities import QueueItemRecord, WorkerLeaseRecord, utc_now
+from allbrain.orchestrator.task_state import TaskStateReducer
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
 from allbrain.storage._json import dumps as _dumps_json
@@ -121,6 +123,58 @@ class QueueManager:
                     return _record_data(existing)
                 raise
 
+    def reassign_task_queue_item(
+        self,
+        task_id: str,
+        to_agent: str,
+        *,
+        goal: str | None = None,
+        metadata_update: dict[str, Any] | None = None,
+        enqueue_if_missing: bool = True,
+    ) -> dict[str, Any] | None:
+        """Release any active lease for *task_id* and requeue it for *to_agent*."""
+        if not task_id or not to_agent:
+            raise ValueError("task_id and to_agent are required")
+        now = utc_now()
+        with open_write_session(self.context.repository.engine) as db:
+            records = list(
+                db.exec(
+                    select(QueueItemRecord)
+                    .where(QueueItemRecord.task_id == task_id)
+                    .order_by(col(QueueItemRecord.created_at), col(QueueItemRecord.id))
+                ).all()
+            )
+            if records:
+                for record in records:
+                    _release_active_leases(db, record.id, now)
+                non_completed = [record for record in records if record.state != "completed"]
+                targets = non_completed or [records[-1]]
+                for record in targets:
+                    old_lease = record.lease_id
+                    _apply_reassignment(record, to_agent, now, goal, metadata_update, self.max_attempts)
+                    db.add(record)
+                    if old_lease and self.context.active_session_id is not None:
+                        _event(
+                            self.context,
+                            db,
+                            EventType.LEASE_RELEASED.value,
+                            record,
+                            {"lease_id": old_lease, "reassigned_to": to_agent, "queue_backend": "sqlite"},
+                        )
+                db.commit()
+                db.refresh(targets[-1])
+                return _record_data(targets[-1])
+        if not enqueue_if_missing:
+            return None
+        return self.enqueue_task(
+            task_id=task_id,
+            goal=goal or task_id,
+            agent_id=to_agent,
+            workflow_id=task_id,
+            metadata=metadata_update,
+            idempotency_prefix="task",
+        )
+
 
 class QueueProcessor:
     """Handles lease lifecycle: claim, renew, complete, fail, recovery."""
@@ -136,67 +190,325 @@ class QueueProcessor:
         server_instance_id: str,
         workflow_id: str | None = None,
         lease_ttl_seconds: int = 120,
+        include_shared_pool: bool = True,
+        rescue_expired: bool = True,
+        task_id: str | None = None,
     ) -> dict[str, Any] | None:
+        """Claim a queue item.
+
+        When *task_id* is given the match is exact: only that task is considered,
+        no expired-lease recovery of other tasks runs, and there is no fallback to
+        any other task. Without *task_id* the legacy pool claim (recovery +
+        ordered selection) is preserved.
+        """
         if lease_ttl_seconds < 30 or lease_ttl_seconds > 3600:
             raise ValueError("lease_ttl_seconds must be between 30 and 3600")
+        blocked_tasks, completed_tasks, deleted_tasks = self._dependency_snapshot()
         for _ in range(5):
             with open_write_session(self.context.repository.engine) as db:
-                self._recover_expired(db)
-                statement = (
-                    select(QueueItemRecord)
-                    .where(
-                        QueueItemRecord.state == "queued",
-                        QueueItemRecord.agent_id == agent_id,
-                        QueueItemRecord.attempts < self.max_attempts,
+                if task_id is None:
+                    self._recover_expired(db)
+                if task_id is not None:
+                    record = self._select_target_record(
+                        db,
+                        task_id=task_id,
+                        agent_id=agent_id,
+                        workflow_id=workflow_id,
+                        include_shared_pool=include_shared_pool,
+                        rescue_expired=rescue_expired,
+                        blocked_tasks=blocked_tasks,
+                        completed_tasks=completed_tasks,
+                        deleted_tasks=deleted_tasks,
                     )
-                    .order_by(col(QueueItemRecord.created_at), col(QueueItemRecord.id))
-                    .limit(1)
-                )
-                if workflow_id is not None:
-                    statement = statement.where(QueueItemRecord.workflow_id == workflow_id)
-                record = db.exec(statement).first()
+                else:
+                    record = self._select_claimable_record(
+                        db,
+                        agent_id=agent_id,
+                        workflow_id=workflow_id,
+                        include_shared_pool=include_shared_pool,
+                        rescue_expired=rescue_expired,
+                        blocked_tasks=blocked_tasks,
+                        completed_tasks=completed_tasks,
+                        deleted_tasks=deleted_tasks,
+                    )
                 if record is None:
                     db.commit()
                     return None
-                lease_id = str(uuid7())
-                expires_at = utc_now() + timedelta(seconds=lease_ttl_seconds)
-                result = db.exec(
-                    update(QueueItemRecord)
-                    .where(QueueItemRecord.id == record.id, QueueItemRecord.state == "queued")
-                    .values(
-                        state="leased",
-                        attempts=record.attempts + 1,
-                        lease_id=lease_id,
-                        leased_by=server_instance_id,
-                        lease_expires_at=expires_at,
-                        updated_at=utc_now(),
-                    )
+                claimed = self._try_claim_record(
+                    db, record, agent_id=agent_id, server_instance_id=server_instance_id, lease_ttl_seconds=lease_ttl_seconds
                 )
-                if getattr(result, "rowcount", 0) != 1:
-                    db.rollback()
+                if claimed is None:
                     continue
-                db.expire(record)
-                db.refresh(record)
-                db.add(
-                    WorkerLeaseRecord(
-                        id=lease_id,
-                        queue_item_id=record.id,
-                        worker_id=server_instance_id,
-                        expires_at=expires_at,
-                    )
-                )
-                _event(
-                    self.context,
-                    db,
-                    EventType.LEASE_ACQUIRED.value,
-                    record,
-                    {"lease_id": lease_id, "worker_id": server_instance_id, "queue_backend": "sqlite"},
-                )
-                _event(self.context, db, EventType.QUEUE_ITEM_DEQUEUED.value, record, {"queue_backend": "sqlite"})
-                db.commit()
-                data = _record_data(record)
-                data["payload"] = _loads_json(record.payload_json)
-                return data
+                return claimed
+        return None
+
+    def preview_claimable_tasks(
+        self,
+        *,
+        agent_id: str,
+        workflow_id: str | None = None,
+        include_shared_pool: bool = True,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read-only preview of claimable queue items.
+
+        No lease is acquired, no expired-lease recovery runs, and no events are
+        written. Items whose lease expired are still recorded as ``leased`` and
+        therefore do not appear here; they become claimable only after a regular
+        ``claim`` recovers them (see ``_recover_expired``). This is the expired
+        view: preview reflects the committed state, not a post-recovery state.
+        Eligibility and ordering are reused from ``claim``.
+        """
+        blocked_tasks, completed_tasks, deleted_tasks = self._dependency_snapshot()
+        with open_session(self.context.repository.engine) as db:
+            candidates = self._claimable_candidates(
+                db,
+                agent_id=agent_id,
+                workflow_id=workflow_id,
+                include_shared_pool=include_shared_pool,
+                rescue_expired=True,
+                blocked_tasks=blocked_tasks,
+                completed_tasks=completed_tasks,
+                deleted_tasks=deleted_tasks,
+            )
+        return self._preview_page(candidates, limit)
+
+    def _record_claimable(
+        self,
+        record: QueueItemRecord,
+        agent_id: str,
+        workflow_id: str | None,
+        include_shared_pool: bool,
+        rescue_expired: bool,
+        blocked_tasks: set[str],
+        completed_tasks: set[str],
+        deleted_tasks: set[str],
+    ) -> bool:
+        if record.state != "queued" or record.attempts >= self.max_attempts:
+            return False
+        agent_match = (
+            record.agent_id == agent_id
+            or (include_shared_pool and record.agent_id == "any")
+            or (rescue_expired and record.attempts >= 1)
+        )
+        if not agent_match:
+            return False
+        if workflow_id is not None and record.workflow_id != workflow_id:
+            return False
+        if (
+            record.task_id in blocked_tasks
+            or record.node_id in blocked_tasks
+            or record.task_id in deleted_tasks
+            or record.node_id in deleted_tasks
+        ):
+            return False
+        if _payload_deps_blocked(record, completed_tasks):
+            return False
+        return True
+
+    def _claimable_candidates(
+        self,
+        db,
+        *,
+        agent_id: str,
+        workflow_id: str | None,
+        include_shared_pool: bool,
+        rescue_expired: bool,
+        blocked_tasks: set[str],
+        completed_tasks: set[str],
+        deleted_tasks: set[str],
+    ) -> list[QueueItemRecord]:
+        agent_clauses: list[Any] = [col(QueueItemRecord.agent_id) == agent_id]
+        if include_shared_pool:
+            agent_clauses.append(col(QueueItemRecord.agent_id) == "any")
+        if rescue_expired:
+            agent_clauses.append(col(QueueItemRecord.attempts) >= 1)
+        statement = select(QueueItemRecord).where(
+            QueueItemRecord.state == "queued",
+            QueueItemRecord.attempts < self.max_attempts,
+            or_(*agent_clauses),
+        )
+        if workflow_id is not None:
+            statement = statement.where(QueueItemRecord.workflow_id == workflow_id)
+        candidates = list(db.exec(statement).all())
+        candidates.sort(key=_claim_sort_key)
+        return [
+            candidate
+            for candidate in candidates
+            if self._record_claimable(
+                candidate, agent_id, workflow_id, include_shared_pool, rescue_expired, blocked_tasks, completed_tasks, deleted_tasks
+            )
+        ]
+
+    def _select_claimable_record(
+        self,
+        db,
+        *,
+        agent_id: str,
+        workflow_id: str | None,
+        include_shared_pool: bool,
+        rescue_expired: bool,
+        blocked_tasks: set[str],
+        completed_tasks: set[str],
+        deleted_tasks: set[str],
+    ) -> QueueItemRecord | None:
+        candidates = self._claimable_candidates(
+            db,
+            agent_id=agent_id,
+            workflow_id=workflow_id,
+            include_shared_pool=include_shared_pool,
+            rescue_expired=rescue_expired,
+            blocked_tasks=blocked_tasks,
+            completed_tasks=completed_tasks,
+            deleted_tasks=deleted_tasks,
+        )
+        return candidates[0] if candidates else None
+
+    def _select_target_record(
+        self,
+        db,
+        *,
+        task_id: str,
+        agent_id: str,
+        workflow_id: str | None,
+        include_shared_pool: bool,
+        rescue_expired: bool,
+        blocked_tasks: set[str],
+        completed_tasks: set[str],
+        deleted_tasks: set[str],
+    ) -> QueueItemRecord | None:
+        record = db.exec(select(QueueItemRecord).where(QueueItemRecord.task_id == task_id)).first()
+        if record is None:
+            return None
+        if not self._record_claimable(
+            record, agent_id, workflow_id, include_shared_pool, rescue_expired, blocked_tasks, completed_tasks, deleted_tasks
+        ):
+            return None
+        return record
+
+    def _try_claim_record(
+        self,
+        db,
+        record: QueueItemRecord,
+        *,
+        agent_id: str,
+        server_instance_id: str,
+        lease_ttl_seconds: int,
+    ) -> dict[str, Any] | None:
+        lease_id = str(uuid7())
+        expires_at = utc_now() + timedelta(seconds=lease_ttl_seconds)
+        result = db.exec(
+            update(QueueItemRecord)
+            .where(col(QueueItemRecord.id) == record.id, col(QueueItemRecord.state) == "queued")
+            .values(
+                agent_id=agent_id,
+                state="leased",
+                attempts=record.attempts + 1,
+                lease_id=lease_id,
+                leased_by=server_instance_id,
+                lease_expires_at=expires_at,
+                updated_at=utc_now(),
+            )
+        )
+        if getattr(result, "rowcount", 0) != 1:
+            db.rollback()
+            return None
+        db.expire(record)
+        db.refresh(record)
+        db.add(
+            WorkerLeaseRecord(
+                id=lease_id,
+                queue_item_id=record.id,
+                worker_id=server_instance_id,
+                expires_at=expires_at,
+            )
+        )
+        _event(
+            self.context,
+            db,
+            EventType.LEASE_ACQUIRED.value,
+            record,
+            {"lease_id": lease_id, "worker_id": server_instance_id, "queue_backend": "sqlite"},
+        )
+        _event(self.context, db, EventType.QUEUE_ITEM_DEQUEUED.value, record, {"queue_backend": "sqlite"})
+        db.commit()
+        data = _record_data(record)
+        data["payload"] = _loads_json(record.payload_json)
+        return data
+
+    def _preview_page(self, candidates: list[QueueItemRecord], limit: int) -> dict[str, Any]:
+        items = []
+        for candidate in candidates[:limit]:
+            data = _record_data(candidate)
+            data["priority"] = _item_priority(candidate)
+            data["expired_lease"] = False
+            items.append(data)
+        return {"items": items, "count": len(items)}
+
+    def _dependency_snapshot(self) -> tuple[set[str], set[str], set[str]]:
+        events = self.context.repository.list_visible_events(
+            project_path=self.context.project_path,
+            types=[
+                EventType.TASK_CREATED.value,
+                EventType.TASK_STARTED.value,
+                EventType.TASK_COMPLETED.value,
+                EventType.TASK_FAILED.value,
+                EventType.TASK_BLOCKED.value,
+                EventType.TASK_DELETED.value,
+                EventType.TASK_DEPENDENCY_ADDED.value,
+                EventType.LEASE_ACQUIRED.value,
+                EventType.QUEUE_ITEM_DEQUEUED.value,
+            ],
+            limit=sys.maxsize,
+        )
+        task_state = TaskStateReducer().build(events)
+        tasks = task_state.get("tasks", {})
+        completed = {task_id for task_id, task in tasks.items() if task.get("status") == "completed"}
+        deleted = {task_id for task_id, task in tasks.items() if task.get("status") == "deleted"}
+        blocked = {
+            edge["task_id"]
+            for edge in task_state.get("dependencies", [])
+            if edge.get("task_id") and edge.get("depends_on") and edge["depends_on"] not in completed
+        }
+        return blocked, completed, deleted
+
+    def _select_claimable_record(
+        self,
+        db,
+        *,
+        agent_id: str,
+        workflow_id: str | None,
+        include_shared_pool: bool,
+        rescue_expired: bool,
+        blocked_tasks: set[str],
+        completed_tasks: set[str],
+        deleted_tasks: set[str],
+    ) -> QueueItemRecord | None:
+        agent_clauses: list[Any] = [col(QueueItemRecord.agent_id) == agent_id]
+        if include_shared_pool:
+            agent_clauses.append(col(QueueItemRecord.agent_id) == "any")
+        if rescue_expired:
+            agent_clauses.append(col(QueueItemRecord.attempts) >= 1)
+        statement = select(QueueItemRecord).where(
+            QueueItemRecord.state == "queued",
+            QueueItemRecord.attempts < self.max_attempts,
+            or_(*agent_clauses),
+        )
+        if workflow_id is not None:
+            statement = statement.where(QueueItemRecord.workflow_id == workflow_id)
+        candidates = list(db.exec(statement).all())
+        candidates.sort(key=_claim_sort_key)
+        for candidate in candidates:
+            if (
+                candidate.task_id in blocked_tasks
+                or candidate.node_id in blocked_tasks
+                or candidate.task_id in deleted_tasks
+                or candidate.node_id in deleted_tasks
+            ):
+                continue
+            if _payload_deps_blocked(candidate, completed_tasks):
+                continue
+            return candidate
         return None
 
     def renew(
@@ -212,10 +524,12 @@ class QueueProcessor:
         with open_write_session(self.context.repository.engine) as db:
             record = self._leased_record(db, queue_item_id, lease_id, server_instance_id)
             expires_at = utc_now() + timedelta(seconds=lease_ttl_seconds)
+            record.leased_by = server_instance_id
             record.lease_expires_at = expires_at
             record.updated_at = utc_now()
             lease = db.get(WorkerLeaseRecord, lease_id)
             if lease is not None:
+                lease.worker_id = server_instance_id
                 lease.renewed_at = utc_now()
                 lease.expires_at = expires_at
                 db.add(lease)
@@ -317,6 +631,16 @@ class QueueProcessor:
             record.lease_expires_at = None
             record.updated_at = now
             db.add(record)
+            active_leases = db.exec(
+                select(WorkerLeaseRecord).where(
+                    WorkerLeaseRecord.queue_item_id == record.id,
+                    WorkerLeaseRecord.state == "active",
+                )
+            ).all()
+            for lease in active_leases:
+                lease.state = "expired"
+                lease.released_at = now
+                db.add(lease)
             _event(
                 self.context,
                 db,
@@ -337,7 +661,10 @@ class QueueProcessor:
         record = db.get(QueueItemRecord, queue_item_id)
         if record is None:
             raise ValueError("queue item not found")
-        if record.state != "leased" or record.lease_id != lease_id or record.leased_by != server_instance_id:
+        owner_matches = record.leased_by == server_instance_id or (
+            server_instance_id == self.context.server_instance_id and record.agent_id == self.context.agent_name
+        )
+        if record.state != "leased" or record.lease_id != lease_id or not owner_matches:
             raise ValueError("invalid or expired lease")
         if record.lease_expires_at is not None:
             expires = (
@@ -369,8 +696,28 @@ class QueueCoordinator:
     def enqueue_task(self, **kwargs: Any) -> dict[str, Any]:
         return self.manager.enqueue_task(**kwargs)
 
+    def reassign_task_queue_item(
+        self,
+        task_id: str,
+        to_agent: str,
+        *,
+        goal: str | None = None,
+        metadata_update: dict[str, Any] | None = None,
+        enqueue_if_missing: bool = True,
+    ) -> dict[str, Any] | None:
+        return self.manager.reassign_task_queue_item(
+            task_id,
+            to_agent,
+            goal=goal,
+            metadata_update=metadata_update,
+            enqueue_if_missing=enqueue_if_missing,
+        )
+
     def claim(self, **kwargs: Any) -> dict[str, Any] | None:
         return self.processor.claim(**kwargs)
+
+    def preview_claimable_tasks(self, **kwargs: Any) -> dict[str, Any]:
+        return self.processor.preview_claimable_tasks(**kwargs)
 
     def renew(self, **kwargs: Any) -> dict[str, Any]:
         return self.processor.renew(**kwargs)
@@ -421,3 +768,97 @@ def _record_data(record: QueueItemRecord) -> dict[str, Any]:
         "lease_id": record.lease_id,
         "lease_expires_at": record.lease_expires_at.isoformat() if record.lease_expires_at else None,
     }
+
+
+def _release_active_leases(db, queue_item_id: str, now: datetime) -> None:
+    active_leases = db.exec(
+        select(WorkerLeaseRecord).where(
+            WorkerLeaseRecord.queue_item_id == queue_item_id,
+            WorkerLeaseRecord.state == "active",
+        )
+    ).all()
+    for lease in active_leases:
+        lease.state = "released"
+        lease.released_at = now
+        db.add(lease)
+
+
+def _apply_reassignment(
+    record: QueueItemRecord,
+    to_agent: str,
+    now: datetime,
+    goal: str | None,
+    metadata_update: dict[str, Any] | None,
+    max_attempts: int,
+) -> None:
+    record.agent_id = to_agent
+    record.state = "queued"
+    record.lease_id = None
+    record.leased_by = None
+    record.lease_expires_at = None
+    if record.attempts >= max_attempts:
+        record.attempts = 0
+    record.updated_at = now
+    payload = _loads_json(record.payload_json)
+    if not isinstance(payload, dict):
+        payload = {}
+    payload["agent_id"] = to_agent
+    node = payload.get("node")
+    if isinstance(node, dict):
+        node["agent_id"] = to_agent
+        if goal is not None:
+            node["goal"] = goal
+        if metadata_update:
+            node_meta = node.get("metadata")
+            merged_node_meta = dict(node_meta) if isinstance(node_meta, dict) else {}
+            merged_node_meta.update(metadata_update)
+            node["metadata"] = merged_node_meta
+    if metadata_update:
+        top_meta = payload.get("metadata")
+        merged_top_meta = dict(top_meta) if isinstance(top_meta, dict) else {}
+        merged_top_meta.update(metadata_update)
+        payload["metadata"] = merged_top_meta
+    record.payload_json = _dumps_json(sanitize_payload(payload))
+
+
+def _item_priority(record: QueueItemRecord) -> int:
+    try:
+        payload = _loads_json(record.payload_json)
+    except Exception:
+        return 3
+    if not isinstance(payload, dict):
+        return 3
+    node = payload.get("node")
+    raw_priority = node.get("priority") if isinstance(node, dict) else None
+    if raw_priority is None:
+        raw_priority = payload.get("priority")
+    if raw_priority is None:
+        return 3
+    try:
+        return int(raw_priority)
+    except (TypeError, ValueError):
+        return 3
+
+
+def _claim_sort_key(record: QueueItemRecord) -> tuple[int, datetime, str]:
+    created = record.created_at.replace(tzinfo=None) if record.created_at else datetime.min
+    return (-_item_priority(record), created, record.id)
+
+
+def _payload_deps_blocked(record: QueueItemRecord, completed_tasks: set[str]) -> bool:
+    try:
+        payload = _loads_json(record.payload_json)
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    deps = (node.get("depends_on") if isinstance(node, dict) else None) or (
+        meta.get("depends_on") if isinstance(meta, dict) else None
+    )
+    if isinstance(deps, str):
+        deps = [deps]
+    if not isinstance(deps, list):
+        return False
+    return any(isinstance(dep, str) and dep and dep not in completed_tasks for dep in deps)

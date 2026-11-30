@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from allbrain.events import EventType
 from allbrain.events.schemas import normalize_event_type_name
-from allbrain.security.input_guard import sanitize_payload_fields, sanitize_user_text
+from allbrain.security.input_guard import sanitize_input_value
 from allbrain.security.redaction import sanitize_payload
 
 
@@ -148,10 +148,8 @@ class BaseInputModel(BaseModel):
     @field_validator("*", mode="after")
     @classmethod
     def _sanitize_strings(cls, v: Any) -> Any:
-        if isinstance(v, str):
-            return sanitize_user_text(v)
-        if isinstance(v, dict):
-            return sanitize_payload_fields(v)
+        if isinstance(v, (str, dict, list)):
+            return sanitize_input_value(v)
         return v
 
     @model_validator(mode="after")
@@ -243,6 +241,11 @@ class ListEventsInput(BaseInputModel):
 
     session_id: int | None = None
     type: str | None = None
+    types: list[str] | None = Field(default=None, max_length=100)
+    exclude_types: list[str] | None = Field(default=None, max_length=100)
+    include_audit: bool = True
+    file_path: str | None = Field(default=None, max_length=4000)
+    text_query: str | None = Field(default=None, max_length=1000)
     # No max_length: match SaveEventInput.agent_id so long ids stay queryable.
     agent_id: str | None = None
     branch: str | None = Field(default=None, max_length=255)
@@ -262,7 +265,7 @@ class ListEventsInput(BaseInputModel):
     def coerce_iso_datetime(cls, value: Any) -> Any:
         return _coerce_iso_datetime(value)
 
-    @field_validator("summary", mode="before")
+    @field_validator("summary", "include_audit", mode="before")
     @classmethod
     def coerce_summary_flag(cls, value: Any) -> Any:
         return _coerce_bool(value)
@@ -273,6 +276,13 @@ class ListEventsInput(BaseInputModel):
         if value is None:
             return None
         return normalize_event_type_name(value)
+
+    @field_validator("types", "exclude_types")
+    @classmethod
+    def validate_type_lists(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return [normalize_event_type_name(item) for item in value]
 
     @model_validator(mode="after")
     def validate_time_range(self) -> ListEventsInput:
@@ -307,6 +317,14 @@ class ContextPackInput(BaseInputModel):
     event_limit: int = Field(default=30, ge=1, le=100)
     session_limit: int = Field(default=20, ge=1, le=150)
     session_detail_limit: int = Field(default=8, ge=0, le=50)
+    max_tokens: int | None = Field(default=None, ge=100, le=200_000)
+    exclude_audit: bool = True
+    include_global_memory: bool = True
+
+    @field_validator("exclude_audit", "include_global_memory", mode="before")
+    @classmethod
+    def coerce_pack_flags(cls, value: Any) -> Any:
+        return _coerce_bool(value)
 
 
 class CreateSnapshotInput(BaseInputModel):
@@ -444,6 +462,44 @@ class DeleteTaskInput(BaseInputModel):
 
     task_id: str = Field(min_length=1)
     reason: str | None = Field(default=None, max_length=1000)
+
+
+class ClaimTaskInput(BaseInputModel):
+    """Input for claim_task: exact task_id match when provided, otherwise pool claim."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    task_id: str | None = Field(default=None, min_length=1, max_length=255)
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=255)
+    lease_ttl_seconds: int = Field(default=120, ge=30, le=3600)
+    include_shared_pool: bool = True
+    rescue_expired: bool = True
+
+
+class PreviewClaimableTasksInput(BaseInputModel):
+    """Read-only preview input for claimable queue items (no lease, no recovery)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=255)
+    include_shared_pool: bool = True
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+class ClaimableTaskPreview(BaseModel):
+    """Single entry in a preview_claimable_tasks result."""
+
+    queue_item_id: str
+    task_id: str
+    workflow_id: str
+    node_id: str
+    agent_id: str
+    state: str
+    attempts: int
+    priority: int
+    lease_id: str | None = None
+    lease_expires_at: str | None = None
+    expired_lease: bool = False
 
 
 class OrchestratorInput(BaseInputModel):
