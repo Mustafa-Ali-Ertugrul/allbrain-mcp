@@ -6,10 +6,13 @@ import json
 import os
 import re
 import sys
+import tomllib
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from allbrain import __version__
+from allbrain.config import default_db_path
 from allbrain.install import CLIENTS, home_config, load_json
 
 
@@ -58,16 +61,27 @@ def client_config_locations(name: str, project: Path) -> list[tuple[Path, str]]:
     return []
 
 
+def user_scope_locations(name: str) -> list[tuple[Path, str]]:
+    """User-scope configs a client also loads; the installer never writes these, so only read them."""
+    if name == "claude":
+        return [(Path.home() / ".claude.json", "mcpServers")]
+    if name == "opencode":
+        return [(home_config(".config", "opencode", "opencode.json"), "mcp")]
+    return []
+
+
 def _extract_from_args(args: list[Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"agent": None, "project": None, "db_path": None}
     tokens = [str(item) for item in args]
+    options = {"--agent": "agent", "-a": "agent", "--project": "project", "-p": "project", "--db-path": "db_path"}
     for index, token in enumerate(tokens):
-        if token in {"--agent", "-a"} and index + 1 < len(tokens):
-            out["agent"] = tokens[index + 1]
-        elif token in {"--project", "-p"} and index + 1 < len(tokens):
-            out["project"] = tokens[index + 1]
-        elif token == "--db-path" and index + 1 < len(tokens):
-            out["db_path"] = tokens[index + 1]
+        option, separator, value = token.partition("=")
+        field = options.get(option)
+        if field is not None:
+            if separator:
+                out[field] = value
+            elif index + 1 < len(tokens):
+                out[field] = tokens[index + 1]
     return out
 
 
@@ -98,39 +112,28 @@ def _parse_json_allbrain(entry: Any) -> dict[str, Any]:
 
 def _parse_codex_toml(path: Path) -> dict[str, Any] | None:
     text = path.read_text(encoding="utf-8-sig")
-    if "[mcp_servers.allbrain]" not in text:
+    servers = tomllib.loads(text).get("mcp_servers")
+    if not isinstance(servers, dict) or "allbrain" not in servers:
         return None
-    block_match = re.search(r"(?ms)^\[mcp_servers\.allbrain\]\n(.*?)(?=^\[|\Z)", text)
-    if not block_match:
+    entry = servers["allbrain"]
+    if not isinstance(entry, dict):
         return {"configured": True, "command": None, "args": [], "cwd": None, "env": {}}
-    block = block_match.group(1)
-    command = None
-    cwd = None
-    args: list[str] = []
-    cmd_match = re.search(r'^command\s*=\s*"(.*)"\s*$', block, re.M)
-    if cmd_match:
-        command = cmd_match.group(1)
-    cwd_match = re.search(r'^cwd\s*=\s*"(.*)"\s*$', block, re.M)
-    if cwd_match:
-        cwd = cwd_match.group(1)
-    # simple args = [ "a", "b" ] form
-    args_match = re.search(r"(?ms)^args\s*=\s*\[(.*?)\]\s*$", block)
-    if args_match:
-        args = re.findall(r'"([^"]*)"', args_match.group(1))
-    parsed = _extract_from_args(args)
+    args = [str(part) for part in entry.get("args", [])] if isinstance(entry.get("args"), list) else []
+    command = entry.get("command")
+    cwd = entry.get("cwd")
     return {
         "configured": True,
-        "command": command,
+        "command": str(command) if command is not None else None,
         "args": args,
-        "cwd": cwd,
-        "env": {},
-        **parsed,
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
+        **_extract_from_args(args),
     }
 
 
 def inspect_client(name: str, project: Path) -> dict[str, Any]:
     """Inspect one client for AllBrain MCP configuration presence."""
-    locations = client_config_locations(name, project)
+    locations = client_config_locations(name, project) + user_scope_locations(name)
     reports: list[dict[str, Any]] = []
     for path, container in locations:
         item: dict[str, Any] = {
@@ -174,6 +177,38 @@ def inspect_client(name: str, project: Path) -> dict[str, Any]:
 
 def inspect_all_clients(project: Path) -> list[dict[str, Any]]:
     return [inspect_client(name, project) for name in CLIENTS]
+
+
+def database_key(path: str | Path) -> str:
+    """Comparison key for a database file: junctions resolved, case folded on Windows."""
+    return os.path.normcase(os.path.realpath(Path(path).expanduser()))
+
+
+def database_usage(project: Path, *, exclude: Collection[str] = ()) -> list[dict[str, Any]]:
+    """Group configured clients by the database file they open.
+
+    Each group has ``key`` (see :func:`database_key`), ``path`` (the first
+    configured spelling, made absolute) and ``clients``. Entries without
+    ``--db-path`` use the server default; relative paths are taken from the
+    entry's absolute ``cwd``, else from *project*.
+    """
+    project = project.resolve()
+    groups: dict[str, dict[str, Any]] = {}
+    for item in inspect_all_clients(project):
+        if item["client"] in exclude:
+            continue
+        for location in item["locations"]:
+            if not location.get("configured"):
+                continue
+            path = Path(location.get("db_path") or default_db_path()).expanduser()
+            if not path.is_absolute():
+                cwd = location.get("cwd")
+                path = (Path(cwd) if cwd and Path(cwd).is_absolute() else project) / path
+            key = database_key(path)
+            group = groups.setdefault(key, {"key": key, "path": os.path.abspath(path), "clients": []})
+            if item["client"] not in group["clients"]:
+                group["clients"].append(item["client"])
+    return list(groups.values())
 
 
 def agent_event_freshness(db_path: Path | str | None, *, hours: int = 24) -> list[dict[str, Any]]:
@@ -293,7 +328,7 @@ def list_allbrain_processes() -> list[dict[str, Any]]:
         return []
 
     found: list[dict[str, Any]] = []
-    cli_start = re.compile(r"(?:^|[\s/\\])allbrain(?:\.exe)?\s+start\b", re.I)
+    cli_start = re.compile(r"(?:^|[\s/\\])(?:allbrain|allbrain-mcp|allbrain-agent-runtime)(?:\.exe)?\s+start\b", re.I)
     for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
         try:
             cmdline = proc.info.get("cmdline") or []

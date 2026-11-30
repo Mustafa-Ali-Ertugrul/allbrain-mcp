@@ -1,4 +1,4 @@
-﻿# Sprint 14 Distributed Execution & Resilience Architecture
+# Sprint 14 Distributed Execution & Resilience Architecture
 
 Sprint 14 upgrades Sprint 13's reliability-ready execution model toward distributed execution. The implementation keeps distributed mode optional and preserves single-node defaults.
 

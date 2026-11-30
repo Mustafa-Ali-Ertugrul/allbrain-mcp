@@ -8,7 +8,8 @@ from typing import Any
 
 from fastmcp.prompts import Message, PromptResult
 
-from allbrain.security.redaction import sanitize_text
+from allbrain.security.quarantine import filter_quarantined
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._events import load_events_through_cursor, load_task_projection
 from allbrain.storage.database import open_session
@@ -43,9 +44,32 @@ def _build_conflict_summary(session_id: int, agent_name: str, events: list[Any])
             "session_id": session_id,
             "agent_name": agent_name,
             "total_events": len(events),
-            "conflict_events": [{"id": e.id, "type": e.type, "payload": e.payload} for e in conflict_events],
+            "conflict_events": [
+                {"id": e.id, "type": e.type, "payload": sanitize_payload(e.payload)} for e in conflict_events
+            ],
         }
     )
+
+
+def _load_visible_resume_events(context: BrainContext, event_limit: int) -> list[Any]:
+    events = load_events_through_cursor(
+        context.repository,
+        project_path=context.project_path,
+        batch_size=max(1, event_limit),
+    )
+    if not events:
+        return []
+    promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
+    return filter_quarantined(events, promoted_ids)
+
+
+def _load_visible_session_events(context: BrainContext, session_id: int, limit: int = 500) -> list[Any]:
+    events = context.repository.list_visible_events(
+        project_path=context.project_path,
+        limit=max(limit, 5000),
+        exclude_unsafe_summaries=True,
+    )
+    return [e for e in events if e.session_id == session_id][-limit:]
 
 
 def register_prompts(mcp: Any, context: BrainContext) -> None:
@@ -59,11 +83,7 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
                     Message(sanitize_text(f"No project found at {context.project_path}. Initialize a project first.")),
                 ]
             )
-        events = load_events_through_cursor(
-            context.repository,
-            project_path=context.project_path,
-            batch_size=event_limit,
-        )
+        events = _load_visible_resume_events(context, event_limit)
         task_state, _ = load_task_projection(
             context,
             project_id=project.id,
@@ -159,11 +179,7 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
                     ]
                 )
             agent_name = session.agent_name
-        events = context.repository.list_events(
-            project_path=context.project_path,
-            session_id=sid,
-            limit=500,
-        )
+        events = _load_visible_session_events(context, sid, limit=500)
         summary = _build_conflict_summary(sid, agent_name, events)
         return PromptResult(
             [

@@ -91,22 +91,27 @@ def audit_tool_call(
     tool_args: dict[str, Any],
     session_id: int,
     _session: Any | None = None,
+    transactional: bool = False,
 ) -> None:
+    from allbrain.server.call_context import tool_call_id
     from allbrain.server.tools._tasks import datetime_now_iso
 
-    if getattr(context, "central_audit_enabled", False):
+    if getattr(context, "central_audit_enabled", False) and not transactional:
         return
+    payload = {
+        "tool_name": tool_name,
+        "tool_args": tool_args,
+        "timestamp": datetime_now_iso(),
+        "session_id": session_id,
+    }
+    if transactional and (call_id := tool_call_id.get()) is not None:
+        payload["call_id"] = call_id
     context.repository.append_event(
         project_path=context.project_path,
         session_id=session_id,
         type="tool_call",
         source="allbrain",
-        payload={
-            "tool_name": tool_name,
-            "tool_args": tool_args,
-            "timestamp": datetime_now_iso(),
-            "session_id": session_id,
-        },
+        payload=payload,
         _session=_session,
     )
 

@@ -13,7 +13,7 @@ from tests._helpers import make_context
 
 
 @pytest.mark.asyncio
-async def test_register_resources_adds_five_resources(tmp_path: Path) -> None:
+async def test_register_resources_adds_six_resources(tmp_path: Path) -> None:
     ctx = make_context(tmp_path)
     mcp = create_mcp_server(ctx, tool_profile="full")
     resources = await mcp.list_resources()
@@ -26,6 +26,7 @@ async def test_register_resources_adds_five_resources(tmp_path: Path) -> None:
     assert "git://fingerprint" in all_uris
     assert "session://{session_id}/summary" in all_uris
     assert "event://{event_id}" in all_uris
+    assert "allbrain://schema/events" in all_uris
 
 
 @pytest.mark.asyncio
@@ -47,5 +48,5 @@ async def test_create_mcp_server_has_resources_and_prompts(tmp_path: Path) -> No
     templates = await mcp.list_resource_templates()
     prompts = await mcp.list_prompts()
     resource_count = len(resources) + len(templates)
-    assert resource_count == 5
+    assert resource_count == 6
     assert len(prompts) == 3

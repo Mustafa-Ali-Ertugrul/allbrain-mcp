@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from allbrain.cli import main
@@ -14,6 +15,15 @@ from allbrain.ops.clients import (
     inspect_client,
     list_allbrain_processes,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
 
 
 def test_client_config_locations_codex_and_cursor(tmp_path: Path) -> None:

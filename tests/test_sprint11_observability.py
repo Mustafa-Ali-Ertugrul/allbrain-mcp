@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from allbrain.domains.analysis.graph import GraphQueryEngine, WorkflowGraphBuilder
 from allbrain.domains.memory.metrics import AdvancedMetrics, AgentRanking
 from allbrain.domains.memory.observability import SpanExporter, Tracer
 from allbrain.domains.memory.replay import EventReplayEngine, FailureAnalyzer
 from allbrain.events import EventType
+from allbrain.models.schemas import UserInputError
 from allbrain.server import BrainContext
+from allbrain.server.tools._tasks import observability_project_and_limit
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.observability import (
     get_system_metrics_impl,
@@ -159,3 +163,66 @@ def test_sprint11_mcp_impls_return_stable_payloads(tmp_path: Path) -> None:
     assert replay.ok and replay.data["replay"]["frames"]
     assert graph.ok and graph.data["graph"]["nodes"]
     assert metrics.ok and metrics.data["agent_ranking"]
+
+
+def test_get_system_metrics_rejects_zero_limit(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    result = get_system_metrics_impl(context, limit=0)
+    assert result.ok is False
+    assert result.error_code == "user_input_error"
+    assert "limit" in (result.error or "")
+
+
+def test_observability_project_and_limit_zero_limit_raises(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    with pytest.raises(UserInputError):
+        observability_project_and_limit(context, {"limit": 0})
+
+
+def test_observability_project_and_limit_boundary_limits(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert observability_project_and_limit(context, {"limit": 1})[1] == 1
+    assert observability_project_and_limit(context, {"limit": 50000})[1] == 50000
+    for bad in ({"limit": -1}, {"limit": 50001}):
+        with pytest.raises(UserInputError):
+            observability_project_and_limit(context, bad)
+
+
+def test_observability_project_and_limit_default_and_none(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert observability_project_and_limit(context, {})[1] == 5000
+    assert observability_project_and_limit(context, {"limit": None})[1] == 5000
+    assert observability_project_and_limit(context, {"limit": 100})[1] == 100
+
+
+def test_observability_project_and_limit_falsy_nonzero_defaults(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert observability_project_and_limit(context, {"limit": ""})[1] == 5000
+    assert observability_project_and_limit(context, {"limit": False})[1] == 5000
+
+
+def test_observability_project_and_limit_zero_and_zero_float_rejected(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for bad in ({"limit": 0}, {"limit": 0.0}):
+        with pytest.raises(UserInputError):
+            observability_project_and_limit(context, bad)
+
+
+def test_observability_project_and_limit_numeric_string_and_bool(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert observability_project_and_limit(context, {"limit": "100"})[1] == 100
+    assert observability_project_and_limit(context, {"limit": True})[1] == 1
+
+
+def test_get_system_metrics_accepts_falsy_nonzero_limits(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for value in ("", False, None):
+        result = get_system_metrics_impl(context, limit=value)
+        assert result.ok is True, f"limit={value!r} should default to 5000"
+
+
+def test_get_system_metrics_rejects_zero_float_limit(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    result = get_system_metrics_impl(context, limit=0.0)
+    assert result.ok is False
+    assert result.error_code == "user_input_error"

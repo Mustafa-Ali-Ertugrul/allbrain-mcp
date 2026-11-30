@@ -257,6 +257,7 @@ class SimulationOrchestrator:
         summary = {
             "action": action,
             "analysis_id": analysis_payload["analysis_id"],
+            "plans": [plan.model_dump(mode="json") for plan in analysis.plans],
             "best_plan": analysis.best_plan.model_dump(mode="json"),
             "safest_plan": analysis.safest_plan.model_dump(mode="json"),
             "fastest_plan": analysis.fastest_plan.model_dump(mode="json"),

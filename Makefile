@@ -4,8 +4,8 @@ install:
 	uv sync --group dev
 
 lint:
-	uv run ruff check --exit-zero src/ tests/
-	uv run ruff format --check src/ tests/ || true
+	uv run ruff check src/ tests/
+	uv run ruff format --check src/ tests/
 	uv run python scripts/check_complexity.py
 	uv run python scripts/check_architecture.py
 
@@ -13,7 +13,7 @@ security:
 	uv run bandit -c pyproject.toml -r src/ -ll
 
 test:
-	uv run pytest --cov --cov-report=term-missing --cov-fail-under=80 -n auto --dist=worksteal
+	uv run pytest --cov --cov-report=term-missing --cov-fail-under=84 -n auto --dist=worksteal
 
 stress:
 	uv run python scripts/stress_test.py

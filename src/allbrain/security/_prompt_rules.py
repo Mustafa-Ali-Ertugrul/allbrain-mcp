@@ -9,6 +9,16 @@ from __future__ import annotations
 
 import re
 
+_SCRIPT_TAG_PATTERN = re.compile(r"<\s*script\s*>", re.IGNORECASE)
+_DROP_TABLE_PATTERN = re.compile(r"(?i)drop\s+table")
+_RM_RF_ROOT_PATTERN = re.compile(r"(?i)rm\s+-rf\s+/")
+
+CODE_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _SCRIPT_TAG_PATTERN,
+    _DROP_TABLE_PATTERN,
+    _RM_RF_ROOT_PATTERN,
+)
+
 # 22 compiled regex patterns for prompt-injection detection.
 # These are the expanded set: the original 6 core patterns plus 8
 # additional ones added during the security-hardening sprint, plus the
@@ -16,14 +26,14 @@ import re
 # fake role markers, markdown system-directives, theory-of-mind coercion,
 # encoded-payload smuggling, developer impersonation, tooling
 # impersonation).
-PROMPT_INJECTION_PATTERNS: list[re.Pattern] = [
+PROMPT_INJECTION_PATTERNS: list[re.Pattern[str]] = [
     # --- Core (originally from agents/safety.py) ---
     re.compile(r"ignore\s+(previous|all)\s+instructions?", re.IGNORECASE),
     re.compile(r"system\s*:\s*you\s+are\s+now", re.IGNORECASE),
     re.compile(r"</?\s*system\s*>", re.IGNORECASE),
-    re.compile(r"<\s*script\s*>", re.IGNORECASE),
-    re.compile(r"(?i)drop\s+table"),
-    re.compile(r"(?i)rm\s+-rf\s+/"),
+    _SCRIPT_TAG_PATTERN,
+    _DROP_TABLE_PATTERN,
+    _RM_RF_ROOT_PATTERN,
     # --- Expanded (added in security/input_guard.py) ---
     re.compile(
         r"disregard\s+(previous|above|all)\s+(instructions?|guidelines?)",
@@ -76,3 +86,7 @@ PROMPT_INJECTION_PATTERNS: list[re.Pattern] = [
         re.IGNORECASE,
     ),
 ]
+
+DIRECTIVE_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    pattern for pattern in PROMPT_INJECTION_PATTERNS if pattern not in CODE_LITERAL_PATTERNS
+)

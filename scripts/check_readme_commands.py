@@ -58,7 +58,7 @@ def main() -> int:
     readme = readme_path.read_text(encoding="utf-8")
     referenced = find_allbrain_commands(readme)
 
-    cli_source = (repo_root / "src" / "allbrain" / "cli" / "main.py").read_text(encoding="utf-8")
+    cli_source = (repo_root / "src" / "allbrain" / "cli" / "main.py").read_text(encoding="utf-8-sig")
     registered = extract_typer_commands(cli_source)
 
     unknown = referenced - registered

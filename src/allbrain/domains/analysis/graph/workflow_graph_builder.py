@@ -7,11 +7,21 @@ from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
 
+class _EdgeList(list[dict[str, str]]):
+    """Edge list with an O(1) membership index for deduplicating graph edges."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: set[tuple[str, str, str]] = set()
+
+
 class WorkflowGraphBuilder:
     def build(self, events: list[EventRead]) -> dict[str, Any]:
         nodes: dict[str, dict[str, Any]] = {}
-        edges: list[dict[str, str]] = []
-        for event in canonical_event_sort(events):
+        edges: list[dict[str, str]] = _EdgeList()
+        ordered = canonical_event_sort(events)
+        events_by_id: dict[str, EventRead] = {event.id: event for event in ordered}
+        for event in ordered:
             task_id = _task_id(event)
             workflow_id = _workflow_id(event)
             if workflow_id:
@@ -65,27 +75,33 @@ class WorkflowGraphBuilder:
                 }
                 if task_id:
                     _add_edge(edges, f"task:{task_id}", execution_id, "flow")
-            elif event.type == EventType.HANDOFF_CREATED.value and task_id:
-                from_agent = event.payload.get("from_agent")
-                to_agent = event.payload.get("to_agent")
-                if isinstance(from_agent, str) and isinstance(to_agent, str):
-                    nodes.setdefault(
-                        f"agent:{from_agent}", {"id": f"agent:{from_agent}", "type": "agent", "agent_id": from_agent}
-                    )
-                    nodes.setdefault(
-                        f"agent:{to_agent}", {"id": f"agent:{to_agent}", "type": "agent", "agent_id": to_agent}
-                    )
-                    _add_edge(edges, f"agent:{from_agent}", f"agent:{to_agent}", "handoff_to")
+            _add_handoff_graph(nodes, edges, event, task_id)
             _add_collaboration_graph(nodes, edges, event)
-            _add_learning_graph(nodes, edges, event)
+            _add_learning_graph(nodes, edges, event, events_by_id)
             _add_governance_graph(nodes, edges, event)
             _add_runtime_core_graph(nodes, edges, event)
             if event.caused_by:
-                source = _event_node_id(events, event.caused_by)
+                source = _event_node_id(events_by_id, event.caused_by)
                 target = _event_backed_node_id(event)
                 if source and target and source in nodes and target in nodes:
                     _add_edge(edges, source, target, "caused_by")
-        return {"nodes": dict(sorted(nodes.items())), "edges": edges, "has_cycle": _has_cycle(edges)}
+        return {"nodes": dict(sorted(nodes.items())), "edges": list(edges), "has_cycle": _has_cycle(edges)}
+
+
+def _add_handoff_graph(
+    nodes: dict[str, dict[str, Any]],
+    edges: list[dict[str, str]],
+    event: EventRead,
+    task_id: str | None,
+) -> None:
+    if event.type != EventType.HANDOFF_CREATED.value or not task_id:
+        return
+    from_agent = event.payload.get("from_agent")
+    to_agent = event.payload.get("to_agent")
+    if isinstance(from_agent, str) and isinstance(to_agent, str):
+        nodes.setdefault(f"agent:{from_agent}", {"id": f"agent:{from_agent}", "type": "agent", "agent_id": from_agent})
+        nodes.setdefault(f"agent:{to_agent}", {"id": f"agent:{to_agent}", "type": "agent", "agent_id": to_agent})
+        _add_edge(edges, f"agent:{from_agent}", f"agent:{to_agent}", "handoff_to")
 
 
 def _add_collaboration_graph(nodes: dict[str, dict[str, Any]], edges: list[dict[str, str]], event: EventRead) -> None:
@@ -185,7 +201,12 @@ def _add_collaboration_graph(nodes: dict[str, dict[str, Any]], edges: list[dict[
             _add_edge(edges, f"agent:{supervisor_id}", sid, "supervised_by")
 
 
-def _add_learning_graph(nodes: dict[str, dict[str, Any]], edges: list[dict[str, str]], event: EventRead) -> None:
+def _add_learning_graph(
+    nodes: dict[str, dict[str, Any]],
+    edges: list[dict[str, str]],
+    event: EventRead,
+    events: dict[str, EventRead] | list[EventRead] | None = None,
+) -> None:
     payload = event.payload
     cycle_id = payload.get("cycle_id")
     if event.type.startswith("learning_cycle_") and isinstance(cycle_id, str):
@@ -202,7 +223,7 @@ def _add_learning_graph(nodes: dict[str, dict[str, Any]], edges: list[dict[str, 
         nodes[node_id] = {"id": node_id, "type": "optimization", "pattern_id": pattern_id, "kind": payload.get("kind")}
         for source_event_id in payload.get("source_event_ids", []):
             if isinstance(source_event_id, str):
-                source = _event_node_id([], source_event_id)
+                source = _event_node_id(events, source_event_id)
                 if source:
                     _add_edge(edges, source, node_id, "learned_from")
     recommendation_id = payload.get("recommendation_id")
@@ -400,12 +421,25 @@ def _workflow_id(event: EventRead) -> str | None:
 
 
 def _add_edge(edges: list[dict[str, str]], source: str, target: str, edge_type: str) -> None:
+    seen = getattr(edges, "seen", None)
+    if isinstance(seen, set):
+        key = (source, target, edge_type)
+        if key in seen:
+            return
+        seen.add(key)
+        edges.append({"from": source, "to": target, "edge_type": edge_type})
+        return
     edge = {"from": source, "to": target, "edge_type": edge_type}
     if edge not in edges:
         edges.append(edge)
 
 
-def _event_node_id(events: list[EventRead], event_id: str) -> str | None:
+def _event_node_id(events: dict[str, EventRead] | list[EventRead] | None, event_id: str) -> str | None:
+    if events is None:
+        return None
+    if isinstance(events, dict):
+        matched = events.get(event_id)
+        return _event_backed_node_id(matched) if matched is not None else None
     for event in events:
         if event.id == event_id:
             return _event_backed_node_id(event)

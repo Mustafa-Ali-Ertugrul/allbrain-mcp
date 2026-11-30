@@ -79,3 +79,26 @@ class TestEventMergeEngine:
     def test_empty_events(self) -> None:
         engine = EventMergeEngine()
         assert engine.merge([], []) == []
+
+    def test_needs_review_preserves_both_events(self) -> None:
+        from allbrain.domains.collaboration.merge import EventMergeEngine as CollabEventMergeEngine
+
+        e1 = _event(EventType.TASK_STARTED.value, event_id="e1")
+        e2 = _event(EventType.TASK_STARTED.value, event_id="e2")
+        f1 = _event(EventType.FILE_MODIFIED.value, event_id="f1", file_path="shared.py")
+        f2 = _event(EventType.FILE_MODIFIED.value, event_id="f2", file_path="shared.py")
+        resolved = [
+            {
+                "status": "needs_review",
+                "winner_event_id": None,
+                "conflict": {"evidence_event_ids": ["e1", "e2"]},
+            },
+            {
+                "status": "needs_review",
+                "winner_event_id": None,
+                "conflict": {"evidence_event_ids": ["f1", "f2"]},
+            },
+        ]
+        for engine_cls in (EventMergeEngine, CollabEventMergeEngine):
+            result = engine_cls().merge([e1, e2, f1, f2], resolved)
+            assert [event.id for event in result] == ["e1", "e2", "f1", "f2"]

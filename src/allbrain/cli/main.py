@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import sys
 from pathlib import Path
 from typing import Annotated, Any
@@ -9,12 +11,19 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
+from allbrain import __version__
 from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
 from allbrain.config import canonicalize_project_path, default_db_path
 from allbrain.server import BrainContext, create_mcp_server
 from allbrain.server.lifecycle import reconcile_stale_sessions
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
-from allbrain.storage.history_repair import HistoryRepairer, backup_sqlite
+from allbrain.storage.database import resolve_engine
+from allbrain.storage.history_repair import (
+    HistoryRepairer,
+    backup_sqlite,
+    export_project_jsonl,
+    import_project_jsonl,
+)
 
 app = typer.Typer(no_args_is_help=True)
 console = Console(stderr=True)
@@ -24,14 +33,30 @@ def _resolve_db(db_path: Path | None) -> Path:
     return (db_path or default_db_path()).expanduser().resolve()
 
 
+def _effective_database_url(database_url: str | None) -> str | None:
+    raw = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+    return raw or None
+
+
 def _open_repository(db_path: Path) -> BrainRepository:
     engine = create_engine_for_path(db_path)
     init_db(engine)
     return BrainRepository(engine)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"allbrain {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main() -> None:
+def main(
+    version: Annotated[
+        bool,
+        typer.Option("--version", callback=_version_callback, is_eager=True, help="Show version and exit."),
+    ] = False,
+) -> None:
     """AllBrain MCP command line interface."""
 
 
@@ -52,11 +77,27 @@ def install(
     kiro: Annotated[bool, typer.Option("--kiro", help="Configure Kiro")] = False,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root to bind.")] = Path("."),
     isolate: Annotated[bool, typer.Option("--isolate", help="Use separate DB per client")] = False,
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db-path", help="Shared SQLite DB for every selected client (default: ~/.allbrain/allbrain.db)"),
+    ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show changes without writing")] = False,
     verify: Annotated[bool, typer.Option("--verify", help="Run MCP handshake after config")] = False,
     force: Annotated[
         bool,
         typer.Option("--force", help="Skip confirmation when merging over existing MCP configs"),
+    ] = False,
+    portable: Annotated[
+        bool,
+        typer.Option("--portable", help="Use relative paths in client configs (for repos shared across machines)."),
+    ] = False,
+    tool_profile: Annotated[
+        str | None,
+        typer.Option("--tool-profile", help="Optional AllBrain MCP tool profile for installed client configs."),
+    ] = None,
+    hooks: Annotated[
+        bool,
+        typer.Option("--hooks", help="Install IDE lifecycle hooks for supported clients (claude, cursor, codex)."),
     ] = False,
 ) -> None:
     """Configure MCP clients to connect to AllBrain.
@@ -66,31 +107,37 @@ def install(
     """
     from allbrain.install import main as installer_main
 
-    flags_map = {
-        "--codex": codex,
-        "--claude": claude,
-        "--claude-desktop": claude_desktop,
-        "--opencode": opencode,
-        "--gemini": gemini,
-        "--antigravity": antigravity,
-        "--vscode": vscode,
-        "--cursor": cursor,
-        "--windsurf": windsurf,
-        "--zed": zed,
-        "--kiro": kiro,
-    }
+    flags_map = _client_flags_map(
+        codex,
+        claude,
+        claude_desktop,
+        opencode,
+        gemini,
+        antigravity,
+        vscode,
+        cursor,
+        windsurf,
+        zed,
+        kiro,
+    )
     selected_flags = [name.removeprefix("--") for name, on in flags_map.items() if on]
     args = ["--project", str(project)]
-    if isolate:
-        args.append("--isolate")
-    if dry_run:
-        args.append("--dry-run")
-    if verify:
-        args.append("--verify")
-    if force:
-        args.append("--force")
-    if all_clients:
-        args.append("--all")
+    optional_flags = (
+        ("--isolate", isolate),
+        ("--dry-run", dry_run),
+        ("--verify", verify),
+        ("--force", force),
+        ("--portable", portable),
+        ("--hooks", hooks),
+        ("--all", all_clients),
+    )
+    for flag, enabled in optional_flags:
+        if enabled:
+            args.append(flag)
+    if db_path is not None:
+        args.extend(["--db-path", str(db_path)])
+    if tool_profile is not None:
+        args.extend(["--tool-profile", tool_profile])
     args.extend(selected_flags)
     if clients:
         args.extend(clients)
@@ -123,11 +170,12 @@ def _pick_clients(
     return list(CLIENTS)
 
 
-def _save_demo_event(project: Path = Path(".")) -> None:
+def _save_demo_event(project: Path = Path("."), db_path: Path | None = None) -> None:
     """Prompt user and append a demo event via BrainRepository.append_event."""
     from allbrain.events.schemas import normalize_event_type_name
 
-    engine = create_engine_for_path(default_db_path())
+    resolved_db = (db_path or default_db_path()).expanduser().resolve()
+    engine = create_engine_for_path(resolved_db)
     init_db(engine)
     repo = BrainRepository(engine)
     try:
@@ -147,7 +195,7 @@ def _save_demo_event(project: Path = Path(".")) -> None:
             payload={"description": task_desc, "source": "cli-onboard"},
             agent_id="cli-onboard",
         )
-        console.print(f"[green]✔ Event saved[/green] [dim](id: {event.id})[/dim]")
+        console.print(f"[green][OK] Event saved[/green] [dim](id: {event.id})[/dim]")
         console.print("  Restart your MCP client and call [bold]list_events()[/bold] to see it.")
     finally:
         engine.dispose()
@@ -156,6 +204,7 @@ def _save_demo_event(project: Path = Path(".")) -> None:
 @app.command()
 def onboard(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
     codex: Annotated[bool, typer.Option("--codex", help="Configure Codex")] = False,
     claude: Annotated[bool, typer.Option("--claude", help="Configure Claude Code")] = False,
     claude_desktop: Annotated[bool, typer.Option("--claude-desktop", help="Configure Claude Desktop")] = False,
@@ -168,11 +217,12 @@ def onboard(
     zed: Annotated[bool, typer.Option("--zed", help="Configure Zed")] = False,
     kiro: Annotated[bool, typer.Option("--kiro", help="Configure Kiro")] = False,
 ) -> None:
-    """Interactive onboarding wizard — configure, verify, and run your first event."""
+    """Interactive onboarding wizard - configure, verify, and run your first event."""
     from allbrain.install import main as installer_main
+    from allbrain.install import package_repo_root
     from allbrain.install import verify as _verify
 
-    console.print("[bold]🚀 AllBrain MCP — Guided Setup[/bold]\n")
+    console.print("[bold]AllBrain MCP - Guided Setup[/bold]\n")
     console.print("This wizard will:\n")
     console.print("  1. Pick which MCP client(s) to configure")
     console.print("  2. Install AllBrain for those clients")
@@ -200,24 +250,27 @@ def onboard(
     console.print(f"\nSelected: {', '.join(selected)}\n")
 
     # Step 2: install
-    console.print("[bold]Step 2/4 — Installing AllBrain...[/bold]")
-    installer_main(["--project", str(project), "--verify", *selected])
+    console.print("[bold]Step 2/4 - Installing AllBrain...[/bold]")
+    install_args = ["--project", str(project)]
+    if db_path:
+        install_args += ["--db-path", str(db_path)]
+    install_args += selected
+    installer_main(install_args)
     console.print()
 
     # Step 3: verify
-    console.print("[bold]Step 3/4 — Verifying connectivity...[/bold]")
+    console.print("[bold]Step 3/4 - Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        repo = Path(__file__).resolve().parents[2]
-        _verify(repo, project.resolve())
-    console.print("[green]✔ Verification passed[/green]\n")
+        _verify(package_repo_root(), project.resolve(), db_path=(db_path or None))
+    console.print("[green][OK] Verification passed[/green]\n")
 
     # Step 4: first event
-    console.print("[bold]Step 4/4 — Save your first event[/bold]")
+    console.print("[bold]Step 4/4 - Save your first event[/bold]")
     if Confirm.ask("Save a demo event to confirm shared memory is working?", default=True):
-        _save_demo_event(project)
+        _save_demo_event(project, db_path)
 
-    console.print("\n[bold green]✔ AllBrain MCP is ready![/bold green]")
+    console.print("\n[bold green][OK] AllBrain MCP is ready![/bold green]")
     console.print("  Next: open your MCP client and start using the tools.")
     console.print("  Quick reference: [bold]save_event()[/bold], [bold]list_events()[/bold],")
     console.print("                         [bold]resume_project()[/bold]")
@@ -228,36 +281,132 @@ def onboard(
 def ui(
     host: Annotated[str, typer.Option("--host", help="Bind address.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", "-p", help="Listen port.")] = 8080,
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
 ) -> None:
     """Start the local operational dashboard (single-page web view)."""
     from allbrain.domains.memory.ui.dashboard_server import start_dashboard
 
-    start_dashboard(host=host, port=port)
+    if database_url is not None:
+        start_dashboard(host=host, port=port, db_path=db_path, database_url=database_url)
+        return
+    start_dashboard(host=host, port=port, db_path=db_path)
 
 
 @app.command()
 def start(
+    ctx: typer.Context,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root to bind.")] = Path("."),
     agent: Annotated[str, typer.Option("--agent", "-a", help="Agent name for the session.")] = "unknown",
     db_path: Annotated[
         Path | None,
         typer.Option("--db-path", help="SQLite DB path. Defaults to ~/.allbrain/allbrain.db."),
     ] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
     tool_profile: Annotated[
         str | None,
         typer.Option(
             "--tool-profile",
-            help="Tool profile: 'minimal', 'memory', 'collaboration', 'reasoning', 'core', or 'full'.",
+            help=(
+                "Tool profile: 'minimal', 'coding', 'research', 'memory', 'collaboration', 'reasoning', 'core', "
+                "or 'full'."
+            ),
         ),
     ] = None,
+    sandbox: Annotated[
+        bool,
+        typer.Option(
+            "--sandbox",
+            help="Run in isolated sandbox mode: temporary SQLite with normal schema and a labeled seed.",
+        ),
+    ] = False,
 ) -> None:
-    run_mcp_server(project=project, agent=agent, db_path=db_path, tool_profile=tool_profile or "full")
+    """Start AllBrain MCP server (stdio)."""
+    valid_profiles = {"minimal", "coding", "research", "memory", "collaboration", "reasoning", "core", "full"}
+    if tool_profile is not None and tool_profile not in valid_profiles:
+        console.print(f"[red]Invalid tool profile: {tool_profile!r}. Choose from {sorted(valid_profiles)}[/red]")
+        raise typer.Exit(code=2)
+    if sandbox:
+        db_path_source = ctx.get_parameter_source("db_path")
+        url_source = ctx.get_parameter_source("database_url")
+        if db_path_source is not None and db_path_source.name == "COMMANDLINE":
+            console.print("[red]--sandbox cannot be combined with --db-path.[/red]")
+            raise typer.Exit(code=2)
+        if url_source is not None and url_source.name == "COMMANDLINE":
+            console.print("[red]--sandbox cannot be combined with --database-url.[/red]")
+            raise typer.Exit(code=2)
+        # Env-provided / dotenv DB is ignored: sandbox never opens a live connection.
+        db_path = None
+        database_url = None
+    if sandbox:
+        run_mcp_server(
+            project=project,
+            agent=agent,
+            db_path=db_path,
+            tool_profile=tool_profile or "full",
+            database_url=database_url,
+            sandbox=True,
+        )
+    else:
+        run_mcp_server(
+            project=project,
+            agent=agent,
+            db_path=db_path,
+            tool_profile=tool_profile or "full",
+            database_url=database_url,
+        )
 
 
-def run_mcp_server(project: Path, agent: str, db_path: Path | None, tool_profile: str = "full") -> None:
-    resolved_db_path = db_path or default_db_path()
+def run_mcp_server(
+    project: Path,
+    agent: str,
+    db_path: Path | None,
+    tool_profile: str = "full",
+    database_url: str | None = None,
+    sandbox: bool = False,
+) -> None:
     project_path = canonicalize_project_path(project)
-    engine = create_engine_for_path(resolved_db_path)
+
+    if sandbox:
+        if db_path is not None:
+            console.print("[red]--sandbox cannot be combined with --db-path.[/red]")
+            raise typer.Exit(code=2)
+        if database_url is not None:
+            console.print("[red]--sandbox cannot be combined with --database-url.[/red]")
+            raise typer.Exit(code=2)
+        if os.environ.get("ALLBRAIN_DATABASE_URL", "").strip():
+            console.log(
+                "[yellow]INFO --sandbox ignores ALLBRAIN_DATABASE_URL; using isolated temporary SQLite.[/yellow]"
+            )
+        from allbrain.cli.sandbox import cleanup_sandbox, create_sandbox_engine
+
+        engine, repository, sandbox_db = create_sandbox_engine(project_path)
+        try:
+            context = BrainContext(
+                repository=repository,
+                project_path=project_path,
+                active_session=None,
+                agent_name=agent,
+                central_audit_enabled=True,
+            )
+            reconciled = reconcile_stale_sessions(context)
+            if reconciled:
+                console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
+            console.log(f"AllBrain MCP started (sandbox) for {project_path}")
+            server = create_mcp_server(context, tool_profile=tool_profile)
+            _patch_stdio_newlines_for_windows()
+            server.run(transport="stdio", show_banner=False)
+        finally:
+            cleanup_sandbox(engine, repository, sandbox_db)
+        return
+
+    engine = resolve_engine(db_path=db_path, database_url=database_url)
     init_db(engine)
     repository = BrainRepository(engine)
     context = BrainContext(
@@ -338,7 +487,7 @@ def repair_history(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="Shared SQLite database.")] = None,
     source_db: Annotated[
         list[Path] | None,
-        typer.Option("--source-db", help="Agent database to merge; repeat for multiple files."),
+        typer.Option("--source-db", help="Agent DB to merge (repeatable). Default: .allbrain-*.db in target dir."),
     ] = None,
     apply: Annotated[bool, typer.Option("--apply", help="Apply changes; default is dry-run.")] = False,
 ) -> None:
@@ -366,52 +515,200 @@ def verify(
     agent: Annotated[str, typer.Option("--agent", "-a", help="Agent name for the session.")] = "cli-verify",
 ) -> None:
     """Run product-level verification: handshake, save_event, list_events, resume_project."""
+    from allbrain.install import package_repo_root
     from allbrain.install import verify as _verify
 
     resolved_db = _resolve_db(db_path)
-    repo = Path(__file__).resolve().parents[2]
     project_path = project.resolve()
     console.log(f"Verifying AllBrain at {project_path} (db: {resolved_db})")
-    _verify(repo, project_path)
+    _verify(package_repo_root(), project_path, agent=agent, db_path=resolved_db)
+
+
+def _collect_status_counts(engine: Any, project_path: str | Path) -> tuple[int, int, int, int]:
+    from sqlalchemy import func
+    from sqlmodel import select as sql_select
+
+    from allbrain.models.entities import Project
+    from allbrain.storage.repository import Event, Session
+
+    with engine.connect() as conn:
+        db_events = int(conn.execute(sql_select(func.count()).select_from(Event)).scalar_one())
+        db_sessions = int(conn.execute(sql_select(func.count()).select_from(Session)).scalar_one())
+        proj_row = conn.execute(
+            sql_select(Project.id).where(Project.canonical_project_path == str(project_path))
+        ).first()
+        if proj_row is None:
+            return 0, 0, db_events, db_sessions
+        proj_id = proj_row[0]
+        project_events = int(
+            conn.execute(sql_select(func.count()).select_from(Event).where(Event.project_id == proj_id)).scalar_one()
+        )
+        project_sessions = int(
+            conn.execute(
+                sql_select(func.count()).select_from(Session).where(Session.project_id == proj_id)
+            ).scalar_one()
+        )
+        return project_events, project_sessions, db_events, db_sessions
+
+
+def _print_status_summary(
+    *,
+    project_events: int,
+    project_sessions: int,
+    db_events: int,
+    db_sessions: int,
+    backups: list[Path],
+) -> None:
+    if project_events != db_events:
+        console.print(f"Events:   {project_events} (project) / {db_events} (database)")
+        console.print(f"Sessions: {project_sessions} (project) / {db_sessions} (database)")
+    else:
+        console.print(f"Events:   {project_events}")
+        console.print(f"Sessions: {project_sessions}")
+
+    if backups:
+        console.print(f"Backups:  {len(backups)}")
+        for item in backups[-3:]:
+            console.print(f"          {item.name}")
+    else:
+        console.print("Backups:  none")
 
 
 @app.command()
 def status(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
 ) -> None:
     """Show database path, event count, session count, and backup files."""
+    effective_url = _effective_database_url(database_url)
+    project_path = canonicalize_project_path(project)
+    resolved_db = _resolve_db(db_path)
+    backups = [] if effective_url else sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
+
+    if not effective_url and not resolved_db.exists():
+        if json_output:
+            console.print_json(
+                data={
+                    "project": str(project_path),
+                    "database": str(resolved_db),
+                    "exists": False,
+                    "events": 0,
+                    "sessions": 0,
+                    "backups": [],
+                }
+            )
+            return
+        console.print(f"Project:  {project_path}")
+        console.print(f"Database: {resolved_db}")
+        console.print("Exists:   False")
+        return
+
+    engine = resolve_engine(db_path=resolved_db, database_url=effective_url)
+    db_label = engine.url.render_as_string(hide_password=True) if effective_url else str(resolved_db)
+    try:
+        init_db(engine)
+        project_events, project_sessions, db_events, db_sessions = _collect_status_counts(engine, project_path)
+    finally:
+        engine.dispose()
+
+    if json_output:
+        console.print_json(
+            data={
+                "project": str(project_path),
+                "database": db_label,
+                "exists": True,
+                "events": project_events,
+                "sessions": project_sessions,
+                "total_events": db_events,
+                "total_sessions": db_sessions,
+                "backups": [b.name for b in backups[-5:]],
+            }
+        )
+        return
+
+    console.print(f"Project:  {project_path}")
+    console.print(f"Database: {db_label}")
+    console.print("Exists:   True")
+    _print_status_summary(
+        project_events=project_events,
+        project_sessions=project_sessions,
+        db_events=db_events,
+        db_sessions=db_sessions,
+        backups=backups,
+    )
+
+
+@app.command()
+def events(
+    project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max events to show.")] = 20,
+    event_type: Annotated[str | None, typer.Option("--type", help="Filter by event type.")] = None,
+    agent: Annotated[str | None, typer.Option("--agent", "-a", help="Filter by agent id.")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
+) -> None:
+    """List recent events from project memory (latest first)."""
     resolved_db = _resolve_db(db_path)
     project_path = canonicalize_project_path(project)
 
-    console.print(f"Project:  {project_path}")
-    console.print(f"Database: {resolved_db}")
-    console.print(f"Exists:   {resolved_db.exists()}")
     if not resolved_db.exists():
-        return
+        console.print(f"[red]Database not found: {resolved_db}[/red]")
+        raise typer.Exit(code=1)
 
-    from sqlalchemy import func
-    from sqlmodel import select as sql_select
-
-    from allbrain.storage.repository import Event, Session
+    from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
     engine = create_engine_for_path(resolved_db)
     init_db(engine)
-    with engine.connect() as conn:
-        event_count = conn.execute(sql_select(func.count()).select_from(Event)).scalar_one()
-        session_count = conn.execute(sql_select(func.count()).select_from(Session)).scalar_one()
-    engine.dispose()
+    repository = BrainRepository(engine)
+    try:
+        rows = repository.list_events(
+            project_path=project_path,
+            type=event_type,
+            agent_id=agent,
+            limit=limit,
+        )
+    finally:
+        engine.dispose()
 
-    console.print(f"Events:   {event_count}")
-    console.print(f"Sessions: {session_count}")
+    if json_output:
+        console.print_json(data=[r.model_dump(mode="json") for r in rows])
+        return
 
-    backups = sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
-    if backups:
-        console.print(f"Backups:  {len(backups)}")
-        for b in backups[-3:]:
-            console.print(f"          {b.name}")
-    else:
-        console.print("Backups:  none")
+    if not rows:
+        console.print("[yellow]No events found.[/yellow]")
+        return
+
+    for ev in rows:
+        when = str(ev.created_at)[:19] if ev.created_at else "-"
+        console.print(f"[dim]{when}[/dim]  [bold]{ev.type:<24}[/bold]  agent={ev.agent_id or '-'}  id={str(ev.id)[:8]}")
+
+
+@app.command()
+def processes(
+    kill: Annotated[bool, typer.Option("--kill", help="Terminate all AllBrain MCP processes.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show actions without killing.")] = False,
+) -> None:
+    """List (and optionally terminate) running AllBrain MCP server processes."""
+    from allbrain.ops import kill_allbrain_processes, list_allbrain_processes
+
+    procs = list_allbrain_processes()
+    console.print(f"Found {len(procs)} AllBrain MCP process(es)")
+    for proc in procs:
+        console.print(f"  pid={proc['pid']} {str(proc.get('cmdline', ''))[:120]}")
+
+    if not kill or dry_run:
+        if dry_run:
+            console.print("[yellow]Dry-run: not killing.[/yellow]")
+        return
+
+    killed = kill_allbrain_processes()
+    ok = sum(1 for item in killed if item.get("killed"))
+    console.print(f"Terminated {ok}/{len(killed)} process(es)")
 
 
 @app.command()
@@ -451,11 +748,12 @@ def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True
     if not enabled:
         return True
     ok = True
-    with engine.connect() as conn:
-        result = conn.execute(sqla_text("PRAGMA integrity_check")).scalar()
-    if result != "ok":
-        console.print(f"[red]FAIL  Integrity: {result}[/red]")
-        ok = False
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as conn:
+            result = conn.execute(sqla_text("PRAGMA integrity_check")).scalar()
+        if result != "ok":
+            console.print(f"[red]FAIL  Integrity: {result}[/red]")
+            ok = False
 
     repository = BrainRepository(engine, owns_engine=False)
     audit = repository.verify_integrity(project)
@@ -471,9 +769,60 @@ def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True
     return ok
 
 
+def _run_doctor_db_checks(
+    engine: Any,
+    *,
+    db_file: Path | None,
+    project: Path,
+    verify_integrity: bool,
+) -> bool:
+    from sqlalchemy import func
+    from sqlalchemy import inspect as sa_inspect
+    from sqlmodel import select as sql_select
+
+    from allbrain.storage.repository import Event, Session
+
+    health = True
+    if db_file is not None and db_file.exists():
+        size = db_file.stat().st_size
+        console.print(f"PASS  DB file:  {db_file.name} ({size / 1024:.1f} KB)")
+    else:
+        console.print(f"PASS  Database: {engine.url.render_as_string(hide_password=True)}")
+
+    try:
+        with engine.connect():
+            console.print("PASS  Connection: ok")
+    except Exception as exc:
+        console.print(f"[red]FAIL  Connection: {exc}[/red]")
+        health = False
+
+    tables = sa_inspect(engine).get_table_names()
+    console.print(f"PASS  Tables:    {', '.join(t for t in tables if not t.startswith('_'))}")
+
+    with engine.connect() as conn:
+        active_count = conn.execute(
+            sql_select(func.count()).select_from(Session).where(Session.status == "active")
+        ).scalar_one()
+        event_count = conn.execute(sql_select(func.count()).select_from(Event)).scalar_one()
+    if active_count:
+        console.print(f"[yellow]INFO  Active sessions: {active_count} (may need reconciliation)[/yellow]")
+    else:
+        console.print("PASS  Active sessions: 0")
+    console.print(f"PASS  Events:    {event_count} total")
+
+    if not _check_migrations(engine):
+        health = False
+    health &= _run_integrity_check(engine, project, verify_integrity)
+    return health
+
+
 @app.command()
 def doctor(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root for client configs.")] = Path("."),
     clients: Annotated[
         bool,
@@ -501,86 +850,57 @@ def doctor(
         _doctor_inventory(project=project, verify=verify, json_output=json_output)
         return
 
+    effective_url = _effective_database_url(database_url)
     resolved_db = _resolve_db(db_path)
-    if not resolved_db.exists():
+    if not effective_url and not resolved_db.exists():
         console.print(f"[red]FAIL  Database not found: {resolved_db}[/red]")
         raise typer.Exit(code=1)
 
-    from sqlalchemy import func
-    from sqlmodel import select as sql_select
-
-    from allbrain.storage.repository import Event, Session
-
-    engine = create_engine_for_path(resolved_db)
-    init_db(engine)
-
-    health = True
-
-    size = resolved_db.stat().st_size
-    console.print(f"PASS  DB file:  {resolved_db.name} ({size / 1024:.1f} KB)")
-
+    engine = resolve_engine(db_path=resolved_db, database_url=effective_url)
     try:
-        with engine.connect():
-            console.print("PASS  Connection: ok")
-    except Exception as exc:
-        console.print(f"[red]FAIL  Connection: {exc}[/red]")
-        health = False
-
-    with engine.connect() as conn:
-        from sqlalchemy import inspect as sa_inspect
-
-        tables = sa_inspect(engine).get_table_names()
-    console.print(f"PASS  Tables:    {', '.join(t for t in tables if not t.startswith('_'))}")
-
-    with engine.connect() as conn:
-        active_count = conn.execute(
-            sql_select(func.count()).select_from(Session).where(Session.status == "active")
-        ).scalar_one()
-    if active_count:
-        console.print(f"[yellow]INFO  Active sessions: {active_count} (may need reconciliation)[/yellow]")
-    else:
-        console.print("PASS  Active sessions: 0")
-
-    with engine.connect() as conn:
-        event_count = conn.execute(sql_select(func.count()).select_from(Event)).scalar_one()
-    console.print(f"PASS  Events:    {event_count} total")
-
-    try:
-        from io import StringIO
-
-        import alembic.command
-        import alembic.config
-
-        buf = StringIO()
-        old_stderr = sys.stderr
-        sys.stderr = buf
-        try:
-            alembic_cfg = alembic.config.Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-            alembic_cfg.attributes["engine"] = engine
-            alembic.command.check(alembic_cfg)
-            console.print("PASS  Migrations: up to date")
-        except SystemExit as exc:
-            if exc.code == 0:
-                console.print("PASS  Migrations: up to date")
-            else:
-                console.print(f"[red]FAIL  Migrations: {buf.getvalue().strip()}[/red]")
-                health = False
-        except Exception as exc:
-            console.print(f"[yellow]INFO  Migration check: {exc}[/yellow]")
-        finally:
-            sys.stderr = old_stderr
-    except (ImportError, FileNotFoundError):
-        console.print("INFO  Migrations: alembic not configured (SQLite schema managed at startup)")
+        init_db(engine)
+        db_file = None if effective_url else resolved_db
+        health = _run_doctor_db_checks(engine, db_file=db_file, project=project, verify_integrity=verify_integrity)
     finally:
-        sys.stderr = old_stderr
-
-    health &= _run_integrity_check(engine, project, verify_integrity)
-
-    engine.dispose()
+        engine.dispose()
 
     if not health:
         raise typer.Exit(code=1)
     console.print("\nAll checks passed.")
+
+
+def _check_migrations(engine: Any) -> bool:
+    old_stderr = sys.stderr
+    try:
+        from io import StringIO
+
+        import alembic.command
+
+        from allbrain.storage.database import _alembic_config
+
+        buf = StringIO()
+        sys.stderr = buf
+        try:
+            alembic_cfg = _alembic_config(engine)
+            alembic.command.check(alembic_cfg)
+            console.print("PASS  Migrations: up to date")
+            return True
+        except SystemExit as exc:
+            if exc.code == 0:
+                console.print("PASS  Migrations: up to date")
+                return True
+            console.print(f"[red]FAIL  Migrations: {buf.getvalue().strip()}[/red]")
+            return False
+        except Exception as exc:
+            console.print(f"[yellow]INFO  Migration check: {exc}[/yellow]")
+            return True
+        finally:
+            sys.stderr = old_stderr
+    except (ImportError, FileNotFoundError):
+        console.print("INFO  Migrations: alembic not configured (SQLite schema managed at startup)")
+        return True
+    finally:
+        sys.stderr = old_stderr
 
 
 def _doctor_inventory(*, project: Path, verify: bool, json_output: bool) -> None:
@@ -627,7 +947,14 @@ def _doctor_inventory(*, project: Path, verify: bool, json_output: bool) -> None
 
 
 def _live_inventory_client(project: Path):
-    from allbrain_sdk import AllBrainClient
+    try:
+        from allbrain_sdk import AllBrainClient
+    except ImportError as exc:
+        console.print(
+            "[red]allbrain-sdk is required for live inventory verification. "
+            "Install with 'pip install allbrain-sdk' or 'uv sync'.[/red]"
+        )
+        raise typer.Exit(code=1) from exc
 
     client = AllBrainClient(project=str(project), agent="cli-verify")
     return client
@@ -641,14 +968,25 @@ def restart(
     verify_after: Annotated[
         bool, typer.Option("--verify/--no-verify", help="Run MCP handshake after restart.")
     ] = False,
+    db_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--db-path", help="Shared SQLite DB for rewritten configs (default: the one clients already use)."
+        ),
+    ] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show actions without killing/writing.")] = False,
 ) -> None:
     """Restart AllBrain MCP server processes (and optionally reinstall client configs)."""
+    from allbrain.install import resolve_shared_database
     from allbrain.ops import kill_allbrain_processes, list_allbrain_processes
 
     if not all_clients:
         console.print("Specify --all to restart AllBrain MCP across clients.")
         raise typer.Exit(code=2)
+
+    shared_db = resolve_shared_database(project.resolve(), db_path) if reinstall or verify_after else None
+    if shared_db is not None:
+        console.print(f"Shared DB: {shared_db}")
 
     procs = list_allbrain_processes()
     console.print(f"Found {len(procs)} AllBrain MCP process(es)")
@@ -671,13 +1009,21 @@ def restart(
         console.print(f"Refreshing client configs under {project_path}")
         for name in CLIENTS:
             console.print(f"[{name}]")
-            install_client(name, repo, project_path, isolate=False, dry_run=False)
+            install_client(
+                name,
+                repo,
+                project_path,
+                isolate=False,
+                dry_run=False,
+                db_path=shared_db,
+                portable=(project_path == repo),
+            )
 
     if verify_after:
         from allbrain.install import package_repo_root
         from allbrain.install import verify as _verify
 
-        _verify(package_repo_root(), project.resolve())
+        _verify(package_repo_root(), project.resolve(), db_path=shared_db)
 
     console.print("Done. Re-open or reconnect MCP clients so they spawn a fresh AllBrain process.")
 
@@ -710,86 +1056,43 @@ def _client_flags_map(
     }
 
 
-def _client_config_path(name: str, project: Path) -> tuple[Path | None, str]:
-    """Return (config_path, container_key) for a client name. (None, '') if unknown."""
-    import os
+def _select_uninstall_clients(clients: list[str] | None, all_clients: bool, flags_map: dict[str, bool]) -> list[str]:
+    from allbrain.install import CLIENTS
 
-    from allbrain.install import home_config
+    if clients:
+        unknown = [c for c in clients if c not in CLIENTS]
+        if unknown:
+            console.print(f"[red]Unknown client(s): {', '.join(unknown)}. Choose from {', '.join(CLIENTS)}[/red]")
+            raise typer.Exit(code=2)
 
-    mapping: dict[str, tuple[str, str]] = {
-        "codex": ("config.toml__codex", ""),
-        "claude": (".mcp.json", "mcpServers"),
-        "claude-desktop": ("__claude_desktop__", "mcpServers"),
-        "opencode": (".opencode/opencode.json", "mcp"),
-        "gemini": (".gemini/settings.json", "mcpServers"),
-        "antigravity": ("__antigravity__", "mcpServers"),
-        "vscode": (".vscode/mcp.json", "servers"),
-        "cursor": (".cursor/mcp.json", "mcpServers"),
-        "windsurf": ("__windsurf__", "mcpServers"),
-        "zed": ("__zed__", "context_servers"),
-        "kiro": (".kiro/settings/mcp.json", "mcpServers"),
-    }
-    if name == "codex":
-        path = project / ".codex" / "config.toml"
-        if path.exists():
-            return path, ""
-        return None, ""
-    if name == "claude-desktop":
-        base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
-        return base / "Claude" / "claude_desktop_config.json", "mcpServers"
-    if name == "antigravity":
-        return home_config(".gemini", "antigravity", "mcp_config.json"), "mcpServers"
-    if name == "windsurf":
-        return home_config(".codeium", "windsurf", "mcp_config.json"), "mcpServers"
-    if name == "zed":
-        if sys.platform == "darwin":
-            return home_config(".config", "zed", "settings.json"), "context_servers"
-        if os.name == "nt":
-            return Path(os.environ.get("APPDATA", Path.home())) / "Zed" / "settings.json", "context_servers"
-        return home_config(".config", "zed", "settings.json"), "context_servers"
+    selected_flags = [name.removeprefix("--") for name, on in flags_map.items() if on]
+    if all_clients or (not clients and not selected_flags):
+        return list(CLIENTS)
 
-    entry = mapping.get(name)
-    if entry is None:
-        return None, ""
-    path, container = entry
-    return project / path, container
+    seen: set[str] = set()
+    selected: list[str] = []
+    for c in (clients or []) + selected_flags:
+        if c not in seen:
+            seen.add(c)
+            selected.append(c)
+    return selected
 
 
-def _uninstall_client(name: str, project: Path, dry_run: bool) -> None:
-    """Remove the allbrain entry from a single client config."""
-    from allbrain.install import load_json, write_json
-
-    # Codex uses TOML — handled separately
-    if name == "codex":
-        path = project / ".codex" / "config.toml"
-        if path.exists():
-            import re
-
-            old = path.read_text(encoding="utf-8-sig")
-            pattern = re.compile(r"(?ms)^\[mcp_servers\.allbrain\].*?(?=^\[|\Z)")
-            updated = pattern.sub("", old).strip()
-            if updated != old.strip():
-                console.print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
-                if not dry_run:
-                    path.write_text(updated + "\n" if updated else "", encoding="utf-8")
-        return
-
-    # JSON clients via _client_config_path
-    path, container = _client_config_path(name, project)
-    if path is None or not path.exists():
-        console.print(f"  [yellow]Skipped {name}: config not found[/yellow]")
-        return
-
-    config = load_json(path)
-    servers = config.get(container, {})
-    if "allbrain" not in servers:
-        console.print(f"  Skipped {name}: no allbrain entry")
-        return
-    del servers["allbrain"]
-    if not servers:
-        config.pop(container, None)
-    write_json(path, config, dry_run)
-    console.print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
+def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
+    db = _resolve_db(db_path)
+    if db.exists():
+        if dry_run:
+            console.print(f"  Would delete database: {db}")
+        else:
+            db.unlink()
+            console.print(f"  Deleted database: {db}")
+    data_dir = db.parent
+    if data_dir.exists() and not list(data_dir.iterdir()):
+        if dry_run:
+            console.print(f"  Would remove empty directory: {data_dir}")
+        else:
+            data_dir.rmdir()
+            console.print(f"  Removed empty directory: {data_dir}")
 
 
 @app.command()
@@ -808,6 +1111,7 @@ def uninstall(
     zed: Annotated[bool, typer.Option("--zed", help="Unconfigure Zed")] = False,
     kiro: Annotated[bool, typer.Option("--kiro", help="Unconfigure Kiro")] = False,
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="Database to delete with --delete-data.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show changes without writing")] = False,
     delete_data: Annotated[bool, typer.Option("--delete-data", help="Also delete the database")] = False,
 ) -> None:
@@ -816,53 +1120,308 @@ def uninstall(
     Reverses the install command. Removes the `allbrain` entry from each
     client's MCP configuration file. Optionally deletes the shared database.
     """
-    from allbrain.install import CLIENTS
-
-    flags_map = {
-        "--codex": codex,
-        "--claude": claude,
-        "--claude-desktop": claude_desktop,
-        "--opencode": opencode,
-        "--gemini": gemini,
-        "--antigravity": antigravity,
-        "--vscode": vscode,
-        "--cursor": cursor,
-        "--windsurf": windsurf,
-        "--zed": zed,
-        "--kiro": kiro,
-    }
-    selected_flags = [name.removeprefix("--") for name, on in flags_map.items() if on]
-
-    selected = list(CLIENTS)
-    if clients:
-        selected = [c for c in CLIENTS if c in clients]
-    if not all_clients and (clients or selected_flags):
-        selected = clients or []
-        selected.extend(selected_flags)
+    flags_map = _client_flags_map(
+        codex, claude, claude_desktop, opencode, gemini, antigravity, vscode, cursor, windsurf, zed, kiro
+    )
+    selected = _select_uninstall_clients(clients, all_clients, flags_map)
 
     console.print("Uninstalling AllBrain from MCP clients:")
     for name in selected:
         print(f"  [{name}]")
-        _uninstall_client(name, project, dry_run)
+        from allbrain.install import uninstall_client
+
+        uninstall_client(name, project, dry_run)
 
     if delete_data:
-        db = _resolve_db(None)
-        if db.exists():
-            if dry_run:
-                console.print(f"  Would delete database: {db}")
-            else:
-                db.unlink()
-                console.print(f"  Deleted database: {db}")
-        data_dir = db.parent
-        if data_dir.exists() and not list(data_dir.iterdir()):
-            if dry_run:
-                console.print(f"  Would remove empty directory: {data_dir}")
-            else:
-                data_dir.rmdir()
-                console.print(f"  Removed empty directory: {data_dir}")
+        _delete_database_files(db_path, dry_run)
 
     if not dry_run:
         console.print("Done. Restart affected clients to complete removal.")
+
+    if not dry_run:
+        console.print("Done. Restart affected clients to complete removal.")
+
+
+@app.command("export")
+def export_cmd(
+    output: Annotated[Path, typer.Option("--output", "-o", help="Destination JSONL file path.")],
+    project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
+    no_memories: Annotated[
+        bool, typer.Option("--no-memories", help="Exclude structured memories from export.")
+    ] = False,
+) -> None:
+    """Export a project's sessions, events, and optional memories to JSONL."""
+    project_path = canonicalize_project_path(project)
+    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    try:
+        init_db(engine)
+        result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
+    finally:
+        engine.dispose()
+    console.print_json(data=result)
+
+
+@app.command("import")
+def import_cmd(
+    input_path: Annotated[Path, typer.Argument(help="Source JSONL file path.")],
+    project: Annotated[Path, typer.Option("--project", "-p", help="Target project root.")] = Path("."),
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
+) -> None:
+    """Import sessions, events, and memories from a JSONL export into a project."""
+    if not input_path.exists():
+        console.print(f"[red]Input file not found: {input_path}[/red]")
+        raise typer.Exit(code=1)
+    project_path = canonicalize_project_path(project)
+    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    try:
+        init_db(engine)
+        result = import_project_jsonl(engine, input_path, project_path)
+    finally:
+        engine.dispose()
+    console.print_json(data=result)
+
+
+def _parse_hook_payload(json_input: str | None) -> dict[str, Any]:
+    raw = ""
+    if json_input is not None:
+        raw = json_input.strip()
+    elif sys.stdin is not None and not sys.stdin.isatty():
+        try:
+            raw = sys.stdin.read().strip()
+        except OSError:
+            raw = ""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | None:
+    candidates: list[Any] = [file_arg, payload.get("file_path"), payload.get("file")]
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, dict):
+        candidates.extend([tool_input.get("file_path"), tool_input.get("path")])
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _candidate_lock_paths(target_file: str, project_path: str | Path) -> list[str]:
+    from allbrain.storage.collab_repository import _normalize_lock_path
+
+    candidates: list[str] = []
+    norm_raw = _normalize_lock_path(target_file)
+    if norm_raw:
+        candidates.append(norm_raw)
+    try:
+        rel = Path(target_file).resolve().relative_to(Path(project_path).resolve()).as_posix()
+        norm_rel = _normalize_lock_path(rel)
+        if norm_rel and norm_rel not in candidates:
+            candidates.append(norm_rel)
+    except (OSError, ValueError):
+        pass
+    return candidates
+
+
+def _get_or_create_hook_session(repo: BrainRepository, project_path: str | Path, agent: str) -> Any:
+    active = [s for s in repo.list_sessions(project_path=project_path, status="active") if s.agent_name == agent]
+    if active:
+        return active[0]
+    return repo.create_session(project_path, agent)
+
+
+def _hook_session_start(repo: BrainRepository, project_path: str | Path, agent: str) -> dict[str, Any]:
+    session = _get_or_create_hook_session(repo, project_path, agent)
+    locks = repo.collab.list_active_locks(project_path)
+    recent = repo.list_visible_events(project_path=project_path, limit=10)
+    return {
+        "event": "session-start",
+        "ok": True,
+        "project": str(project_path),
+        "agent": agent,
+        "session_id": session.id,
+        "active_locks": len(locks),
+        "recent_events": len(recent),
+    }
+
+
+def _hook_pre_edit(
+    repo: BrainRepository,
+    project_path: str | Path,
+    agent: str,
+    target_file: str | None,
+) -> tuple[dict[str, Any], int]:
+    from allbrain.storage.collab_repository import _paths_overlap
+
+    if not target_file:
+        return {
+            "event": "pre-edit",
+            "allowed": True,
+            "conflict": False,
+            "file": None,
+            "agent": agent,
+            "conflicts": [],
+        }, 0
+
+    candidates = _candidate_lock_paths(target_file, project_path)
+    locks = repo.collab.list_active_locks(project_path)
+    conflicts = [
+        lock
+        for lock in locks
+        if lock.get("owner_agent") != agent
+        and any(_paths_overlap(candidate, str(lock.get("path_pattern", ""))) for candidate in candidates)
+    ]
+    if conflicts:
+        return {
+            "event": "pre-edit",
+            "allowed": False,
+            "conflict": True,
+            "file": target_file,
+            "agent": agent,
+            "conflicts": conflicts,
+        }, 2
+    return {
+        "event": "pre-edit",
+        "allowed": True,
+        "conflict": False,
+        "file": target_file,
+        "agent": agent,
+        "conflicts": [],
+    }, 0
+
+
+def _hook_post_tool(
+    repo: BrainRepository,
+    project_path: str | Path,
+    agent: str,
+    target_file: str | None,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    from allbrain.events import EventType
+
+    session = _get_or_create_hook_session(repo, project_path, agent)
+    tool_name = str(payload.get("tool_name") or payload.get("tool") or "hook")
+    ok = bool(payload.get("ok", True))
+    event_payload: dict[str, Any] = {"tool_name": tool_name, "ok": ok}
+    if target_file:
+        event_payload["file_path"] = target_file
+    if payload.get("summary"):
+        event_payload["summary"] = str(payload["summary"])[:200]
+    recorded = repo.append_event(
+        project_path=project_path,
+        session_id=session.id or 0,
+        type=EventType.TOOL_CALL_OUTCOME.value,
+        source="hook",
+        file_path=target_file,
+        agent_id=agent,
+        payload=event_payload,
+    )
+    return {
+        "event": "post-tool",
+        "ok": True,
+        "recorded": True,
+        "event_id": recorded.id,
+        "session_id": session.id,
+        "file": target_file,
+    }
+
+
+def _hook_stop(repo: BrainRepository, project_path: str | Path, agent: str) -> dict[str, Any]:
+    from allbrain.events import EventType
+    from allbrain.models.session_summary import build_session_summary
+
+    active = [s for s in repo.list_sessions(project_path=project_path, status="active") if s.agent_name == agent]
+    session_ids = [s.id for s in active if s.id is not None]
+    existing_summaries = repo.latest_session_summaries(session_ids) if session_ids else {}
+    closed_sessions: list[int] = []
+    summaries_written: list[int] = []
+    for sess in active:
+        sid = sess.id
+        if sid is None:
+            continue
+        if sid not in existing_summaries:
+            summary = build_session_summary(
+                sess,
+                repo.list_session_events(sid),
+                status="closed",
+                reason="hook_stop",
+            )
+            repo.append_event(
+                project_path=project_path,
+                session_id=sid,
+                type=EventType.SESSION_SUMMARY.value,
+                source="hook",
+                agent_id=agent,
+                payload=summary,
+            )
+            summaries_written.append(sid)
+        repo.close_session(sid, status="closed", reason="hook_stop")
+        closed_sessions.append(sid)
+    return {
+        "event": "stop",
+        "ok": True,
+        "project": str(project_path),
+        "agent": agent,
+        "closed_sessions": closed_sessions,
+        "summaries_written": summaries_written,
+    }
+
+
+@app.command("hook")
+def hook(
+    event: Annotated[str, typer.Argument(help="Hook event: session-start, pre-edit, post-tool, or stop.")],
+    project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    agent: Annotated[str, typer.Option("--agent", "-a", help="Agent name.")] = "claude-code",
+    file: Annotated[str | None, typer.Option("--file", "-f", help="Target file path.")] = None,
+    db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
+    ] = None,
+    json_input: Annotated[str | None, typer.Option("--json-input", help="Hook JSON payload string.")] = None,
+) -> None:
+    """Handle IDE lifecycle hooks (session-start, pre-edit, post-tool, stop)."""
+    normalized = event.strip().lower()
+    if normalized not in {"session-start", "pre-edit", "post-tool", "stop"}:
+        typer.echo(json.dumps({"ok": False, "error": f"unknown hook event: {event}"}))
+        raise typer.Exit(code=2)
+
+    payload = _parse_hook_payload(json_input)
+    target_file = _extract_hook_file(file, payload)
+    project_path = canonicalize_project_path(project)
+
+    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    exit_code = 0
+    try:
+        init_db(engine)
+        repo = BrainRepository(engine, owns_engine=False)
+        if normalized == "session-start":
+            result = _hook_session_start(repo, project_path, agent)
+        elif normalized == "pre-edit":
+            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file)
+        elif normalized == "post-tool":
+            result = _hook_post_tool(repo, project_path, agent, target_file, payload)
+        else:
+            result = _hook_stop(repo, project_path, agent)
+    finally:
+        engine.dispose()
+
+    typer.echo(json.dumps(result, default=str))
+    if exit_code:
+        raise typer.Exit(code=exit_code)
 
 
 _patch_stdio_newlines_for_windows = patch_stdio_newlines_for_windows

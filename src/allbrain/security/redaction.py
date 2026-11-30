@@ -44,6 +44,8 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ghu_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_user"),
     (re.compile(r"ghr_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_refresh"),
     (re.compile(r"ghs_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_server_to_server"),
+    (re.compile(r"github_pat_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "github_pat_fine_grained"),
+    (re.compile(r"glpat-[a-zA-Z0-9]{20,}", re.IGNORECASE), "gitlab_pat"),
     (re.compile(r"AKIA[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key"),
     (re.compile(r"xox[baprs]-[a-zA-Z0-9-]+", re.IGNORECASE), "slack_token"),
     # Extended patterns
@@ -60,6 +62,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{20,}"), "stripe"),
     (re.compile(r"\bAC[a-fA-F0-9]{32}\b", re.IGNORECASE), "twilio"),
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "google_api_key"),
+    (re.compile(r"\b(?:authorization:\s*)?bearer\s+[A-Za-z0-9._\-+/=]{10,}", re.IGNORECASE), "bearer_token"),
 ]
 
 
@@ -194,6 +197,7 @@ MASK = "********"
 
 # URL-ish strings: scheme:// or query with =
 _URLISH_RE = re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|[?&][^=\s]+=)")
+_EMBEDDED_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#'\"]+@)([^\s/?#@'\"]+)")
 
 
 def _normalize_key(key: str) -> str:
@@ -249,22 +253,43 @@ def _mask_query_string(query: str, found_types: dict[str, int]) -> str:
     return urlencode(out, doseq=True, safe="*") if changed else query
 
 
+def _mask_embedded_url_userinfo(text: str, found_types: dict[str, int]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        found_types["url_userinfo"] = found_types.get("url_userinfo", 0) + 1
+        return f"{match.group(1)}[REDACTED]@{match.group(3)}"
+
+    return _EMBEDDED_URL_USERINFO_RE.sub(_replace, text)
+
+
+def _mask_full_url(text: str, found_types: dict[str, int]) -> str:
+    try:
+        parts = urlsplit(text)
+        new_netloc = parts.netloc
+        if (parts.username is not None or parts.password is not None) and "@" in parts.netloc:
+            _, host_port = parts.netloc.rsplit("@", 1)
+            new_netloc = f"[REDACTED]@{host_port}"
+            found_types["url_userinfo"] = found_types.get("url_userinfo", 0) + 1
+        new_query = _mask_query_string(parts.query, found_types) if parts.query else parts.query
+        if new_netloc != parts.netloc or new_query != parts.query:
+            text = urlunsplit((parts.scheme, new_netloc, parts.path, new_query, parts.fragment))
+        if not parts.netloc and "@" in text:
+            text = _mask_embedded_url_userinfo(text, found_types)
+    except ValueError:
+        if "@" in text:
+            text = _mask_embedded_url_userinfo(text, found_types)
+    return _mask_secrets_patterns(text, found_types)
+
+
 def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
-    """Mask sensitive query params in URL-like strings, then pattern-mask."""
+    """Mask sensitive query params and userinfo in URL-like strings, then pattern-mask."""
     # Fast path: most event payloads are short non-URL strings.
     if not text or ("?" not in text and "://" not in text and "&" not in text):
         return _mask_secrets_patterns(text, found_types)
     if not _URLISH_RE.search(text):
         return _mask_secrets_patterns(text, found_types)
 
-    # Full URL
     if "://" in text or text.startswith("//"):
-        parts = urlsplit(text)
-        if parts.query:
-            new_query = _mask_query_string(parts.query, found_types)
-            if new_query != parts.query:
-                text = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
-        return _mask_secrets_patterns(text, found_types)
+        return _mask_full_url(text, found_types)
 
     # Bare query string or path?query
     if "?" in text:
@@ -313,10 +338,10 @@ def _sanitize_payload_impl(
             elif isinstance(v, str):
                 out[k] = _mask_url_or_text(v, found_types)
             else:
-                out[k] = _sanitize_payload_impl(v, found_types, depth=depth + 1)
+                out[k] = _sanitize_payload_impl(v, found_types, depth=depth + 1, max_depth=max_depth)
         return out
     if isinstance(obj, list):
-        return [_sanitize_payload_impl(v, found_types, depth=depth + 1) for v in obj]
+        return [_sanitize_payload_impl(v, found_types, depth=depth + 1, max_depth=max_depth) for v in obj]
     if isinstance(obj, str):
         return _mask_url_or_text(obj, found_types)
     return obj

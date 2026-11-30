@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from pydantic import Field
+
 from allbrain.events import EventType
 from allbrain.models.schemas import (
     AssignTaskInput,
@@ -19,6 +21,7 @@ from allbrain.models.schemas import (
 )
 from allbrain.orchestrator import (
     AgentStateBuilder,
+    CapabilityRegistry,
     DeterministicScheduler,
     HandoffEngine,
     TaskGraphBuilder,
@@ -42,6 +45,134 @@ from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
+
+_IGNORED_PEER_AGENTS = frozenset({"", "unknown", "any", "allbrain", "system"})
+_DEFAULT_PEER_SCORES: dict[str, int] = {
+    "implementation": 10,
+    "refactor": 10,
+    "testing": 10,
+    "architecture": 10,
+    "reasoning": 10,
+}
+_STRUCTURED_HANDOFF_FIELDS = (
+    "modified_files",
+    "commit_sha",
+    "verification_commands",
+    "open_questions",
+    "invariants",
+)
+
+
+class _HandoffTaskExtendedInput(HandoffTaskInput):
+    modified_files: list[str] | None = Field(default=None, max_length=200)
+    commit_sha: str | None = Field(default=None, min_length=1, max_length=128)
+    verification_commands: list[str] | None = Field(default=None, max_length=100)
+    open_questions: list[str] | None = Field(default=None, max_length=100)
+    invariants: list[str] | None = Field(default=None, max_length=100)
+
+
+def _discover_project_agents(context: BrainContext) -> tuple[set[str], set[str]]:
+    sessions = context.repository.list_sessions(project_path=context.project_path, limit=50)
+    active_agents = {
+        s.agent_name
+        for s in sessions
+        if s.status == "active" and s.agent_name and s.agent_name not in _IGNORED_PEER_AGENTS
+    }
+    discovered = {s.agent_name for s in sessions if s.agent_name and s.agent_name not in _IGNORED_PEER_AGENTS}
+    recent_events = context.repository.list_visible_events(project_path=context.project_path, limit=100)
+    for event in recent_events:
+        if event.agent_id and event.agent_id not in _IGNORED_PEER_AGENTS:
+            discovered.add(event.agent_id)
+    if context.agent_name and context.agent_name not in _IGNORED_PEER_AGENTS:
+        discovered.add(context.agent_name)
+    return active_agents, discovered
+
+
+def _choose_assignment(
+    context: BrainContext,
+    *,
+    task: dict[str, Any],
+    task_state: dict[str, Any],
+    explicit_agent_id: str | None,
+    exclude_agent_id: str | None,
+    metrics: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    base_registry = CapabilityRegistry.from_env()
+    if explicit_agent_id:
+        return DeterministicScheduler(base_registry).choose_agent(
+            task=task,
+            task_state=task_state,
+            explicit_agent_id=explicit_agent_id,
+            events=[],
+            metrics=metrics,
+        )
+    default_caps = {agent: dict(scores) for agent, scores in base_registry.capabilities.items()}
+    active_agents, discovered = _discover_project_agents(context)
+    non_default = [agent for agent in discovered if agent not in default_caps]
+    if not non_default:
+        return DeterministicScheduler(base_registry).choose_agent(
+            task=task,
+            task_state=task_state,
+            exclude_agent_id=exclude_agent_id,
+            events=[],
+            metrics=metrics,
+        )
+    merged_caps = dict(default_caps)
+    for agent in sorted(discovered):
+        merged_caps.setdefault(agent, dict(_DEFAULT_PEER_SCORES))
+    active_peers = [agent for agent in sorted(active_agents) if agent != exclude_agent_id]
+    recent_peers = [agent for agent in sorted(discovered) if agent != exclude_agent_id]
+    preferred = active_peers or recent_peers
+    if preferred:
+        try:
+            return DeterministicScheduler(CapabilityRegistry({a: merged_caps[a] for a in preferred})).choose_agent(
+                task=task,
+                task_state=task_state,
+                events=[],
+                metrics=metrics,
+            )
+        except ValueError:
+            pass
+    return DeterministicScheduler(CapabilityRegistry(merged_caps)).choose_agent(
+        task=task,
+        task_state=task_state,
+        exclude_agent_id=exclude_agent_id,
+        events=[],
+        metrics=metrics,
+    )
+
+
+def _recommend_handoff(
+    context: BrainContext,
+    *,
+    task: dict[str, Any],
+    task_state: dict[str, Any],
+    from_agent: str,
+    to_agent: str | None,
+    metrics: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    if to_agent is not None:
+        return HandoffEngine().recommend(
+            task=task,
+            task_state=task_state,
+            from_agent=from_agent,
+            to_agent=to_agent,
+            events=[],
+            metrics=metrics,
+        )
+    assignment = _choose_assignment(
+        context,
+        task=task,
+        task_state=task_state,
+        explicit_agent_id=None,
+        exclude_agent_id=from_agent,
+        metrics=metrics,
+    )
+    return {
+        "from_agent": from_agent,
+        "to_agent": assignment["agent_id"],
+        "assignment": assignment,
+    }
 
 
 @handle_tool_errors
@@ -106,11 +237,12 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
     task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
     task = get_task_or_raise(task_state, data.task_id)
-    assignment = DeterministicScheduler().choose_agent(
+    assignment = _choose_assignment(
+        context,
         task=task,
         task_state=task_state,
         explicit_agent_id=data.agent_id,
-        events=[],
+        exclude_agent_id=None,
         metrics=metrics,
     )
     with atomic_write(context) as db:
@@ -207,37 +339,31 @@ def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResul
     return ToolResult(ok=True, data=event_to_read(event).model_dump(mode="json"))
 
 
-@handle_tool_errors
-def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    data = HandoffTaskInput.model_validate(kwargs)
-    bound_session_id = bind_session_id(context, None)
-    project = context.repository.get_project_by_path(context.project_path)
-    if project is None or project.id is None:
-        raise UserInputError("project does not exist")
-    task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
-    task = get_task_or_raise(task_state, data.task_id)
-    recommendation = HandoffEngine().recommend(
-        task=task,
-        task_state=task_state,
-        from_agent=data.from_agent,
-        to_agent=data.to_agent,
-        events=[],
-        metrics=metrics,
-    )
-    assignment = recommendation["assignment"]
+def _append_handoff_events(
+    context: BrainContext,
+    *,
+    bound_session_id: int,
+    data: _HandoffTaskExtendedInput,
+    task: dict[str, Any],
+    assignment: dict[str, Any],
+    resolved_to: str,
+    handoff_extras: dict[str, Any],
+) -> tuple[Any, Any, Any]:
+    handoff_payload = {
+        "task_id": data.task_id,
+        "from_agent": data.from_agent,
+        "to_agent": resolved_to,
+        "reason": data.reason,
+        "assignment": assignment,
+        **handoff_extras,
+    }
     with atomic_write(context) as db:
         handoff_event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
             type=EventType.HANDOFF_CREATED.value,
             source="allbrain",
-            payload={
-                "task_id": data.task_id,
-                "from_agent": data.from_agent,
-                "to_agent": recommendation["to_agent"],
-                "reason": data.reason,
-                "assignment": recommendation["assignment"],
-            },
+            payload=handoff_payload,
             task_hint=task.get("goal"),
             _session=db,
         )
@@ -276,6 +402,53 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             session_id=bound_session_id,
             _session=db,
         )
+    return handoff_event, assigned_event, decision_event
+
+
+@handle_tool_errors
+def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    data = _HandoffTaskExtendedInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    project = context.repository.get_project_by_path(context.project_path)
+    if project is None or project.id is None:
+        raise UserInputError("project does not exist")
+    task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
+    task = get_task_or_raise(task_state, data.task_id)
+    recommendation = _recommend_handoff(
+        context,
+        task=task,
+        task_state=task_state,
+        from_agent=data.from_agent,
+        to_agent=data.to_agent,
+        metrics=metrics,
+    )
+    resolved_to = str(recommendation["to_agent"])
+    handoff_extras = {
+        field: getattr(data, field) for field in _STRUCTURED_HANDOFF_FIELDS if getattr(data, field) is not None
+    }
+    handoff_event, assigned_event, decision_event = _append_handoff_events(
+        context,
+        bound_session_id=bound_session_id,
+        data=data,
+        task=task,
+        assignment=recommendation["assignment"],
+        resolved_to=resolved_to,
+        handoff_extras=handoff_extras,
+    )
+    queue_meta: dict[str, Any] = {
+        "handoff_from": data.from_agent,
+        "handoff_to": resolved_to,
+        "handoff_event_id": handoff_event.id,
+        **({"handoff_reason": data.reason} if data.reason is not None else {}),
+        **handoff_extras,
+    }
+    queue_item = QueueCoordinator(context).reassign_task_queue_item(
+        task_id=data.task_id,
+        to_agent=resolved_to,
+        goal=task.get("goal"),
+        metadata_update=queue_meta,
+        enqueue_if_missing=True,
+    )
     maybe_auto_snapshot(context, project_path=context.project_path)
     return ToolResult(
         ok=True,
@@ -284,6 +457,7 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             "assigned_event": event_to_read(assigned_event).model_dump(mode="json"),
             "decision_event": event_to_read(decision_event).model_dump(mode="json"),
             "handoff": recommendation,
+            "queue": queue_item,
         },
     )
 
@@ -386,7 +560,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             related_files: Optional related file paths.
             priority: 1-5 importance (default 3).
             task_id: Optional explicit ID; else UUIDv7.
-            agent_id: Target agent when enqueue=true (default: current agent).
+            agent_id: Target agent when enqueue=true, or "any" for shared-pool queueing.
             enqueue: If true, queue for claim_task/complete_task (default false).
         """
         result = create_task_impl(
@@ -530,23 +704,11 @@ def register_tools(mcp, context: BrainContext) -> None:
     ) -> dict[str, Any]:
         """Soft-delete a task by marking it as deleted in the event log.
 
-        The task remains in the event log for auditability and replay, but is
-        excluded from open_task_ids and agent scheduling. If you need to
-        recover a deleted task, replay the event log without the TASK_DELETED
-        event.
-
-        This is different from `change_task_priority` to 1 (lowest), which
-        only deprioritizes. Delete permanently removes from active scheduling.
-
-        Side effects: Creates a TASK_DELETED event in the event log. The task
-        is excluded from agent_queue and open_task_ids during replay.
+        Excluded from open_task_ids and agent scheduling while staying in history.
 
         Args:
             task_id: ID of the task to soft-delete.
             reason: Optional explanation of why the task is being deleted.
-
-        Returns:
-            The created TASK_DELETED event as a JSON-serializable dict.
         """
         result = delete_task_impl(
             context,
@@ -562,27 +724,25 @@ def register_tools(mcp, context: BrainContext) -> None:
         to_agent: str | None = None,
         reason: str | None = None,
         limit: int = 5000,
+        modified_files: list[str] | None = None,
+        commit_sha: str | None = None,
+        verification_commands: list[str] | None = None,
+        open_questions: list[str] | None = None,
+        invariants: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Hand off a task from one agent to another with optional auto-selection.
-
-        Use this when an agent cannot complete a task or when workload rebalancing
-        is needed. Creates both a HANDOFF_CREATED event and a new TASK_ASSIGNED event.
-
-        Side effects: Appends HANDOFF_CREATED and TASK_ASSIGNED events to the event log.
-        Useful for debugging agent transitions and workload distribution.
+        """Hand off a task from one agent to another and reassign its queue item.
 
         Args:
             task_id: ID of the task to hand off.
-            from_agent: Current agent handling the task (e.g., "codex", "claude").
-            to_agent: Target agent to hand off to. If None, auto-selects the best-fit
-                agent using the same algorithm as `assign_task`.
-            reason: Optional reason for the handoff (e.g., "incomplete context",
-                "specialized knowledge needed").
+            from_agent: Current agent handling the task.
+            to_agent: Target agent (None auto-selects an active project peer or best fit).
+            reason: Optional reason for the handoff.
             limit: Replay batch size for state building (default 5000).
-
-        Returns:
-            Handoff recommendation with assignment details, including the created
-            HANDOFF_CREATED event, TASK_ASSIGNED event, and decision event.
+            modified_files: Optional files modified before handoff.
+            commit_sha: Optional commit SHA for handoff state.
+            verification_commands: Optional commands to verify the work.
+            open_questions: Optional unresolved questions for the next agent.
+            invariants: Optional invariants the next agent must preserve.
         """
         result = handoff_task_impl(
             context,
@@ -591,6 +751,11 @@ def register_tools(mcp, context: BrainContext) -> None:
             to_agent=to_agent,
             reason=reason,
             limit=limit,
+            modified_files=modified_files,
+            commit_sha=commit_sha,
+            verification_commands=verification_commands,
+            open_questions=open_questions,
+            invariants=invariants,
         )
         return result.model_dump(mode="json")
 
@@ -598,17 +763,10 @@ def register_tools(mcp, context: BrainContext) -> None:
     def get_task_graph(limit: int = 5000) -> dict[str, Any]:
         """Build and return the full task dependency graph.
 
-        Use this to visualize and analyze task dependencies, detect cycles, and understand
-        the current state of work items in the project. Returns the raw task graph
-        structure with agent assignments and state.
-
-        For execution flow traces with state transitions, use `get_workflow_graph` instead.
+        For execution flow traces with state transitions, use `workflow_info(view="graph")` instead.
 
         Args:
             limit: Replay batch size when building the graph (default 5000).
-
-        Returns:
-            Task state view, task graph structure, and agent state as JSON.
         """
         result = get_task_graph_impl(context, limit=limit)
         return result.model_dump(mode="json")

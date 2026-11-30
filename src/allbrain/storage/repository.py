@@ -1,25 +1,29 @@
 """Central repository for event-sourced project state.
 
 ``BrainRepository`` is a thin facade over :class:`ProjectRepository`,
-:class:`SessionRepository`, and :class:`EventRepository`.  Every historical
-method name and signature is preserved so existing callers keep working;
-domain-specific accessors are additionally exposed via ``.projects``,
-``.sessions``, and ``.events`` for new code.
+:class:`SessionRepository`, :class:`EventRepository`, :class:`MemoryRepository`,
+and :class:`CollabRepository`.  Every historical method name and signature is
+preserved so existing callers keep working; domain-specific accessors are
+additionally exposed via ``.projects``, ``.sessions``, ``.events``,
+``.memories``, and ``.collab`` for new code.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.engine import Engine
 from sqlmodel import Session as DbSession
 
 from allbrain.models.entities import Event, Project, Session
 from allbrain.models.schemas import EventRead
+from allbrain.storage.batch_receipt_repository import BatchReceiptRepository
+from allbrain.storage.collab_repository import CollabRepository
 from allbrain.storage.event_read import event_to_read
 from allbrain.storage.event_repository import EventRepository
+from allbrain.storage.memory_repository import MemoryRepository
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
 
@@ -27,11 +31,12 @@ __all__ = ["BrainRepository", "Event", "Session", "event_to_read"]
 
 
 class BrainRepository:
-    """Facade over project/session/event repositories.
+    """Facade over project/session/event/memory/collab repositories.
 
-    Manages projects, sessions, and events using SQLAlchemy/SQLModel.
-    Provides event append, list, and replay operations with automatic
-    payload versioning and security redaction.
+    Manages projects, sessions, events, structured memories, and multi-agent
+    collaboration primitives using SQLAlchemy/SQLModel. Provides event append,
+    list, and replay operations with automatic payload versioning and security
+    redaction.
     """
 
     def __init__(self, engine: Engine, *, owns_engine: bool = True):
@@ -45,6 +50,14 @@ class BrainRepository:
             projects=self.projects,
             sessions=self.sessions,
         )
+        self.batch_receipts = BatchReceiptRepository(engine, owns_engine=False)
+        self.memories = MemoryRepository(engine, owns_engine=False, projects=self.projects)
+        self.collab = CollabRepository(
+            engine,
+            owns_engine=False,
+            projects=self.projects,
+            events=self.events,
+        )
 
     def close(self) -> None:
         if self.owns_engine:
@@ -57,6 +70,9 @@ class BrainRepository:
 
     def get_project_by_path(self, project_path: str | Path | None) -> Project | None:
         return self.projects.get_project_by_path(project_path)
+
+    def list_project_paths(self) -> list[str]:
+        return self.projects.list_project_paths()
 
     def count_snapshots(self, *, project_path: str | Path | None) -> int:
         return self.projects.count_snapshots(project_path=project_path)
@@ -181,6 +197,10 @@ class BrainRepository:
         session_id: int | None = None,
         agent_id: str | None = None,
         type: str | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
         branch: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -191,10 +211,42 @@ class BrainRepository:
             session_id=session_id,
             agent_id=agent_id,
             type=type,
+            types=types,
+            exclude_types=exclude_types,
+            file_path=file_path,
+            text_query=text_query,
             branch=branch,
             since=since,
             until=until,
             limit=limit,
+        )
+
+    def get_promoted_event_ids(self, *, project_path: str | Path | None) -> set[str]:
+        return self.events.get_promoted_event_ids(project_path=project_path)
+
+    def list_visible_events(
+        self,
+        *,
+        project_path: str | Path | None,
+        since: datetime | None = None,
+        since_position: int | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
+        limit: int = 50,
+        exclude_unsafe_summaries: bool = False,
+    ) -> list[EventRead]:
+        return self.events.list_visible_events(
+            project_path=project_path,
+            since=since,
+            since_position=since_position,
+            types=types,
+            exclude_types=exclude_types,
+            file_path=file_path,
+            text_query=text_query,
+            limit=limit,
+            exclude_unsafe_summaries=exclude_unsafe_summaries,
         )
 
     def list_events_paginated(
@@ -204,22 +256,32 @@ class BrainRepository:
         session_id: int | None = None,
         agent_id: str | None = None,
         type: str | None = None,
+        types: list[str] | set[str] | None = None,
+        exclude_types: list[str] | set[str] | None = None,
+        file_path: str | None = None,
+        text_query: str | None = None,
         branch: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        order: Literal["asc", "desc"] = "asc",
     ) -> tuple[list[EventRead], bool]:
         return self.events.list_events_paginated(
             project_path=project_path,
             session_id=session_id,
             agent_id=agent_id,
             type=type,
+            types=types,
+            exclude_types=exclude_types,
+            file_path=file_path,
+            text_query=text_query,
             branch=branch,
             since=since,
             until=until,
             cursor=cursor,
             limit=limit,
+            order=order,
         )
 
     def summarize_events(
@@ -266,6 +328,9 @@ class BrainRepository:
 
     def get_event(self, event_id: str) -> EventRead | None:
         return self.events.get_event(event_id)
+
+    def get_events(self, *, project_path: str | Path | None, event_ids: list[str]) -> list[EventRead]:
+        return self.events.get_events(project_path=project_path, event_ids=event_ids)
 
     def list_events_by_agents(
         self, *, project_path: str | Path | None, limit: int = 5000

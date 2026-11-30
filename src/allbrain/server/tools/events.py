@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+from collections.abc import Iterator
+from itertools import chain
 from typing import Any
 
+from pydantic import ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+
+from allbrain.models.batch_receipt import BatchReceiptRecord
 from allbrain.models.schemas import (
+    BaseInputModel,
     ListEventsInput,
     ListEventsPage,
     ListEventsSummary,
     SaveEventInput,
     ToolResult,
+    UserInputError,
 )
 from allbrain.security.quarantine import (
     mark_quarantined,
     scan_prompt_injection,
 )
 from allbrain.security.rate_limit import check_tool_rate
+from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -24,10 +35,301 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_write_session
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
+
+_MAX_KEYED_RETRIES = 3
+
+
+class SaveEventsInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    events: list[dict[str, Any]] = Field(min_length=1, max_length=100)
+    # Optional typed, bounded, opaque idempotency key at batch level. When
+    # provided, the same project + agent + key + identical ordered request is
+    # written exactly once; the same key with a different request conflicts.
+    batch_key: str | None = Field(default=None, max_length=255)
+
+    @field_validator("batch_key")
+    @classmethod
+    def _validate_batch_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("batch_key must be non-empty when provided")
+        return value
+
+
+class ReviewQuarantinedInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    limit: int = Field(default=50, ge=1, le=100)
+
+
+class PromoteEventInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    event_id: str = Field(min_length=1, max_length=255)
+
+
+class GetEventInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    event_id: str = Field(min_length=1, max_length=255)
+
+
+_AUDIT_EVENT_TYPES: frozenset[str] = frozenset({"tool_call", "tool_call_outcome"})
+
+
+def _effective_exclude_types(data: ListEventsInput) -> set[str] | None:
+    excluded: set[str] = set(data.exclude_types or ())
+    if not data.include_audit:
+        excluded.update(_AUDIT_EVENT_TYPES)
+    return excluded or None
+
+
+def _needs_filtered_summary(data: ListEventsInput, promoted_ids: set[str] | None) -> bool:
+    return (
+        (not data.include_quarantined and promoted_ids is not None)
+        or data.types is not None
+        or data.exclude_types is not None
+        or not data.include_audit
+        or data.file_path is not None
+        or data.text_query is not None
+    )
+
+
+def _filter_visible_page(events: list[Any], *, include_quarantined: bool, promoted_ids: set[str] | None) -> list[Any]:
+    if include_quarantined or promoted_ids is None:
+        return events
+    return [e for e in events if not e.quarantined or e.id in promoted_ids]
+
+
+def _validate_batch_size(kwargs: dict[str, Any]) -> None:
+    lower_bound = 0
+    pending: list[Iterator[Any]] = [iter((kwargs,))]
+    while pending:
+        value = next(pending[-1], pending)
+        if value is pending:
+            pending.pop()
+            continue
+        lower_bound += 1 + (len(value) if isinstance(value, str) else 0)
+        if lower_bound > 1_000_000:
+            raise UserInputError("Batch exceeds maximum size of 1000000 bytes")
+        if isinstance(value, dict):
+            pending.append(iter(chain(value.keys(), value.values())))
+        elif isinstance(value, (list, tuple)):
+            pending.append(iter(value))
+    encoded_bytes = 0
+    for chunk in json.JSONEncoder(ensure_ascii=False).iterencode(kwargs):
+        encoded_bytes += len(chunk.encode("utf-8"))
+        if encoded_bytes > 1_000_000:
+            raise UserInputError("Batch exceeds maximum size of 1000000 bytes")
+
+
+def _scan_raw_batch_quarantine(raw_events: Any) -> set[int]:
+    if not isinstance(raw_events, list):
+        return set()
+    return {
+        idx
+        for idx, raw in enumerate(raw_events)
+        if isinstance(raw, dict) and scan_prompt_injection(raw.get("payload", {}))
+    }
+
+
+def _prepare_batch_events(
+    context: BrainContext,
+    events_list: list[dict[str, Any]],
+    quarantined_indices: set[int],
+) -> list[tuple[SaveEventInput, int]]:
+    prepared: list[tuple[SaveEventInput, int]] = []
+    for idx, raw in enumerate(events_list):
+        candidate = dict(raw)
+        payload = candidate.get("payload", {})
+        if isinstance(payload, dict) and (idx in quarantined_indices or scan_prompt_injection(payload)):
+            candidate["payload"] = mark_quarantined(payload)
+        data = SaveEventInput.model_validate(candidate)
+        if data.type == "knowledge_relation_asserted":
+            from allbrain.events.relations import KnowledgeRelation
+
+            KnowledgeRelation.model_validate(data.payload)
+        elif data.type == "knowledge_relation_retracted":
+            from allbrain.events.relations import KnowledgeRelationRetraction
+
+            KnowledgeRelationRetraction.model_validate(data.payload)
+        prepared.append((data, bind_session_id(context, data.session_id)))
+    return prepared
+
+
+@handle_tool_errors
+def save_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    check_tool_rate("save_events")
+    sized = kwargs
+    if kwargs.get("batch_key") is None:
+        sized = {key: value for key, value in kwargs.items() if key != "batch_key"}
+    _validate_batch_size(sized)
+    quarantined_indices = _scan_raw_batch_quarantine(kwargs.get("events"))
+    request = SaveEventsInput.model_validate(kwargs)
+    if request.batch_key is not None:
+        return _save_events_keyed(context, request, quarantined_indices)
+    return _save_events_legacy(context, request, quarantined_indices)
+
+
+def _canonical_request_hash(prepared: list[tuple[SaveEventInput, int]]) -> str:
+    """Canonical SHA-256 over the ordered, validated batch request.
+
+    The hash is taken over the prepared items: after default normalization
+    (an omitted ``source`` equals ``source="agent"``) and after quarantine
+    marking, so retries that normalize to the same stored outcome match
+    while requests whose quarantine outcome differs conflict. ``session_id``
+    is excluded: a retry may resurface from a different session of the same
+    agent while the ordered event contents remain the authority.
+    """
+    canonical = [
+        {key: value for key, value in data.model_dump(mode="json").items() if key != "session_id"}
+        for data, _session_id in prepared
+    ]
+    blob = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]) -> ToolResult:
+    """Non-idempotent batch write: legacy semantics, envelope preserved."""
+    prepared = _prepare_batch_events(context, request.events, quarantined_indices)
+    with open_write_session(context.repository.engine) as db:
+        saved = []
+        for data, session_id in prepared:
+            fields = data.model_dump()
+            fields["session_id"] = session_id
+            event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
+            saved.append(event_to_read(event).model_dump(mode="json"))
+        audit_tool_call(
+            context,
+            tool_name="save_events",
+            tool_args={"count": len(saved)},
+            session_id=bind_session_id(context, None),
+            _session=db,
+            transactional=True,
+        )
+        db.commit()
+    context.invalidate_promoted_ids_cache()
+    result_data: dict[str, Any] = {"events": saved, "count": len(saved)}
+    try:
+        maybe_auto_snapshot(context, project_path=context.project_path)
+    except Exception:
+        logger.warning("Auto snapshot failed after committed batch", exc_info=True)
+        result_data["warnings"] = ["auto_snapshot_failed"]
+    return ToolResult(ok=True, data=result_data)
+
+
+def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]) -> ToolResult:
+    """Idempotent keyed batch write.
+
+    Claims a receipt row for ``(project, agent, batch_key)`` inside the write
+    transaction before any event is written; the unique constraint decides
+    which concurrent writer wins. The claim starts in the ``claimed``
+    status and is finalized to ``completed`` with the produced event IDs in
+    the same transaction. Same key plus the same canonical ordered request
+    replays the original event IDs without duplicate writes; a receipt that
+    is not completed, or does not record the complete original batch, never
+    replays partially. Same key plus a different request conflicts with no
+    writes. A failed batch rolls the receipt back, so the key is never
+    poisoned.
+    """
+    batch_key = request.batch_key
+    assert batch_key is not None
+    agent_id = context.agent_name
+    prepared = _prepare_batch_events(context, request.events, quarantined_indices)
+    request_hash = _canonical_request_hash(prepared)
+    saved: list[dict[str, Any]] | None = None
+    for attempt in range(_MAX_KEYED_RETRIES):
+        try:
+            with open_write_session(context.repository.engine) as db:
+                project = context.repository.projects.get_or_create_project(db, context.project_path)
+                project_id = project.id
+                if project_id is None:
+                    raise RuntimeError(f"project id was not assigned for {context.project_path!r}")
+                receipt = context.repository.batch_receipts.get_by_key(
+                    db, project_id=project_id, agent_id=agent_id, batch_key=batch_key
+                )
+                if receipt is not None:
+                    if receipt.request_hash == request_hash:
+                        return _replay_stored_batch(context, receipt, expected_count=len(prepared))
+                    raise UserInputError(f"Batch key {batch_key!r} is already bound to a different request")
+                receipt = context.repository.batch_receipts.insert_receipt(
+                    db,
+                    project_id=project_id,
+                    agent_id=agent_id,
+                    batch_key=batch_key,
+                    request_hash=request_hash,
+                )
+                saved = []
+                for data, session_id in prepared:
+                    fields = data.model_dump()
+                    fields["session_id"] = session_id
+                    event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
+                    saved.append(event_to_read(event).model_dump(mode="json"))
+                context.repository.batch_receipts.finalize_receipt(
+                    db, receipt, event_ids=[event["id"] for event in saved]
+                )
+                audit_tool_call(
+                    context,
+                    tool_name="save_events",
+                    tool_args={"count": len(saved), "batch_key": batch_key},
+                    session_id=bind_session_id(context, None),
+                    _session=db,
+                    transactional=True,
+                )
+                db.commit()
+        except IntegrityError:
+            if attempt + 1 >= _MAX_KEYED_RETRIES:
+                raise
+            continue
+        break
+    if saved is None:
+        raise RuntimeError("keyed batch write did not complete")
+    context.invalidate_promoted_ids_cache()
+    result_data: dict[str, Any] = {"events": saved, "count": len(saved), "batch_key": batch_key}
+    try:
+        maybe_auto_snapshot(context, project_path=context.project_path)
+    except Exception:
+        logger.warning("Auto snapshot failed after committed batch", exc_info=True)
+        result_data["warnings"] = ["auto_snapshot_failed"]
+    return ToolResult(ok=True, data=result_data)
+
+
+def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int) -> ToolResult:
+    """Return the original events of a completed receipt without writing.
+
+    Replay is all-or-nothing: the receipt must be completed, must record
+    exactly the expected number of original event IDs, and every recorded
+    ID must still resolve in order. Anything less is an explicit error,
+    never a partial ok.
+    """
+    batch_key = receipt.batch_key
+    if receipt.status != "completed":
+        raise UserInputError(f"Batch key {batch_key!r} is claimed but not completed")
+    event_ids = _loads_json(receipt.event_ids_json) if receipt.event_ids_json else None
+    if (
+        not isinstance(event_ids, list)
+        or len(event_ids) != expected_count
+        or not all(isinstance(event_id, str) and event_id for event_id in event_ids)
+    ):
+        raise UserInputError(f"Batch key {batch_key!r} does not record a complete batch")
+    stored = context.repository.get_events(project_path=context.project_path, event_ids=event_ids)
+    if [event.id for event in stored] != event_ids:
+        raise UserInputError(f"Batch key {batch_key!r} original events are no longer available")
+    return ToolResult(
+        ok=True,
+        data={
+            "events": [event.model_dump(mode="json") for event in stored],
+            "count": len(stored),
+            "batch_key": batch_key,
+        },
+    )
 
 
 @handle_tool_errors
@@ -60,6 +362,14 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         kwargs["payload"] = mark_quarantined(raw_payload)
 
     data = SaveEventInput.model_validate(kwargs)
+    if data.type == "knowledge_relation_asserted":
+        from allbrain.events.relations import KnowledgeRelation
+
+        KnowledgeRelation.model_validate(data.payload)
+    elif data.type == "knowledge_relation_retracted":
+        from allbrain.events.relations import KnowledgeRelationRetraction
+
+        KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
 
     with open_write_session(context.repository.engine) as db:
@@ -98,71 +408,59 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """List events from project history with optional filtering.
 
-    Supports filtering by session_id, type, agent_id, branch, since, until,
-    and limit. Cursor pagination (``cursor``) and aggregate summary mode
-    (``summary``) keep large result sets within client payload limits.
-    Rate limited to prevent abuse.
-
-    Returns:
-        ToolResult whose data is a ListEventsPage. The default window (no
-        cursor) is also served through the paginated path and is truncated
-        (``truncated=True`` + ``next_cursor``) when it exceeds the requested
-        limit, so very large windows never overflow the client. When
-        ``summary`` is true the data is a ListEventsSummary instead.
+    Supports filtering by session_id, type/types/exclude_types, include_audit,
+    file_path, text_query, agent_id, branch, since, until, and limit.
+    Returns a ListEventsPage (or ListEventsSummary when ``summary`` is true).
     """
     check_tool_rate("list_events")
     data = ListEventsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
 
-    # §1 Security: when include_quarantined=False (default), we need to
-    # know which events have been promoted so we can still show them.
-    # Use the BrainContext cache to avoid re-fetching quarantine_lifted
-    # events on every list_events call.
-    promoted_ids: set[str] | None = context.get_or_compute_promoted_ids()
-    if not data.include_quarantined and promoted_ids is None:
-        all_raw = context.repository.list_events(
-            project_path=context.project_path,
-            type="quarantine_lifted",
-            limit=10000,
-        )
-        promoted_ids = {e.caused_by for e in all_raw if e.caused_by}
-        context.set_promoted_ids(promoted_ids)
+    promoted_ids = (
+        context.repository.get_promoted_event_ids(project_path=context.project_path)
+        if not data.include_quarantined
+        else None
+    )
+    exclude_types = _effective_exclude_types(data)
 
     if data.summary:
-        if not data.include_quarantined and promoted_ids is not None:
-            # Security: when quarantined events should be excluded, fetch a
-            # full event list, filter by promoted_ids, then derive summary
-            # counts client-side so quarantined-and-not-promoted events never
-            # inflate the aggregates. This is slower but preserves the
-            # memory-poisoning defense on the summary path.
+        if _needs_filtered_summary(data, promoted_ids):
+            # Preserve quarantine filtering and extended SQL filters on summaries.
             all_events = context.repository.list_events_paginated(
                 project_path=context.project_path,
                 session_id=data.session_id,
                 agent_id=data.agent_id,
                 type=data.type,
+                types=data.types,
+                exclude_types=exclude_types,
+                file_path=data.file_path,
+                text_query=data.text_query,
                 branch=data.branch,
                 since=data.since,
                 until=data.until,
                 cursor=None,
                 limit=50000,
             )[0]
-            visible = [e for e in all_events if not e.quarantined or e.id in promoted_ids]
+            visible = _filter_visible_page(
+                all_events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids
+            )
             _total = len(visible)
             _by_type: dict[str, int] = {}
             _by_agent: dict[str, int] = {}
+            _by_date: dict[str, int] = {}
             for e in visible:
                 _by_type[e.type] = _by_type.get(e.type, 0) + 1
                 agent = e.agent_id or "unknown"
                 _by_agent[agent] = _by_agent.get(agent, 0) + 1
-            _first = visible[0].created_at if visible else None
-            _last = visible[-1].created_at if visible else None
+                day = e.created_at.date().isoformat()
+                _by_date[day] = _by_date.get(day, 0) + 1
             summary = {
                 "total": _total,
                 "by_type": _by_type,
                 "by_agent": _by_agent,
-                "by_date": {},
-                "first_event_at": _first,
-                "last_event_at": _last,
+                "by_date": _by_date,
+                "first_event_at": visible[0].created_at if visible else None,
+                "last_event_at": visible[-1].created_at if visible else None,
             }
         else:
             summary = context.repository.summarize_events(
@@ -181,15 +479,19 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             session_id=data.session_id,
             agent_id=data.agent_id,
             type=data.type,
+            types=data.types,
+            exclude_types=exclude_types,
+            file_path=data.file_path,
+            text_query=data.text_query,
             branch=data.branch,
             since=data.since,
             until=data.until,
-            cursor=data.cursor,  # None for the backward-compatible default path
+            cursor=data.cursor,
             limit=data.limit,
+            order=data.order,
         )
-        if not data.include_quarantined and promoted_ids is not None:
-            events = [e for e in events if not e.quarantined or e.id in promoted_ids]
         next_cursor = events[-1].id if (has_more and events) else None
+        events = _filter_visible_page(events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids)
         page = ListEventsPage(
             events=events,
             next_cursor=next_cursor,
@@ -203,6 +505,99 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_name="list_events",
         tool_args=data.model_dump(mode="json"),
         session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=result_data)
+
+
+@handle_tool_errors
+def get_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    """Fetch a single visible event by ID within the bound project."""
+    check_tool_rate("list_events")
+    data = GetEventInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    project = context.repository.get_project_by_path(context.project_path)
+    event = context.repository.get_event(data.event_id)
+    if project is None or event is None or event.project_id != project.id:
+        return ToolResult(ok=False, error=f"Event {data.event_id} not found", error_code="not_found")
+    if event.quarantined and event.id not in context.repository.get_promoted_event_ids(
+        project_path=context.project_path
+    ):
+        return ToolResult(ok=False, error=f"Event {data.event_id} not found", error_code="not_found")
+    event_data = event.model_dump(mode="json")
+    event_data["payload"] = sanitize_payload(event.payload)
+    audit_tool_call(
+        context,
+        tool_name="get_event",
+        tool_args={"event_id": data.event_id},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=event_data)
+
+
+@handle_tool_errors
+def review_quarantined_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    """List quarantined events for security review with bounded limit."""
+    check_tool_rate("list_events")
+    data = ReviewQuarantinedInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    events = context.repository.list_events(
+        project_path=context.project_path,
+        limit=data.limit * 5,
+    )
+    promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
+    quarantined = [e for e in events if getattr(e, "quarantined", False)]
+    for e in quarantined:
+        e.quarantined = e.id not in promoted_ids
+    audit_tool_call(
+        context,
+        tool_name="review_quarantined",
+        tool_args={"limit": data.limit},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=[e.model_dump(mode="json") for e in quarantined[: data.limit]])
+
+
+@handle_tool_errors
+def promote_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    """Promote a project-scoped quarantined event by appending quarantine_lifted."""
+    check_tool_rate("save_event")
+    data = PromoteEventInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    project = context.repository.get_project_by_path(context.project_path)
+    target = context.repository.get_event(data.event_id)
+    if project is None or target is None or target.project_id != project.id:
+        return ToolResult(ok=False, error=f"Event {data.event_id} not found")
+    if target.agent_id == context.agent_name:
+        return ToolResult(ok=False, error=f"Event {data.event_id} not found")
+    from allbrain.events.schemas import EventType
+
+    with open_write_session(context.repository.engine) as db:
+        event = context.repository.append_event(
+            project_path=context.project_path,
+            session_id=bound_session_id,
+            type=EventType.QUARANTINE_LIFTED.value,
+            source="security_review",
+            payload={"promoted_event_id": data.event_id, "reason": "manual_promotion"},
+            caused_by=data.event_id,
+            importance=5,
+            _session=db,
+        )
+        audit_tool_call(
+            context,
+            tool_name="promote_event",
+            tool_args={"event_id": data.event_id},
+            session_id=bound_session_id,
+            _session=db,
+        )
+        db.commit()
+        context.invalidate_promoted_ids_cache()
+        result_data = event_to_read(event).model_dump(mode="json")
+    logger.warning(
+        "security_event",
+        extra={
+            "event": "quarantine_lifted",
+            "promoted_event_id": data.event_id,
+        },
     )
     return ToolResult(ok=True, data=result_data)
 
@@ -267,6 +662,11 @@ def _register_list_events(mcp, context: BrainContext) -> None:
     def list_events(
         session_id: int | None = None,
         type: str | None = None,
+        types: list[str] | None = None,
+        exclude_types: list[str] | None = None,
+        include_audit: bool = True,
+        file_path: str | None = None,
+        text_query: str | None = None,
         agent_id: str | None = None,
         branch: str | None = None,
         since: str | None = None,
@@ -275,6 +675,7 @@ def _register_list_events(mcp, context: BrainContext) -> None:
         cursor: str | None = None,
         summary: bool = False,
         include_quarantined: bool = False,
+        order: str = "asc",
     ) -> dict[str, Any]:
         """Query and filter recorded events from the append-only event log.
 
@@ -289,11 +690,16 @@ def _register_list_events(mcp, context: BrainContext) -> None:
                 debugging and isolation).
             type: Optional event type filter in snake_case (e.g., "task_created",
                 "task_assigned", "tool_call"). SCREAMING_SNAKE aliases accepted.
+            types: Optional list of event types to include (SQL IN filter).
+            exclude_types: Optional list of event types to exclude (SQL NOT IN).
+            include_audit: When false, exclude tool_call/tool_call_outcome audit events.
+            file_path: Optional file path or directory prefix filter.
+            text_query: Optional case-insensitive text substring filter across payload/hints.
             agent_id: Optional agent id filter (same length rules as save_event).
             branch: Optional branch name filter.
             since: Optional ISO-8601 lower bound on event created_at (inclusive).
             until: Optional ISO-8601 upper bound on event created_at (inclusive).
-            limit: Maximum number of events to return (default 50, maximum 500).
+            limit: Maximum number of events to return (default 50, max 1000).
             cursor: Optional pagination cursor (from previous next_cursor).
             summary: When true, return aggregate counts instead of event records.
             include_quarantined: When true, include events flagged as
@@ -309,6 +715,11 @@ def _register_list_events(mcp, context: BrainContext) -> None:
             context,
             session_id=session_id,
             type=type,
+            types=types,
+            exclude_types=exclude_types,
+            include_audit=include_audit,
+            file_path=file_path,
+            text_query=text_query,
             agent_id=agent_id,
             branch=branch,
             since=since,
@@ -317,8 +728,19 @@ def _register_list_events(mcp, context: BrainContext) -> None:
             cursor=cursor,
             summary=summary,
             include_quarantined=include_quarantined,
+            order=order,
         )
         return result.model_dump(mode="json")
+
+
+def _register_get_event(mcp, context: BrainContext) -> None:
+    @mcp.tool
+    def get_event(event_id: str) -> dict[str, Any]:
+        """Fetch a single visible event by ID within the current project.
+
+        Enforces project ownership and quarantine visibility checks.
+        """
+        return get_event_impl(context, event_id=event_id).model_dump(mode="json")
 
 
 def _register_review_quarantined(mcp, context: BrainContext) -> None:
@@ -336,33 +758,12 @@ def _register_review_quarantined(mcp, context: BrainContext) -> None:
         Side effects: Read-only operation.
 
         Args:
-            limit: Maximum number of quarantined events to return (default 50).
+            limit: Maximum number of quarantined events to return (default 50, max 100).
 
         Returns:
             A list of quarantined event records with their quarantine status.
         """
-        check_tool_rate("list_events")
-        bound_session_id = bind_session_id(context, None)
-        events = context.repository.list_events(
-            project_path=context.project_path,
-            limit=limit * 5,
-        )
-        promoted_events = context.repository.list_events(
-            project_path=context.project_path,
-            type="quarantine_lifted",
-            limit=10000,
-        )
-        promoted_ids = {e.caused_by for e in promoted_events if e.caused_by}
-        quarantined = [e for e in events if getattr(e, "quarantined", False)]
-        for e in quarantined:
-            e.quarantined = e.id not in promoted_ids
-        audit_tool_call(
-            context,
-            tool_name="review_quarantined",
-            tool_args={"limit": limit},
-            session_id=bound_session_id,
-        )
-        return {"ok": True, "data": [e.model_dump(mode="json") for e in quarantined[:limit]]}
+        return review_quarantined_impl(context, limit=limit).model_dump(mode="json")
 
 
 def _register_promote_event(mcp, context: BrainContext) -> None:
@@ -386,43 +787,30 @@ def _register_promote_event(mcp, context: BrainContext) -> None:
         Returns:
             The created quarantine_lifted event record.
         """
-        check_tool_rate("save_event")
-        bound_session_id = bind_session_id(context, None)
-        from allbrain.events.schemas import EventType
-
-        with open_write_session(context.repository.engine) as db:
-            event = context.repository.append_event(
-                project_path=context.project_path,
-                session_id=bound_session_id,
-                type=EventType.QUARANTINE_LIFTED.value,
-                source="security_review",
-                payload={"promoted_event_id": event_id, "reason": "manual_promotion"},
-                caused_by=event_id,
-                importance=5,
-                _session=db,
-            )
-            audit_tool_call(
-                context,
-                tool_name="promote_event",
-                tool_args={"event_id": event_id},
-                session_id=bound_session_id,
-                _session=db,
-            )
-            db.commit()
-            context.invalidate_promoted_ids_cache()
-            result_data = event_to_read(event).model_dump(mode="json")
-        logger.warning(
-            "security_event",
-            extra={
-                "event": "quarantine_lifted",
-                "promoted_event_id": event_id,
-            },
-        )
-        return {"ok": True, "data": result_data}
+        return promote_event_impl(context, event_id=event_id).model_dump(mode="json")
 
 
 def register_tools(mcp, context: BrainContext) -> None:
+    @mcp.tool
+    def save_events(events: list[dict[str, Any]], batch_key: str | None = None) -> dict[str, Any]:
+        """Atomically append 1–100 events, at most 1 MB total, with save_event validation.
+
+        Invalid input or a storage failure rolls back the complete batch.
+        Returns events in input order. Each item accepts save_event fields.
+
+        ``batch_key`` is an optional, typed, bounded, opaque idempotency key at
+        batch level. When provided, the same project plus the same trusted
+        agent (server context) plus the same key plus the same canonical
+        ordered request is written exactly once: a retry replays the original
+        event IDs and order with no duplicate writes. The same key with a
+        different request is rejected explicitly and writes nothing. Key
+        conflicts never overwrite the original receipt. Omit ``batch_key`` for
+        legacy non-idempotent batches; retries are not idempotent then.
+        """
+        return save_events_impl(context, events=events, batch_key=batch_key).model_dump(mode="json")
+
     _register_save_event(mcp, context)
     _register_list_events(mcp, context)
+    _register_get_event(mcp, context)
     _register_review_quarantined(mcp, context)
     _register_promote_event(mcp, context)
