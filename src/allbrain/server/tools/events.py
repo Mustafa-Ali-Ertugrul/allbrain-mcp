@@ -492,6 +492,12 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         )
         next_cursor = events[-1].id if (has_more and events) else None
         events = _filter_visible_page(events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids)
+        # Defense-in-depth: redact any secrets that may exist in stored
+        # payloads (legacy or otherwise) before emitting the page, mirroring
+        # get_event and the resource layer so list_events cannot leak existing
+        # stored secrets.
+        for event in events:
+            event.payload = sanitize_payload(event.payload)
         page = ListEventsPage(
             events=events,
             next_cursor=next_cursor,
