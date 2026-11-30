@@ -53,8 +53,9 @@ def test_authorized_accepts_bearer_header() -> None:
     assert _authorized(stub) is True
 
 
-def test_authorized_accepts_query_token() -> None:
-    assert _authorized(_HandlerStub("/api/events?token=secret-token")) is True
+def test_authorized_rejects_query_token() -> None:
+    # The query-string token fallback was removed; only Authorization: Bearer is accepted.
+    assert _authorized(_HandlerStub("/api/events?token=secret-token")) is False
 
 
 def test_authorized_rejects_missing_token() -> None:
@@ -210,10 +211,17 @@ def test_api_accepts_bearer_token(live_server: Any) -> None:
     assert json.loads(body)["event_count"] == 1
 
 
-def test_api_accepts_query_token(live_server: Any) -> None:
+def test_api_rejects_query_token(live_server: Any) -> None:
+    # Query-string token fallback removed: ?token= must not authenticate.
     status, _, body = _get(f"{live_server.base_url}/api/events?limit=5&token=test-token")
+    assert status == 401
+    assert json.loads(body)["error"] == "unauthorized"
+
+
+def test_api_accepts_bearer_token_http(live_server: Any) -> None:
+    status, _, body = _get(f"{live_server.base_url}/api/overview", {"Authorization": "Bearer test-token"})
     assert status == 200
-    assert json.loads(body)["count"] == 1
+    assert json.loads(body)["event_count"] == 1
 
 
 def test_health_stays_open(live_server: Any) -> None:
@@ -249,24 +257,36 @@ def test_cors_header_echoed_for_allowed_origin(live_server: Any) -> None:
 
 
 def test_events_rejects_non_integer_limit(live_server: Any) -> None:
-    status, _, body = _get(f"{live_server.base_url}/api/events?limit=abc&token=test-token")
+    status, _, body = _get(
+        f"{live_server.base_url}/api/events?limit=abc",
+        {"Authorization": "Bearer test-token"},
+    )
     assert status == 400
     assert "invalid limit" in json.loads(body)["error"]
 
 
 def test_events_rejects_out_of_range_limit(live_server: Any) -> None:
-    status, _, body = _get(f"{live_server.base_url}/api/events?limit=99999&token=test-token")
+    status, _, body = _get(
+        f"{live_server.base_url}/api/events?limit=99999",
+        {"Authorization": "Bearer test-token"},
+    )
     assert status == 400
     assert "between 1 and" in json.loads(body)["error"]
 
 
 def test_events_rejects_zero_limit(live_server: Any) -> None:
-    status, _, _ = _get(f"{live_server.base_url}/api/events?limit=0&token=test-token")
+    status, _, _ = _get(
+        f"{live_server.base_url}/api/events?limit=0",
+        {"Authorization": "Bearer test-token"},
+    )
     assert status == 400
 
 
 def test_api_unknown_path_is_404(live_server: Any) -> None:
-    status, _, _ = _get(f"{live_server.base_url}/api/nope?token=test-token")
+    status, _, _ = _get(
+        f"{live_server.base_url}/api/nope",
+        {"Authorization": "Bearer test-token"},
+    )
     assert status == 404
 
 
@@ -277,26 +297,6 @@ def test_html_page_escapes_object_payloads_and_stats() -> None:
     )
     assert "${esc(data.event_count)}" in _HTML_PAGE
     assert "${esc(data.node_count)}" in _HTML_PAGE
-
-
-def test_html_page_strips_url_token_with_replace_state() -> None:
-    assert "params.delete('token')" in _HTML_PAGE
-    assert "history.replaceState(null, '', location.pathname" in _HTML_PAGE
-    assert "sessionStorage.setItem('ab_token'" in _HTML_PAGE
-
-
-def test_log_message_redacts_query_token(capsys: pytest.CaptureFixture[str]) -> None:
-    stub = _HandlerStub("/api/events?token=super-secret-value&limit=10")
-    DashboardHandler.log_message(
-        stub,  # type: ignore[arg-type]
-        '"%s" %s %s',
-        "GET /api/events?token=super-secret-value&limit=10 HTTP/1.1",
-        "200",
-        "-",
-    )
-    captured = capsys.readouterr().err
-    assert "super-secret-value" not in captured
-    assert "token=[REDACTED]&limit=10" in captured
 
 
 def test_cors_options_preflight_for_allowed_and_unlisted_origins(live_server: Any) -> None:

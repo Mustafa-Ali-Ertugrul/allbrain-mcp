@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import text
 
 from allbrain.models.schemas import (
     ListEventsInput,
@@ -12,7 +13,10 @@ from allbrain.models.schemas import (
     ListEventsSummary,
     UserInputError,
 )
+from allbrain.server.tools import events
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+from allbrain.storage._json import dumps as _dumps_json
+from tests._helpers import make_context, make_openai_key
 
 
 def _repo(tmp_path: Path) -> tuple[BrainRepository, Path]:
@@ -158,3 +162,63 @@ def test_page_model_roundtrip(tmp_path: Path) -> None:
     assert dumped["has_more"] is True
     assert dumped["next_cursor"] == events[-1].id
     assert len(dumped["events"]) == 2
+
+
+# --- Redaction consistency: existing stored secrets must not leak ---
+
+
+def _store_event_with_raw_secret(context, secret: str) -> str:
+    """Store an event, then overwrite its stored payload with a raw secret to
+    simulate legacy data that was never sanitized at write time."""
+    repo = context.repository
+    session = context.active_session
+    assert session is not None and session.id is not None
+    ev = repo.append_event(
+        project_path=context.project_path,
+        session_id=session.id,
+        type="task_started",
+        source="agent",
+        payload={"note": "placeholder"},
+        agent_id="agent-a",
+    )
+    payload_json = _dumps_json({"note": secret})
+    with repo.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE event SET payload_json = :p WHERE id = :i"),
+            {"p": payload_json, "i": ev.id},
+        )
+    return ev.id
+
+
+def test_list_events_redacts_existing_stored_secret_on_read(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    secret = make_openai_key()
+    event_id = _store_event_with_raw_secret(context, secret)
+
+    result = events.list_events_impl(context, limit=100)
+    assert result.ok is True
+    emitted = [e for e in result.data["events"] if e["id"] == event_id]
+    assert emitted, "stored event should be returned by list_events"
+    assert emitted[0]["payload"]["note"] == "********"
+    assert secret not in str(emitted[0]["payload"])
+    # No raw secret anywhere in the emitted page
+    assert secret not in str(result.data)
+
+
+def test_list_events_passes_non_secret_payload_unchanged(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    repo = context.repository
+    session = context.active_session
+    assert session is not None and session.id is not None
+    repo.append_event(
+        project_path=context.project_path,
+        session_id=session.id,
+        type="task_started",
+        source="agent",
+        payload={"note": "plain-value"},
+        agent_id="agent-a",
+    )
+
+    result = events.list_events_impl(context, limit=100)
+    assert result.ok is True
+    assert result.data["events"][0]["payload"] == {"note": "plain-value"}

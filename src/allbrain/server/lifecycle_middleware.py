@@ -14,6 +14,7 @@ from uuid6 import uuid7
 from allbrain.events import EventType
 from allbrain.models.schemas import ToolResult
 from allbrain.security import rate_limit as _rate_limit
+from allbrain.security import sanitize_payload
 from allbrain.security.input_guard import sanitize_input_value
 from allbrain.security.quarantine import mark_quarantined, scan_prompt_injection
 from allbrain.security.rate_limit import RateLimitError, check_tool_rate
@@ -174,7 +175,7 @@ def _build_tool_call_audit_payload(
     else:
         audit_args = dict(tool_args)
     injection_hits = scan_prompt_injection(audit_args)
-    sanitized_args = sanitize_input_value(audit_args)
+    sanitized_args = sanitize_input_value(sanitize_payload(audit_args))
     payload: dict[str, Any] = {
         "call_id": call_id,
         "tool_name": tool_name,

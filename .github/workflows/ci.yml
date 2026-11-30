@@ -9,6 +9,9 @@ on:
 env:
   ALLBRAIN_ALLOWED_PROJECT_ROOTS: "/home/runner:/tmp"
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint (Ruff & Checks)
@@ -29,7 +32,7 @@ jobs:
       - run: uv run python scripts/check_readme_commands.py
 
   security:
-    name: Security (Bandit)
+    name: Security (Bandit & pip-audit)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +42,14 @@ jobs:
           enable-cache: true
       - run: uv sync --group dev
       - run: uv run bandit -c pyproject.toml -r src/ -ll
+      - name: Audit dependencies (pip-audit)
+        run: |
+          # Audit the resolved dependency tree (uv.lock), excluding the project itself
+          # and workspace members, which are not distributed on PyPI (e.g.
+          # allbrain-agent-runtime 1.1.1). `--strict` is kept: any real
+          # vulnerability or collection failure still fails the job.
+          uv export --all-groups --no-emit-workspace --format requirements.txt --output-file requirements.txt --frozen
+          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip
 
   test:
     name: Test (pytest on py${{ matrix.python-version }})
@@ -92,7 +103,7 @@ jobs:
           enable-cache: true
       - run: uv sync --group dev --extra postgres --extra distributed --python ${{ matrix.python-version }}
       - run: test -n "$ALLBRAIN_TEST_POSTGRES_URL"
-      - run: uv run pytest --cov --cov-report=term-missing -n auto
+      - run: uv run pytest --cov --cov-report=term-missing --cov-fail-under=84 -n auto
 
   postgres-contract:
     name: PostgreSQL storage contract

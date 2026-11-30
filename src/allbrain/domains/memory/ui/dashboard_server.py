@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import secrets
 import sys
 import urllib.parse
@@ -26,7 +25,6 @@ _MAX_EVENTS_LIMIT = 1000
 _MAX_POST_BODY_BYTES = 64 * 1024
 _ACTIVE_HEARTBEAT_WINDOW = timedelta(minutes=5)
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s]+")
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -93,32 +91,21 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let selectedProject = '';
 
-function takeUrlToken() {
-  // Move a ?token=... URL parameter into sessionStorage and strip it from the
-  // address bar so it does not linger in history, bookmarks or Referer headers.
-  const params = new URLSearchParams(location.search);
-  const urlTok = params.get('token');
-  if (!urlTok) return null;
-  sessionStorage.setItem('ab_token', urlTok);
-  params.delete('token');
-  const remainingSearch = params.toString();
-  history.replaceState(null, '', location.pathname + (remainingSearch ? '?' + remainingSearch : '') + location.hash);
-  return urlTok;
-}
 function withProject(path) {
   if (!selectedProject) return path;
   const sep = path.includes('?') ? '&' : '?';
   return path + sep + 'project=' + encodeURIComponent(selectedProject);
 }
 async function api(path, options) {
-  const tok = takeUrlToken() || sessionStorage.getItem('ab_token');
+  const tok = sessionStorage.getItem('ab_token');
   const headers = Object.assign({}, (options && options.headers) || {});
   if (tok) headers['Authorization'] = 'Bearer ' + tok;
   const fetchOpts = Object.assign({}, options || {}, { headers });
   const r = await fetch(withProject(path), fetchOpts);
   if (r.status === 401) {
     document.getElementById('subtitle').textContent =
-      'unauthorized — open the dashboard URL printed by the CLI (it includes the token)';
+      'unauthorized — set sessionStorage.ab_token to the bearer token printed at startup, '
+      'or call the API with Authorization: Bearer <token>';
     throw new Error('unauthorized');
   }
   if (!r.ok) throw new Error(r.statusText);
@@ -397,11 +384,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not token:
             return False
         supplied = self.headers.get("Authorization", "")
-        if supplied.startswith("Bearer ") and _constant_time_eq(supplied[len("Bearer ") :], token):
-            return True
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        candidate = query.get("token", [""])[0]
-        return bool(candidate) and _constant_time_eq(candidate, token)
+        return supplied.startswith("Bearer ") and _constant_time_eq(supplied[len("Bearer ") :], token)
 
     def _query_params(self) -> dict[str, list[str]]:
         return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -782,12 +765,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             message = format % args
         except (TypeError, ValueError):
             message = " ".join(str(arg) for arg in args)
-        sys.stderr.write(f"[dashboard] {_redact_token(message)}\n")
-
-
-def _redact_token(text: str) -> str:
-    """Strip ``token=...`` query values so bearer tokens never reach logs."""
-    return _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", text)
+        sys.stderr.write(f"[dashboard] {message}\n")
 
 
 def _constant_time_eq(supplied: str, expected: str) -> bool:
@@ -817,8 +795,10 @@ def start_dashboard(
         DashboardHandler.db_path = resolved_db
 
     # F3 hardening: every dashboard start requires a bearer token. A fresh
-    # random token is generated per start (printed in the URL below); set
+    # random token is generated per start (printed below); set
     # ALLBRAIN_DASHBOARD_TOKEN to pin your own for scripted access.
+    # All `/api/*` endpoints require an `Authorization: Bearer <token>` header;
+    # the query-string `token` fallback has been removed.
     token = os.environ.get("ALLBRAIN_DASHBOARD_TOKEN") or secrets.token_urlsafe(24)
     DashboardHandler.auth_token = token
     allowed = os.environ.get("ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS", "")
@@ -828,7 +808,9 @@ def start_dashboard(
     if host not in _LOOPBACK_HOSTS:
         print("  WARNING: dashboard is bound to a non-loopback interface and serves raw event data.")
         print("           Keep the token confidential; prefer an SSH tunnel over direct exposure.\n")
-    print(f"\n  AllBrain Dashboard → http://{host}:{port}/?token={token}\n")
+    print(f"\n  AllBrain Dashboard → http://{host}:{port}/\n")
+    print(f"  Dashboard bearer token: {token}\n")
+    print(f"  Example: curl -H 'Authorization: Bearer {token}' http://{host}:{port}/api/overview\n")
     print("  Press Ctrl+C to stop.\n")
     try:
         server.serve_forever()
