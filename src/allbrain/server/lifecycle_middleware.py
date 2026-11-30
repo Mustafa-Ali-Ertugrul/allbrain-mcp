@@ -175,7 +175,7 @@ def _build_tool_call_audit_payload(
     else:
         audit_args = dict(tool_args)
     injection_hits = scan_prompt_injection(audit_args)
-    sanitized_args = sanitize_payload(audit_args)
+    sanitized_args = sanitize_input_value(sanitize_payload(audit_args))
     payload: dict[str, Any] = {
         "call_id": call_id,
         "tool_name": tool_name,
