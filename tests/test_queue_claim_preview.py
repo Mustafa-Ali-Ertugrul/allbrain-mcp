@@ -41,6 +41,7 @@ def _record_states(context) -> dict[str, tuple]:
 
 # --- legacy behavior preserved ---------------------------------------------
 
+
 def test_claim_without_task_id_preserves_legacy_pool_behavior(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     _enqueue(context, "task-a")
@@ -57,6 +58,7 @@ def test_claim_without_task_id_preserves_legacy_pool_behavior(tmp_path: Path) ->
 
 
 # --- exact match: missing -----------------------------------------------------
+
 
 def test_claim_exact_task_id_missing_returns_none_no_side_effects(tmp_path: Path) -> None:
     context = make_context(tmp_path)
@@ -80,6 +82,7 @@ def test_claim_exact_task_id_missing_returns_none_no_side_effects(tmp_path: Path
 
 # --- exact match: wrong workflow ----------------------------------------------
 
+
 def test_claim_exact_task_id_wrong_workflow_returns_none(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     _enqueue(context, "task-a", workflow="wf-one")
@@ -98,6 +101,7 @@ def test_claim_exact_task_id_wrong_workflow_returns_none(tmp_path: Path) -> None
 
 # --- exact match: wrong owner -------------------------------------------------
 
+
 def test_claim_exact_task_id_wrong_owner_returns_none(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     _enqueue(context, "task-a", agent="codex")
@@ -114,6 +118,7 @@ def test_claim_exact_task_id_wrong_owner_returns_none(tmp_path: Path) -> None:
 
 # --- exact match: deleted -----------------------------------------------------
 
+
 def test_claim_exact_task_id_deleted_not_claimable(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     _enqueue(context, "task-a")
@@ -129,6 +134,7 @@ def test_claim_exact_task_id_deleted_not_claimable(tmp_path: Path) -> None:
 
 
 # --- exact match: successful, no recovery of others, no fallback --------------
+
 
 def test_claim_exact_task_id_successful_does_not_recover_others(tmp_path: Path) -> None:
     context = make_context(tmp_path)
@@ -173,6 +179,7 @@ def test_claim_exact_task_id_exhausted_returns_none_no_fallback(tmp_path: Path) 
 
 
 # --- preview ------------------------------------------------------------------
+
 
 def test_preview_returns_eligible_items_ordered_by_priority(tmp_path: Path) -> None:
     context = make_context(tmp_path)

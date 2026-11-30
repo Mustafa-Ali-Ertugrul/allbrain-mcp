@@ -39,7 +39,8 @@ def test_grade_accepts_equivalent_json_numbers(tmp_path):
 
 def test_parse_text_result():
     result = SimpleNamespace(
-        isError=False, structuredContent=None,
+        isError=False,
+        structuredContent=None,
         content=[SimpleNamespace(type="text", text=json.dumps({"ok": True, "data": {"events": []}}))],
     )
     assert harness().parse_result(result) == {"events": []}
@@ -109,6 +110,9 @@ def test_dispatches_require_ten_unique_sessions():
 
 def test_read_actor_distinguishes_controller():
     module = harness()
-    calls = [{"action": "read", "actor": "controller"}, {"action": "read", "actor": "agent"},
-             {"action": "seed", "actor": "controller"}]
+    calls = [
+        {"action": "read", "actor": "controller"},
+        {"action": "read", "actor": "agent"},
+        {"action": "seed", "actor": "controller"},
+    ]
     assert len(module.agent_reads(calls)) == 1

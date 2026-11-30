@@ -553,9 +553,7 @@ async def test_save_events_forwards_batch_key() -> None:
     fake = FakeMCPClient([response({"ok": True, "data": {"count": 2, "batch_key": "k-1"}})])  # type: ignore[assignment]
     client._client = fake  # type: ignore[assignment]
 
-    result = await client.save_events(
-        [{"type": "note", "payload": {"k": "v"}}], batch_key="k-1"
-    )
+    result = await client.save_events([{"type": "note", "payload": {"k": "v"}}], batch_key="k-1")
     assert result == {"count": 2, "batch_key": "k-1"}
     assert fake.calls == [
         (
@@ -573,9 +571,7 @@ async def test_save_events_without_batch_key_stays_legacy() -> None:
 
     result = await client.save_events([{"type": "note", "payload": {"k": "v"}}])
     assert result == {"count": 1}
-    assert fake.calls == [
-        ("save_events", {"events": [{"type": "note", "payload": {"k": "v"}}]})
-    ]
+    assert fake.calls == [("save_events", {"events": [{"type": "note", "payload": {"k": "v"}}]})]
 
 
 @pytest.mark.asyncio

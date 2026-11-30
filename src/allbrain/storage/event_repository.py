@@ -834,11 +834,7 @@ class EventRepository:
         if project is None or not event_ids:
             return []
         with open_session(self.engine) as db:
-            rows = db.exec(
-                select(Event).where(
-                    Event.project_id == project.id, col(Event.id).in_(event_ids)
-                )
-            ).all()
+            rows = db.exec(select(Event).where(Event.project_id == project.id, col(Event.id).in_(event_ids))).all()
         by_id = {row.id: row for row in rows}
         return [event_to_read(by_id[event_id]) for event_id in event_ids if event_id in by_id]
 

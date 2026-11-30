@@ -35,10 +35,7 @@ _ENQUEUE_EVENT_TYPE = "queue_item_enqueued"
 
 def _backfill_project_ids(connection) -> int:
     rows = connection.execute(
-        sa.text(
-            "SELECT project_id, payload_json FROM event "
-            "WHERE type = :event_type ORDER BY stream_position ASC"
-        ),
+        sa.text("SELECT project_id, payload_json FROM event WHERE type = :event_type ORDER BY stream_position ASC"),
         {"event_type": _ENQUEUE_EVENT_TYPE},
     ).fetchall()
     ownership: dict[str, set[int]] = {}
@@ -58,8 +55,7 @@ def _backfill_project_ids(connection) -> int:
             continue
         result = connection.execute(
             sa.text(
-                "UPDATE queueitemrecord SET project_id = :project_id "
-                "WHERE id = :queue_item_id AND project_id IS NULL"
+                "UPDATE queueitemrecord SET project_id = :project_id WHERE id = :queue_item_id AND project_id IS NULL"
             ),
             {"project_id": project_ids.pop(), "queue_item_id": queue_item_id},
         )

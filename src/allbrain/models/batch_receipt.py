@@ -24,9 +24,7 @@ class BatchReceiptRecord(SQLModel, table=True):
     """
 
     __table_args__ = (
-        UniqueConstraint(
-            "project_id", "agent_id", "batch_key", name="uq_batchreceipt_project_agent_key"
-        ),
+        UniqueConstraint("project_id", "agent_id", "batch_key", name="uq_batchreceipt_project_agent_key"),
     )
 
     id: str = Field(primary_key=True)

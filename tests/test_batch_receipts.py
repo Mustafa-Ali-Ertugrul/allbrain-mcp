@@ -43,9 +43,7 @@ def receipt_count(engine) -> int:
 
 def receipt_snapshot(engine, key: str) -> dict | None:
     with Session(engine) as db:
-        receipt = db.exec(
-            select(BatchReceiptRecord).where(BatchReceiptRecord.batch_key == key)
-        ).first()
+        receipt = db.exec(select(BatchReceiptRecord).where(BatchReceiptRecord.batch_key == key)).first()
         if receipt is None:
             return None
         return {
@@ -58,9 +56,7 @@ def receipt_snapshot(engine, key: str) -> dict | None:
 
 def receipt_row_json(engine, key: str) -> str | None:
     with Session(engine) as db:
-        receipt = db.exec(
-            select(BatchReceiptRecord).where(BatchReceiptRecord.batch_key == key)
-        ).first()
+        receipt = db.exec(select(BatchReceiptRecord).where(BatchReceiptRecord.batch_key == key)).first()
         return None if receipt is None else receipt.model_dump_json()
 
 
@@ -321,9 +317,7 @@ def test_replay_rejects_claimed_but_incomplete_receipt(tmp_path: Path):
     before = task_started_count(context)
 
     with context.repository.engine.begin() as connection:
-        connection.exec_driver_sql(
-            "UPDATE batchreceiptrecord SET status = 'claimed', event_ids_json = NULL"
-        )
+        connection.exec_driver_sql("UPDATE batchreceiptrecord SET status = 'claimed', event_ids_json = NULL")
 
     result = batch(context, items, key="k1")
     assert not result.ok
@@ -562,17 +556,13 @@ def test_receipt_claim_unique_per_project_agent_key(tmp_path: Path):
         assert receipt.event_ids_json is None
         repo.batch_receipts.finalize_receipt(db, receipt, event_ids=["event-1"])
         db.commit()
-        claimed_by_other = repo.batch_receipts.get_by_key(
-            db, project_id=pid, agent_id="agent-a", batch_key="k-1"
-        )
+        claimed_by_other = repo.batch_receipts.get_by_key(db, project_id=pid, agent_id="agent-a", batch_key="k-1")
         assert claimed_by_other is not None
         assert claimed_by_other.status == "completed"
         assert claimed_by_other.event_ids_json is not None
 
     with Session(engine) as db:
-        found = repo.batch_receipts.get_by_key(
-            db, project_id=pid, agent_id="agent-a", batch_key="k-1"
-        )
+        found = repo.batch_receipts.get_by_key(db, project_id=pid, agent_id="agent-a", batch_key="k-1")
         assert found is not None
         assert found.request_hash == "hash-a"
         with pytest.raises(IntegrityError):
@@ -591,9 +581,7 @@ def test_receipt_claim_unique_per_project_agent_key(tmp_path: Path):
     engine.dispose()
 
 
-def test_integrity_error_on_claim_replays_committed_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_integrity_error_on_claim_replays_committed_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """insert_receipt IntegrityError on first attempt: the retry finds the
     committed receipt, replays it, and writes no new event."""
     context = make_context(tmp_path)
@@ -625,9 +613,7 @@ def test_integrity_error_on_claim_replays_committed_receipt(
     assert receipt_count(context.repository.engine) == 1
 
 
-def test_permanent_integrity_error_rolls_back_meaningful_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_permanent_integrity_error_rolls_back_meaningful_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """insert_receipt permanently raises IntegrityError: retries exhaust,
     the transaction rolls back cleanly, no receipt or event is persisted,
     and a meaningful error surfaces."""
@@ -673,9 +659,7 @@ def test_finalize_error_does_not_poison_key(tmp_path: Path, monkeypatch: pytest.
     assert task_started_count(context) == 1
 
 
-def test_project_id_none_raises_explicit_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_project_id_none_raises_explicit_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """project.id None is an explicit error, never a silent 0 fallback."""
     context = make_context(tmp_path)
     from allbrain.models.entities import Project
@@ -775,9 +759,7 @@ async def test_keyed_batch_mcp_round_trip_idempotent(tmp_path: Path):
         assert second.data["ok"]
         assert [e["id"] for e in second.data["data"]["events"]] == ids
 
-        conflict = await client.call_tool(
-            "save_events", {"events": [item("other")], "batch_key": "mcp-key-1"}
-        )
+        conflict = await client.call_tool("save_events", {"events": [item("other")], "batch_key": "mcp-key-1"})
         assert not conflict.data["ok"]
         assert conflict.data["error_code"] == "user_input_error"
 

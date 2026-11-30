@@ -95,10 +95,7 @@ def _make_list_visible_events_spy(context, deleted_task_id: str, original):
             return [
                 e
                 for e in events
-                if not (
-                    e.type == EventType.TASK_DELETED.value
-                    and e.payload.get("task_id") == deleted_task_id
-                )
+                if not (e.type == EventType.TASK_DELETED.value and e.payload.get("task_id") == deleted_task_id)
             ]
         return events
 

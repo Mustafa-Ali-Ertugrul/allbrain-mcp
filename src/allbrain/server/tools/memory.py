@@ -811,9 +811,7 @@ def _register_list_quarantined_memories(mcp: Any, context: BrainContext) -> None
             tool_args={"scope": scope, "limit": limit},
             session_id=bound_session_id,
         )
-        return ToolResult(
-            ok=True, data={"memories": memories, "count": len(memories)}
-        ).model_dump(mode="json")
+        return ToolResult(ok=True, data={"memories": memories, "count": len(memories)}).model_dump(mode="json")
 
 
 @handle_tool_errors

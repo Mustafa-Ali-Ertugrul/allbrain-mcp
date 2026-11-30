@@ -108,8 +108,15 @@ def test_local_loader_disables_network_and_remote_code(tmp_path: Path, monkeypat
         encoder = load_local_encoder()
         assert encoder.encode(["car"]) == [[1.0, 0.0]]
         assert load_local_encoder() is encoder
-        assert calls == [(str(tmp_path.resolve()), {
-            "local_files_only": True, "trust_remote_code": False, "device": "cpu",
-        })]
+        assert calls == [
+            (
+                str(tmp_path.resolve()),
+                {
+                    "local_files_only": True,
+                    "trust_remote_code": False,
+                    "device": "cpu",
+                },
+            )
+        ]
     finally:
         _load_encoder.cache_clear()

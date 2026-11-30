@@ -122,14 +122,10 @@ def test_quarantined_memory_excluded_from_list_memories(tmp_path: Path) -> None:
         assert injected.ok is True
         assert injected.data["status"] == "quarantined"
 
-        active = context.repository.memories.list_memories(
-            context.project_path, scope="project", status="active"
-        )
+        active = context.repository.memories.list_memories(context.project_path, scope="project", status="active")
         assert all(item["id"] != injected.data["id"] for item in active)
 
-        quarantined = context.repository.memories.list_quarantined_memories(
-            context.project_path, scope="project"
-        )
+        quarantined = context.repository.memories.list_quarantined_memories(context.project_path, scope="project")
         assert any(item["id"] == injected.data["id"] for item in quarantined)
     finally:
         _repo_close(context)
@@ -351,14 +347,10 @@ def test_global_promotion_requires_origin_project_reviewer(tmp_path: Path) -> No
 
         # Try promoting from a different project path (no origin binding) — should fail
         foreign_root = __import__("tempfile").mkdtemp()
-        other = make_context_from_repo(
-            repo, Path(foreign_root), agent="reviewer", active=True
-        )
+        other = make_context_from_repo(repo, Path(foreign_root), agent="reviewer", active=True)
         try:
             result = promote_memory_impl(other, memory_id=memory_id)
-            assert result.ok is False, (
-                "global promotion must require origin project/reviewer binding"
-            )
+            assert result.ok is False, "global promotion must require origin project/reviewer binding"
         finally:
             _repo_close(other)
     finally:
@@ -385,9 +377,7 @@ def test_profile_count_72_to_74(tmp_path: Path) -> None:
         server = create_mcp_server(context, tool_profile="full")
         tools = asyncio.run(server.list_tools())
         names = [t.name for t in tools]
-        assert (
-            len(names) == len(set(names)) == 74
-        ), f"Expected 74 unique tools, got {len(names)}: {sorted(names)}"
+        assert len(names) == len(set(names)) == 74, f"Expected 74 unique tools, got {len(names)}: {sorted(names)}"
         # Verify subsets still hold
         assert CORE_TOOL_NAMES.issubset(names), "Core tools missing"
         assert CODING_TOOL_NAMES.issubset(names), "Coding tools missing"
@@ -436,9 +426,7 @@ def test_quarantined_memory_not_exposed_in_context_pack(tmp_path: Path) -> None:
         )
         assert safe.ok is True
 
-        pack = get_context_pack_impl(
-            context, query=_SAFE_TERM, include_git=False, event_limit=50, top_k=5
-        )
+        pack = get_context_pack_impl(context, query=_SAFE_TERM, include_git=False, event_limit=50, top_k=5)
         assert pack.ok is True, pack.error
         blob = json.dumps(pack.data)
 
@@ -491,9 +479,7 @@ def test_reviewer_promotion_does_not_leak_quarantined_event_content(tmp_path: Pa
             assert after.ok is True, after.error
             assert memory_id in [item["id"] for item in (after.data.get("memories") or [])]
 
-            pack = get_context_pack_impl(
-                reader, query="memory", include_git=False, event_limit=50, top_k=5
-            )
+            pack = get_context_pack_impl(reader, query="memory", include_git=False, event_limit=50, top_k=5)
             assert pack.ok is True, pack.error
 
             ids = [item["id"] for item in ((pack.data.get("memory") or {}).get("memories") or [])]
@@ -524,9 +510,7 @@ async def test_list_quarantined_memories_mcp_returns_tool_result_envelope(tmp_pa
     context = make_context(tmp_path)
     try:
         async with Client(create_mcp_server(context)) as client:
-            result = await client.call_tool(
-                "list_quarantined_memories", {"scope": "project", "limit": 10}
-            )
+            result = await client.call_tool("list_quarantined_memories", {"scope": "project", "limit": 10})
             assert result.data["ok"] is True
             assert "memories" in result.data["data"]
             assert "count" in result.data["data"]

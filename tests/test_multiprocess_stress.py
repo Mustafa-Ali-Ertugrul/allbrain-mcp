@@ -58,17 +58,26 @@ def test_parser_rejects_unsafe_or_insufficient_dimensions(harness, tmp_path, fla
 
 
 def test_parser_accepts_batch_and_minimum_events_with_more_processes(harness, tmp_path):
-    args = harness.parse_args([
-        "--output", str(tmp_path / "result.json"), "--processes", "10",
-        "--events", "100", "--batch-size", "10",
-    ])
+    args = harness.parse_args(
+        [
+            "--output",
+            str(tmp_path / "result.json"),
+            "--processes",
+            "10",
+            "--events",
+            "100",
+            "--batch-size",
+            "10",
+        ]
+    )
     assert args.batch_size == 10
 
 
 def test_unpack_handles_both_sdk_result_shapes(harness):
     assert harness.unpack(SimpleNamespace(isError=False, structuredContent={"ok": True})) == {"ok": True}
     result = SimpleNamespace(
-        isError=False, structuredContent=None,
+        isError=False,
+        structuredContent=None,
         content=[SimpleNamespace(type="text", text='{"ok": true}')],
     )
     assert harness.unpack(result) == {"ok": True}
@@ -87,15 +96,21 @@ def test_unpack_rejects_transport_error(harness):
 
 def test_percentiles_use_nearest_rank(harness):
     assert harness.latency_summary([float(i) for i in range(1, 101)]) == {
-        "p50_s": 50.0, "p95_s": 95.0, "p99_s": 99.0,
+        "p50_s": 50.0,
+        "p95_s": 95.0,
+        "p99_s": 99.0,
     }
     assert harness.latency_summary([]) == {"p50_s": None, "p95_s": None, "p99_s": None}
 
 
 def expected_event():
     return {
-        "id": 7, "project_id": 1, "session_id": 3, "agent_id": "stress-0",
-        "source": "multiprocess-stress-0", "type": "task_started",
+        "id": 7,
+        "project_id": 1,
+        "session_id": 3,
+        "agent_id": "stress-0",
+        "source": "multiprocess-stress-0",
+        "type": "task_started",
         "payload": {"worker": 0, "index": 0, "blob": "xxx"},
     }
 
@@ -109,11 +124,18 @@ def test_exact_readback_accepts_reordered_events(harness):
     assert result["attribution_exact"] is True
 
 
-@pytest.mark.parametrize("field,value", [
-    ("payload", {"worker": 0, "index": 0, "blob": "xxx", "extra": True}),
-    ("agent_id", "wrong"), ("session_id", 4), ("project_id", 2),
-    ("source", "wrong"), ("type", "task_finished"), ("id", 99),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("payload", {"worker": 0, "index": 0, "blob": "xxx", "extra": True}),
+        ("agent_id", "wrong"),
+        ("session_id", 4),
+        ("project_id", 2),
+        ("source", "wrong"),
+        ("type", "task_finished"),
+        ("id", 99),
+    ],
+)
 def test_readback_rejects_any_payload_or_attribution_drift(harness, field, value):
     event = expected_event()
     result = harness.validate_readback({7: event}, [{**event, field: value}], 1)
@@ -135,8 +157,10 @@ def test_pin_rejects_unexpected_sdk(harness, monkeypatch):
 
 def test_pid_evidence_requires_unique_live_cli_process(harness, monkeypatch):
     process = SimpleNamespace(
-        pid=1234, cmdline=lambda: ["python", "-m", "allbrain.cli.main", "start", "--agent", "a", "--db-path", "d"],
-        create_time=lambda: 1.0, is_running=lambda: True,
+        pid=1234,
+        cmdline=lambda: ["python", "-m", "allbrain.cli.main", "start", "--agent", "a", "--db-path", "d"],
+        create_time=lambda: 1.0,
+        is_running=lambda: True,
         ppid=lambda: 1,
     )
     monkeypatch.setattr(harness.psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: [process]))
@@ -148,8 +172,13 @@ def test_pid_evidence_requires_unique_live_cli_process(harness, monkeypatch):
 def test_pid_evidence_uses_server_not_windows_venv_launcher(harness, monkeypatch):
     command = ["python", "-m", "allbrain.cli.main", "start", "--agent", "a", "--db-path", "d"]
     processes = [
-        SimpleNamespace(pid=pid, ppid=lambda parent=parent: parent, cmdline=lambda: command,
-                        create_time=lambda: 1.0, is_running=lambda: True)
+        SimpleNamespace(
+            pid=pid,
+            ppid=lambda parent=parent: parent,
+            cmdline=lambda: command,
+            create_time=lambda: 1.0,
+            is_running=lambda: True,
+        )
         for pid, parent in [(100, 1), (101, 100)]
     ]
     monkeypatch.setattr(harness.psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: processes))
@@ -180,9 +209,13 @@ async def test_read_events_follows_cursor_and_keeps_duplicates_visible(harness):
 @pytest.mark.parametrize("cursor", [None, "repeated"])
 async def test_read_events_rejects_broken_pagination(harness, cursor):
     async def call_tool(name, arguments):
-        return SimpleNamespace(isError=False, structuredContent={
-            "ok": True, "data": {"events": [], "has_more": True, "next_cursor": cursor},
-        })
+        return SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "ok": True,
+                "data": {"events": [], "has_more": True, "next_cursor": cursor},
+            },
+        )
 
     with pytest.raises(RuntimeError, match="advance"):
         await harness.read_events(SimpleNamespace(call_tool=call_tool), 1000)
@@ -302,7 +335,10 @@ def test_source_manifest_includes_harness_config_and_lock(harness, source_tree):
     root, script = source_tree
     manifest = harness.source_manifest(root, script)
     assert set(manifest) == {
-        "src/allbrain/existing.py", "scripts/mcp_multiprocess_stress.py", "pyproject.toml", "uv.lock",
+        "src/allbrain/existing.py",
+        "scripts/mcp_multiprocess_stress.py",
+        "pyproject.toml",
+        "uv.lock",
     }
     assert all(len(digest) == 64 for digest in manifest.values())
 
@@ -329,9 +365,12 @@ def test_main_invalidates_pass_for_complete_manifest_drift(harness, source_tree,
     monkeypatch.setattr(harness, "__file__", str(script))
     monkeypatch.setattr(harness, "require_sdk_version", lambda: "1.28.1")
     target = {
-        "add": root / "src/allbrain/new.py", "delete": root / "src/allbrain/existing.py",
-        "edit": root / "src/allbrain/existing.py", "harness": script,
-        "pyproject.toml": root / "pyproject.toml", "uv.lock": root / "uv.lock",
+        "add": root / "src/allbrain/new.py",
+        "delete": root / "src/allbrain/existing.py",
+        "edit": root / "src/allbrain/existing.py",
+        "harness": script,
+        "pyproject.toml": root / "pyproject.toml",
+        "uv.lock": root / "uv.lock",
     }[change]
 
     async def run(args, artifact_root, report):

@@ -103,9 +103,8 @@ def _should_audit_outcome(
 
 _MAX_TRACE_LABEL_LEN = 128
 _TRACE_LABEL_KEYS = ("run_id", "subagent_id", "parent_run_id")
-_TRACE_LABEL_SAFE = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
-)
+_TRACE_LABEL_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+
 
 def _extract_trace_labels(meta: Any) -> dict[str, str]:
     if isinstance(meta, Mapping):

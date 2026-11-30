@@ -244,9 +244,7 @@ def test_cleanup_base_exception_does_not_mask_primary_error(monkeypatch, tmp_pat
     assert engine.pool is not pool_before
 
 
-def test_undeletable_db_file_warns_stderr_and_log_stdout_clean(
-    monkeypatch, tmp_path: Path, capsys, caplog
-) -> None:
+def test_undeletable_db_file_warns_stderr_and_log_stdout_clean(monkeypatch, tmp_path: Path, capsys, caplog) -> None:
     """Regression: an undeletable file emits a stderr/logger warning while stdout stays clean."""
     engine, repository, db_path = create_sandbox_engine(tmp_path)
 
@@ -267,8 +265,7 @@ def test_undeletable_db_file_warns_stderr_and_log_stdout_clean(
     assert captured.out == ""
     assert "sandbox cleanup" in captured.err
     assert any(
-        record.name == "allbrain.cli.sandbox" and record.levelno == logging.WARNING
-        for record in caplog.records
+        record.name == "allbrain.cli.sandbox" and record.levelno == logging.WARNING for record in caplog.records
     ), caplog.records
     # best-effort: sidecars still removed although the db file is undeletable
     assert not Path(str(db_path) + "-wal").exists()

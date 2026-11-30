@@ -218,10 +218,7 @@ def test_lexical_is_real_bm25_and_returns_ranked_results(bench):
 def test_lexical_larger_corpus_excludes_distractors(bench):
     """Larger fixture with distractors: only token-sharing items score above zero."""
     items = [_make_item(f"rel-{i}", f"target workflow step {i} execution") for i in range(3)]
-    items += [
-        _make_item(f"distractor-{i}", "unrelated gardening topic about plants and soil")
-        for i in range(20)
-    ]
+    items += [_make_item(f"distractor-{i}", "unrelated gardening topic about plants and soil") for i in range(20)]
     result = bench.run_variant("lexical", items, ["target workflow execution"], {"rel-0", "rel-1", "rel-2"})
     ranking = result.rankings[0]
     assert ranking[0].startswith("rel-")
@@ -372,9 +369,7 @@ def test_run_benchmark_produces_valid_schema(bench, tmp_path, monkeypatch):
     assert written == report
     # Fixture path is recorded relative to the project, with a canonical hash.
     assert report["workload"]["fixture"] == "benchmarks/holdout_cases.json"
-    assert report["workload"]["fixture_sha256"] == bench._canonical_hash(
-        bench.load_fixture(FIXTURE)
-    )
+    assert report["workload"]["fixture_sha256"] == bench._canonical_hash(bench.load_fixture(FIXTURE))
     assert len(report["workload"]["fixture_sha256"]) == 64
     # Every summary status is an honest status, never a silent PASS fallback.
     for status in report["summary"].values():

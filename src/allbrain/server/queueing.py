@@ -553,11 +553,7 @@ class QueueProcessor:
         tasks = task_state.get("tasks", {})
         completed = {task_id for task_id, task in tasks.items() if task.get("status") == "completed"}
         deleted = {task_id for task_id, task in tasks.items() if task.get("status") == "deleted"}
-        blocked = {
-            task_id
-            for task_id, task in tasks.items()
-            if task.get("status") == "blocked"
-        }
+        blocked = {task_id for task_id, task in tasks.items() if task.get("status") == "blocked"}
         blocked.update(
             edge["task_id"]
             for edge in task_state.get("dependencies", [])

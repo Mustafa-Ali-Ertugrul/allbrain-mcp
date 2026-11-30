@@ -196,9 +196,7 @@ def _canonical_request_hash(prepared: list[tuple[SaveEventInput, int]]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _save_events_legacy(
-    context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]
-) -> ToolResult:
+def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]) -> ToolResult:
     """Non-idempotent batch write: legacy semantics, envelope preserved."""
     prepared = _prepare_batch_events(context, request.events, quarantined_indices)
     with open_write_session(context.repository.engine) as db:
@@ -227,9 +225,7 @@ def _save_events_legacy(
     return ToolResult(ok=True, data=result_data)
 
 
-def _save_events_keyed(
-    context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]
-) -> ToolResult:
+def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]) -> ToolResult:
     """Idempotent keyed batch write.
 
     Claims a receipt row for ``(project, agent, batch_key)`` inside the write
@@ -255,20 +251,14 @@ def _save_events_keyed(
                 project = context.repository.projects.get_or_create_project(db, context.project_path)
                 project_id = project.id
                 if project_id is None:
-                    raise RuntimeError(
-                        f"project id was not assigned for {context.project_path!r}"
-                    )
+                    raise RuntimeError(f"project id was not assigned for {context.project_path!r}")
                 receipt = context.repository.batch_receipts.get_by_key(
                     db, project_id=project_id, agent_id=agent_id, batch_key=batch_key
                 )
                 if receipt is not None:
                     if receipt.request_hash == request_hash:
-                        return _replay_stored_batch(
-                            context, receipt, expected_count=len(prepared)
-                        )
-                    raise UserInputError(
-                        f"Batch key {batch_key!r} is already bound to a different request"
-                    )
+                        return _replay_stored_batch(context, receipt, expected_count=len(prepared))
+                    raise UserInputError(f"Batch key {batch_key!r} is already bound to a different request")
                 receipt = context.repository.batch_receipts.insert_receipt(
                     db,
                     project_id=project_id,
@@ -311,9 +301,7 @@ def _save_events_keyed(
     return ToolResult(ok=True, data=result_data)
 
 
-def _replay_stored_batch(
-    context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int
-) -> ToolResult:
+def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int) -> ToolResult:
     """Return the original events of a completed receipt without writing.
 
     Replay is all-or-nothing: the receipt must be completed, must record

@@ -17,19 +17,13 @@ from tests._helpers import make_context
 
 
 def _event_count(context) -> int:
-    return len(
-        context.repository.list_events(
-            project_path=context.project_path, limit=10000
-        )
-    )
+    return len(context.repository.list_events(project_path=context.project_path, limit=10000))
 
 
 def _tool_call_event_count(context) -> int:
     return sum(
         1
-        for event in context.repository.list_events(
-            project_path=context.project_path, limit=10000
-        )
+        for event in context.repository.list_events(project_path=context.project_path, limit=10000)
         if event.type == "tool_call"
     )
 
@@ -76,12 +70,7 @@ def test_event_only_appends_task_and_decision_events_without_enqueue(
     assert payload.get("queue") is None
     after = _event_count(context)
     assert after > before
-    types = {
-        event.type
-        for event in context.repository.list_events(
-            project_path=context.project_path, limit=10000
-        )
-    }
+    types = {event.type for event in context.repository.list_events(project_path=context.project_path, limit=10000)}
     assert EventType.PIPELINE_RUN_STARTED.value in types
     assert any(
         t in types
