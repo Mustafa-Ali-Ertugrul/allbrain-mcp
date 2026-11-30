@@ -136,8 +136,8 @@ per-start bearer token; raw inputs/outputs are omitted from trace payloads.
 - `src/allbrain/server/lifecycle_middleware.py:153-163` Ã¢â‚¬â€ rate limiting enforced
   as the first statement of every tool call (`check_tool_rate`) before DB work.
 - `src/allbrain/domains/memory/ui/dashboard_server.py:156-190` Ã¢â‚¬â€ `_authorized()`
-  constant-time bearer check (`secrets.compare_digest`) for `/api/*`; query-param
-  `token` fallback also supported.
+  constant-time bearer check (`secrets.compare_digest`) for `/api/*`; the query-param
+  `token` fallback is removed, only `Authorization: Bearer <token>` authenticates.
 - `src/allbrain/domains/memory/ui/dashboard_server.py:231-239` Ã¢â‚¬â€ `do_GET()` returns
   401 for `/api/*` without auth; `/` and `/health` reachable without it.
 - `src/allbrain/domains/memory/ui/dashboard_server.py:336-361` Ã¢â‚¬â€ `start_dashboard()`
