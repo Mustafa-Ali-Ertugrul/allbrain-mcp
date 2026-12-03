@@ -9,7 +9,11 @@ import pytest
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, SemanticMemory
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem
 from allbrain.server.tools.events import save_event_impl
-from allbrain.server.tools.memory import retrieve_memory_impl
+from allbrain.server.tools.memory import (
+    _normalize_event_workflow,
+    remember_impl,
+    retrieve_memory_impl,
+)
 from tests._helpers import make_context
 
 
@@ -328,6 +332,80 @@ def test_outcome_hints_use_structured_fields_not_free_text(tmp_path: Path) -> No
     assert result.data is not None
     hints = result.data["outcome_hints"]
     assert hints[0]["missing_fields"] == ["root_cause", "solution", "verification"]
+
+
+def test_retrieve_memory_reports_outcome_hints_for_durable_records(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="bug_root_cause",
+        title="Cache stampede root cause",
+        content="Cache stampede triggered the retry storm in cache_manager.py.",
+        tags=["root_cause"],
+    )
+    assert saved.ok, saved.error
+
+    result = retrieve_memory_impl(context, query="cache stampede", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hints = result.data["outcome_hints"]
+    assert hints == [{"id": saved.data["id"], "missing_fields": ["solution", "verification"]}]
+    assert saved.data["id"] not in {item["id"] for item in result.data["similar_workflows"]}
+
+
+def test_retrieve_memory_outcome_hints_cover_durable_and_workflow_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_login", "goal": "Fix login redirect"},
+        agent_id="codex",
+    ).ok
+    assert save_event_impl(
+        context,
+        type="task_completed",
+        payload={"task_id": "task_login", "summary": "fixed redirect"},
+        agent_id="codex",
+    ).ok
+    saved = remember_impl(
+        context,
+        kind="decision",
+        title="Login redirect fix",
+        content="Login redirect fix decision for the authentication flow.",
+        tags=["solution"],
+    )
+    assert saved.ok, saved.error
+
+    result = retrieve_memory_impl(context, query="login redirect", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    hint_ids = [hint["id"] for hint in result.data["outcome_hints"]]
+    assert len(hint_ids) == len(set(hint_ids))
+    assert "workflow:task_login" in hint_ids
+    assert saved.data["id"] in hint_ids
+
+
+def test_retrieve_memory_documents_durable_memory_location() -> None:
+    doc = retrieve_memory_impl.__doc__ or ""
+    assert "memories" in doc
+    assert "similar_workflows" in doc
+
+
+def test_normalize_event_workflow_preserves_source_scope() -> None:
+    global_item = _normalize_event_workflow({"id": "workflow:g", "scope": "global", "tags": {"kind": "workflow"}})
+    assert global_item["scope"] == "global"
+
+    project_item = _normalize_event_workflow(
+        {"id": "workflow:p", "tags": {"kind": "workflow", "project": "/repo/project"}}
+    )
+    assert project_item["scope"] == "project"
+
+    default_item = _normalize_event_workflow({"id": "workflow:d", "tags": {"kind": "workflow"}})
+    assert default_item["scope"] == "project"
 
 
 def test_outcome_hints_cap_at_three_workflows(tmp_path: Path) -> None:

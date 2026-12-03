@@ -228,14 +228,14 @@ def test_remember_supersede_manage_and_retrieve_memory_merge(tmp_path: Path) -> 
     res_proj = retrieve_memory_impl(context, query="caching", scope="project", top_k=5)
     assert res_proj.ok, res_proj.error
     assert res_proj.data["memories"][0]["id"] == mem_id
-    assert res_proj.data["similar_workflows"][0]["id"] == mem_id
+    assert mem_id not in {item["id"] for item in res_proj.data["similar_workflows"]}
     assert all("embedding" not in item for item in res_proj.data["similar_workflows"])
 
     # Global scope returns only global durable memory.
     res_global = retrieve_memory_impl(context, query="caching", scope="global", top_k=5)
     assert res_global.ok
     assert [m["id"] for m in res_global.data["memories"]] == [g1.data["id"]]
-    assert [w["id"] for w in res_global.data["similar_workflows"]] == [g1.data["id"]]
+    assert res_global.data["similar_workflows"] == []
 
     # Supersede m1 -> old memory excluded by default, visible with include_superseded=True.
     m2 = supersede_memory_impl(
@@ -273,6 +273,69 @@ def test_remember_supersede_manage_and_retrieve_memory_merge(tmp_path: Path) -> 
     # Missing memory returns not_found.
     missing = manage_memory_impl(context, memory_id="nonexistent-id", action="pin")
     assert not missing.ok and missing.error_code == "not_found"
+
+
+def test_retrieve_memory_workflows_exclude_durable_hits_and_expose_core_fields(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "t-cache", "goal": "Implement caching layer"},
+    ).ok
+    saved = remember_impl(
+        context,
+        kind="decision",
+        title="Caching strategy for query results",
+        content="Use bounded LRU caching with TTL invalidation.",
+        importance=4,
+    )
+    assert saved.ok, saved.error
+    durable_id = saved.data["id"]
+
+    result = retrieve_memory_impl(context, query="caching", scope="project", top_k=10)
+    assert result.ok, result.error
+    memory_ids = {item["id"] for item in result.data["memories"]}
+    assert durable_id in memory_ids
+
+    workflow_ids = {item["id"] for item in result.data["similar_workflows"]}
+    assert workflow_ids.isdisjoint(memory_ids)
+    assert "workflow:t-cache" in workflow_ids
+    for item in result.data["similar_workflows"]:
+        assert isinstance(item["kind"], str) and item["kind"]
+        assert isinstance(item["title"], str) and item["title"]
+        assert item["scope"] == "project"
+        assert isinstance(item["importance"], int) and 1 <= item["importance"] <= 5
+        assert isinstance(item["status"], str) and item["status"]
+
+
+def test_retrieve_memory_scope_all_includes_global_while_project_does_not(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    project = remember_impl(
+        context,
+        kind="convention",
+        title="Project caching rule",
+        content="Project scope caching rule for cache_manager.py.",
+    )
+    global_memory = remember_impl(
+        context,
+        kind="preference",
+        title="Global caching rule",
+        content="Global scope caching rule across projects.",
+        scope="global",
+    )
+    assert project.ok, project.error
+    assert global_memory.ok, global_memory.error
+
+    all_res = retrieve_memory_impl(context, query="caching", scope="all", top_k=10)
+    assert all_res.ok, all_res.error
+    all_ids = {item["id"] for item in all_res.data["memories"]}
+    assert {project.data["id"], global_memory.data["id"]} <= all_ids
+
+    project_res = retrieve_memory_impl(context, query="caching", scope="project", top_k=10)
+    assert project_res.ok, project_res.error
+    project_ids = {item["id"] for item in project_res.data["memories"]}
+    assert project.data["id"] in project_ids
+    assert global_memory.data["id"] not in project_ids
 
 
 def test_get_file_history_combines_sources_and_handles_missing_symbol_index(

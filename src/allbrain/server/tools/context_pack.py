@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -107,6 +109,22 @@ def _filter_events(
     return filtered
 
 
+def _session_detail_row(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "session_id": item.get("session_id"),
+        "agent": item.get("agent"),
+        "status": item.get("status"),
+        "started_at": item.get("started_at"),
+        "event_count": item.get("event_count"),
+        "close_reason": item.get("close_reason"),
+    }
+
+
+def _session_detail_within_window(item: dict[str, Any], *, cutoff: datetime) -> bool:
+    started = item.get("started_at")
+    return started is None or _within_window(started, cutoff=cutoff)
+
+
 def _filter_session_details(details: Any, *, cutoff: datetime) -> list[dict[str, Any]]:
     if not isinstance(details, list):
         return []
@@ -114,20 +132,66 @@ def _filter_session_details(details: Any, *, cutoff: datetime) -> list[dict[str,
     for item in details:
         if not isinstance(item, dict):
             continue
-        started = item.get("started_at")
-        if started is not None and (not _within_window(started, cutoff=cutoff)):
+        if not _session_detail_within_window(item, cutoff=cutoff):
             continue
-        kept.append(
-            {
-                "session_id": item.get("session_id"),
-                "agent": item.get("agent"),
-                "status": item.get("status"),
-                "started_at": item.get("started_at"),
-                "event_count": item.get("event_count"),
-                "close_reason": item.get("close_reason"),
-            }
-        )
+        kept.append(_session_detail_row(item))
     return kept
+
+
+def _select_session_details(
+    sessions: Any,
+    *,
+    cutoff: datetime,
+    requested: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Select session details from a candidate pool that is not capped by ``session_limit``.
+
+    The caller must pass a pool holding every candidate session (or at least
+    ``requested`` rows). Rows outside ``window_hours`` are counted as
+    ``out_of_window``; when there are not enough in-window rows, older ones are
+    used as backfill, so ``backfilled_from_outside_window`` marks that the
+    returned details include sessions older than the window.
+    """
+    details = sessions.get("details") if isinstance(sessions, dict) else None
+    rows: list[dict[str, Any]] = []
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict):
+                rows.append(_session_detail_row(item))
+    recent = [row for row in rows if _session_detail_within_window(row, cutoff=cutoff)]
+    older = [row for row in rows if not _session_detail_within_window(row, cutoff=cutoff)]
+    selected = recent[:requested]
+    backfilled = 0
+    for row in older:
+        if len(selected) >= requested:
+            break
+        selected.append(row)
+        backfilled += 1
+    selection: dict[str, Any] = {
+        "requested": requested,
+        "returned": len(selected),
+        "available": len(rows),
+        "out_of_window": len(older),
+        "backfilled": backfilled,
+        "backfilled_from_outside_window": backfilled > 0,
+        "shortfall_reason": None,
+    }
+    if len(selected) < requested:
+        selection["shortfall_reason"] = "no_sessions" if not rows else "not_enough_sessions"
+    return selected, selection
+
+
+def _session_summary_from_pool(pool: Any, *, limit: int) -> tuple[int, dict[str, int], dict[str, int]]:
+    """Recompute the summary counts for the first ``limit`` pool rows.
+
+    The detail pool is sized independently of ``session_limit``, so the reported
+    summary keeps the ``session_limit`` semantics (newest sessions first).
+    """
+    details = pool.get("details") if isinstance(pool, dict) else None
+    rows = [row for row in details[:limit] if isinstance(row, dict)] if isinstance(details, list) else []
+    agents = Counter(row.get("agent") for row in rows)
+    statuses = Counter(row.get("status") for row in rows)
+    return len(rows), dict(sorted(agents.items())), dict(sorted(statuses.items()))
 
 
 def _resolve_task_focus(context: BrainContext, task_id: str | None, limit: int) -> dict[str, Any] | None:
@@ -341,7 +405,10 @@ def _verification_evidence(*, events: list[Any], task_id: str | None) -> dict[st
     if latest is None:
         return no_evidence
     created_at = getattr(latest, "created_at", None)
-    created_at_str = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
+    parsed_created = _parse_iso(created_at)
+    created_at_str = (
+        parsed_created.isoformat().replace("+00:00", "Z") if parsed_created is not None else str(created_at)
+    )
     return {
         "evidence_event_id": latest.id,
         "evidence_source": "recent_events",
@@ -349,9 +416,10 @@ def _verification_evidence(*, events: list[Any], task_id: str | None) -> dict[st
     }
 
 
-def _shrink_memory_section(memory: Any, *, max_items: int, max_content_chars: int) -> None:
+def _shrink_memory_section(memory: Any, *, max_items: int, max_content_chars: int) -> list[str]:
+    changed: list[str] = []
     if not isinstance(memory, dict):
-        return
+        return changed
     for key in ("similar_workflows", "failure_patterns", "memories"):
         items = memory.get(key)
         if not isinstance(items, list):
@@ -365,66 +433,154 @@ def _shrink_memory_section(memory: Any, *, max_items: int, max_content_chars: in
                 trimmed_items.append(copy)
             else:
                 trimmed_items.append(entry)
-        memory[key] = trimmed_items
+        if trimmed_items != items:
+            memory[key] = trimmed_items
+            changed.append(f"memory.{key}")
+    return changed
 
 
-def _shrink_project_lists(project: Any, *, max_items: int) -> None:
+def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
+    changed: list[str] = []
     if not isinstance(project, dict):
-        return
+        return changed
     for key in ("open_tasks", "completed", "blocked", "failures", "working_files"):
         items = project.get(key)
         if isinstance(items, list) and len(items) > max_items:
             project[key] = items[:max_items]
+            changed.append(f"project.{key}")
+    return changed
 
 
-def _apply_trim_stage(pack: dict[str, Any], stage: int) -> None:
+def _apply_trim_stage(pack: dict[str, Any], stage: int) -> list[str]:
+    changed: list[str] = []
     if stage == 0:
+        stripped = False
         for ev in pack.get("recent_events", []):
-            if isinstance(ev, dict):
+            if isinstance(ev, dict) and "payload_preview" in ev:
                 ev.pop("payload_preview", None)
-        pack["recent_events"] = pack.get("recent_events", [])[:10]
+                stripped = True
+        if stripped:
+            changed.append("recent_events.payload_preview")
+        events = pack.get("recent_events", [])
+        pack["recent_events"] = events[:10]
+        if len(pack["recent_events"]) != len(events):
+            changed.append("recent_events")
     elif stage == 1:
-        pack["recent_events"] = pack.get("recent_events", [])[:3]
+        events = pack.get("recent_events", [])
+        pack["recent_events"] = events[:3]
+        if len(pack["recent_events"]) != len(events):
+            changed.append("recent_events")
         if isinstance(pack.get("sessions"), dict):
-            pack["sessions"]["details"] = pack["sessions"].get("details", [])[:2]
+            details = pack["sessions"].get("details", [])
+            pack["sessions"]["details"] = details[:2]
+            if len(pack["sessions"]["details"]) != len(details):
+                changed.append("sessions.details")
     elif stage == 2:
         kg = pack.get("knowledge_graph")
         if isinstance(kg, dict):
-            kg["relations"] = kg.get("relations", [])[:5]
-            kg["conflicts"] = kg.get("conflicts", [])[:3]
-        _shrink_memory_section(pack.get("memory"), max_items=2, max_content_chars=160)
-        pack["file_history"] = pack.get("file_history", [])[:4]
+            relations = kg.get("relations", [])
+            kg["relations"] = relations[:5]
+            if len(kg["relations"]) != len(relations):
+                changed.append("knowledge_graph.relations")
+            conflicts = kg.get("conflicts", [])
+            kg["conflicts"] = conflicts[:3]
+            if len(kg["conflicts"]) != len(conflicts):
+                changed.append("knowledge_graph.conflicts")
+        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=2, max_content_chars=160))
+        file_history = pack.get("file_history", [])
+        pack["file_history"] = file_history[:4]
+        if len(pack["file_history"]) != len(file_history):
+            changed.append("file_history")
     elif stage == 3:
-        pack["recent_events"] = []
-        pack["file_history"] = []
-        if isinstance(pack.get("sessions"), dict):
+        if pack.get("recent_events"):
+            pack["recent_events"] = []
+            changed.append("recent_events")
+        if pack.get("file_history"):
+            pack["file_history"] = []
+            changed.append("file_history")
+        if isinstance(pack.get("sessions"), dict) and pack["sessions"].get("details"):
             pack["sessions"]["details"] = []
+            changed.append("sessions.details")
         kg = pack.get("knowledge_graph")
         if isinstance(kg, dict):
-            kg["relations"] = []
-            kg["conflicts"] = []
-        _shrink_memory_section(pack.get("memory"), max_items=1, max_content_chars=100)
-        pack["pinned_memories"] = pack.get("pinned_memories", [])[:3]
+            if kg.get("relations"):
+                kg["relations"] = []
+                changed.append("knowledge_graph.relations")
+            if kg.get("conflicts"):
+                kg["conflicts"] = []
+                changed.append("knowledge_graph.conflicts")
+        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=1, max_content_chars=100))
+        pinned = pack.get("pinned_memories", [])
+        pack["pinned_memories"] = pinned[:3]
+        if len(pack["pinned_memories"]) != len(pinned):
+            changed.append("pinned_memories")
     elif stage == 4:
-        _shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80)
-        pack["pinned_memories"] = []
-        pack["active_locks"] = []
-        _shrink_project_lists(pack.get("project"), max_items=2)
+        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80))
+        if pack.get("pinned_memories"):
+            pack["pinned_memories"] = []
+            changed.append("pinned_memories")
+        if pack.get("active_locks"):
+            pack["active_locks"] = []
+            changed.append("active_locks")
+        changed.extend(_shrink_project_lists(pack.get("project"), max_items=2))
     else:
-        _shrink_project_lists(pack.get("project"), max_items=0)
+        changed.extend(_shrink_project_lists(pack.get("project"), max_items=0))
+    return changed
 
 
-def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int) -> dict[str, Any]:
-    budget_chars = max_tokens * 4
-    if _pack_size(pack) <= budget_chars:
-        return pack
-    for stage in range(6):
-        _apply_trim_stage(pack, stage)
-        if _pack_size(pack) <= budget_chars:
-            break
-    pack["trimmed"] = True
+_TOKEN_CHARS = 4
+
+
+def _estimate_tokens(size_chars: int) -> int:
+    return math.ceil(size_chars / _TOKEN_CHARS)
+
+
+def _sync_token_count(pack: dict[str, Any]) -> int:
+    """Set ``token_count`` from the serialized pack size, including the field itself."""
+    pack["token_count"] = 0
+    for _ in range(8):
+        estimated = _estimate_tokens(_pack_size(pack))
+        if estimated == pack["token_count"]:
+            return estimated
+        pack["token_count"] = estimated
+    return pack["token_count"]
+
+
+def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int | None) -> dict[str, Any]:
+    """Apply deterministic trim stages and report final-size budget metadata.
+
+    The trim decision and ``trimmed_sections`` are a pure function of the input
+    pack and ``max_tokens``: the same input yields the same trim decision. The
+    whole response is not byte-identical across calls because the caller sets
+    ``generated_at`` each time; that field is deliberately left untouched here.
+
+    All budget fields are written before ``token_count`` is fixed, and
+    ``token_count`` is recomputed from the final serialized pack. Therefore
+    ``token_budget_exceeded`` is True exactly when ``token_count > token_budget``.
+    When the pack is still over budget after every trim stage,
+    ``budget_exceeded_reason`` explains why: ``no_trimmable_sections`` when no
+    section could be trimmed, ``trimmable_sections_exhausted`` otherwise.
+    """
+    trimmed_sections: list[str] = []
+    pack["trimmed"] = False
     pack["token_budget"] = max_tokens
-    pack["token_budget_exceeded"] = _pack_size(pack) > budget_chars
+    pack["trimmed_sections"] = []
+    pack["token_budget_exceeded"] = False
+    pack["budget_exceeded_reason"] = None
+    _sync_token_count(pack)
+    stage = 0
+    while max_tokens is not None and pack["token_count"] > max_tokens and stage < 6:
+        trimmed_sections.extend(_apply_trim_stage(pack, stage))
+        stage += 1
+        pack["trimmed"] = bool(trimmed_sections)
+        pack["trimmed_sections"] = sorted(set(trimmed_sections))
+        _sync_token_count(pack)
+    if max_tokens is not None and pack["token_count"] > max_tokens:
+        pack["token_budget_exceeded"] = True
+        pack["budget_exceeded_reason"] = (
+            "trimmable_sections_exhausted" if trimmed_sections else "no_trimmable_sections"
+        )
+        _sync_token_count(pack)
     return pack
 
 
@@ -494,8 +650,15 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         scope=mem_scope,
         include_embeddings=False,
     )
-    sessions = build_session_report(
-        context, limit=data.session_limit, include_empty=False, detail_limit=data.session_detail_limit
+    session_pool_limit = max(data.session_limit, data.session_detail_limit)
+    session_pool = build_session_report(
+        context, limit=session_pool_limit, include_empty=False, detail_limit=session_pool_limit
+    )
+    selected_details, detail_selection = _select_session_details(
+        session_pool, cutoff=cutoff, requested=data.session_detail_limit
+    )
+    session_count, session_agents, session_statuses = _session_summary_from_pool(
+        session_pool, limit=data.session_limit
     )
     pinned_memories, active_locks, unread_messages_count, pending_approvals_count = _collect_signal_fields(
         context,
@@ -530,10 +693,11 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         "pending_approvals_count": pending_approvals_count,
         "staleness": staleness,
         "sessions": {
-            "session_count": sessions.get("session_count"),
-            "agents": sessions.get("agents"),
-            "statuses": sessions.get("statuses"),
-            "details": _filter_session_details(sessions.get("details"), cutoff=cutoff),
+            "session_count": session_count,
+            "agents": session_agents,
+            "statuses": session_statuses,
+            "details": selected_details,
+            "detail_selection": detail_selection,
         },
         "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
         "knowledge_graph": knowledge_graph,
@@ -552,8 +716,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         project=project,
     )
     pack["verification"] = _verification_evidence(events=events, task_id=data.task_id)
-    if data.max_tokens is not None:
-        pack = _trim_pack_to_budget(pack, data.max_tokens)
+    pack = _trim_pack_to_budget(pack, data.max_tokens)
     audit_tool_call(
         context, tool_name="get_context_pack", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
     )

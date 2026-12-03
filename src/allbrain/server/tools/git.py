@@ -8,6 +8,8 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
+from git.exc import GitCommandError
+
 from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.models.schemas import (
     GitContextInput,
@@ -16,6 +18,7 @@ from allbrain.models.schemas import (
     UserInputError,
     WorkSummaryInput,
 )
+from allbrain.security.redaction import sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -165,16 +168,165 @@ def get_recent_changes_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=recent_changes)
 
 
+def _commit_detail(
+    sha: str,
+    summary: str,
+    author: str,
+    committed_at: str,
+    is_merge: bool,
+    commit_files: list[str],
+    additions: int,
+    deletions: int,
+) -> dict[str, Any]:
+    return {
+        "sha": sha,
+        "summary": sanitize_text(summary),
+        "author": sanitize_text(author),
+        "committed_at": committed_at,
+        "is_merge": is_merge,
+        "additions": additions,
+        "deletions": deletions,
+        "files_changed": len(commit_files),
+    }
+
+
+def _stash_commit_shas(brain: GitBrain) -> list[str] | None:
+    if brain.repo is None:
+        return []
+    try:
+        raw = brain._safe_git("stash", "list", "--format=%H")
+    except (ValueError, GitCommandError):
+        return None
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def _stash_commit_details(brain: GitBrain, shas: list[str]) -> list[dict[str, Any]] | None:
+    if not shas:
+        return []
+    args = ["log", "--no-walk=unsorted", "--numstat", "--format=%x00%H%n%s%n%an%n%cI%n%P%n", *shas]
+    try:
+        raw = brain._safe_git(*args)
+    except (ValueError, GitCommandError):
+        return None
+    details = [_commit_detail(*entry) for entry in brain._parse_log_numstat(raw)]
+    by_sha = {detail["sha"]: detail for detail in details}
+    ordered = [by_sha[sha] for sha in shas if sha in by_sha]
+    if len(ordered) != len(shas):
+        return None
+    return ordered
+
+
+def _local_branches(brain: GitBrain) -> list[str]:
+    if brain.repo is None:
+        return []
+    try:
+        raw = brain._safe_git("for-each-ref", "--format=%(refname:short)", "refs/heads")
+    except (ValueError, GitCommandError):
+        return []
+    return sorted(line.strip() for line in raw.splitlines() if line.strip())
+
+
+def _work_summary_log(
+    brain: GitBrain,
+    *,
+    limit: int,
+    since: datetime | None,
+    until: datetime | None,
+    exclude_stash: bool,
+) -> dict[str, Any] | None:
+    args = ["log"]
+    if exclude_stash:
+        args.append("--exclude=refs/stash*")
+    args.extend(["--all", "--numstat", "--format=%x00%H%n%s%n%an%n%cI%n%P%n", "-n", str(limit + 1)])
+    if since is not None:
+        args.append(f"--since={since.isoformat()}")
+    if until is not None:
+        args.append(f"--until={until.isoformat()}")
+    try:
+        raw = brain._safe_git(*args)
+    except (ValueError, GitCommandError):
+        return None
+    parsed = brain._parse_log_numstat(raw)
+    truncated = len(parsed) > limit
+    parsed = parsed[:limit]
+    files: set[str] = set()
+    additions = deletions = merges = 0
+    commits: list[dict[str, Any]] = []
+    for entry in parsed:
+        sha, summary, author, committed_at, is_merge, commit_files, commit_additions, commit_deletions = entry
+        merges += int(is_merge)
+        if not is_merge:
+            files.update(commit_files)
+            additions += commit_additions
+            deletions += commit_deletions
+        commits.append(
+            _commit_detail(
+                sha,
+                summary,
+                author,
+                committed_at,
+                is_merge,
+                commit_files,
+                commit_additions,
+                commit_deletions,
+            )
+        )
+    return {
+        "since": since.isoformat() if since else None,
+        "until": until.isoformat() if until else None,
+        "commit_count": len(parsed),
+        "work_commit_count": len(parsed) - merges,
+        "merge_commit_count": merges,
+        "additions": additions,
+        "deletions": deletions,
+        "files_changed": len(files),
+        "files": sorted(files),
+        "commits": commits,
+        "truncated": truncated,
+    }
+
+
 @handle_tool_errors
 def get_work_summary_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = WorkSummaryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     with GitBrain(context.project_path) as brain:
-        summary = brain.get_work_summary(
-            since=data.since,
-            until=data.until,
-            limit=data.limit,
-        )
+        stash_shas = _stash_commit_shas(brain)
+        summary = None
+        stash_exclusion_applied = True
+        stash_exclusion_reason: str | None = None
+        if stash_shas is None:
+            stash_exclusion_applied = False
+            stash_exclusion_reason = "stash_list_unavailable"
+        elif stash_shas:
+            summary = _work_summary_log(
+                brain,
+                limit=data.limit,
+                since=data.since,
+                until=data.until,
+                exclude_stash=True,
+            )
+            if summary is None:
+                stash_exclusion_applied = False
+                stash_exclusion_reason = "exclusion_failed"
+        if summary is None:
+            summary = brain.get_work_summary(
+                since=data.since,
+                until=data.until,
+                limit=data.limit,
+            )
+        if stash_shas is None:
+            stash_commits: list[dict[str, Any]] = []
+            stash_commit_count: int | None = None
+        else:
+            details = _stash_commit_details(brain, stash_shas)
+            stash_commits = details if details is not None else []
+            stash_commit_count = len(stash_commits) if details is not None else None
+        summary["stash_commits"] = stash_commits
+        summary["stash_commit_count"] = stash_commit_count
+        summary["stash_exclusion_applied"] = stash_exclusion_applied
+        summary["stash_exclusion_reason"] = stash_exclusion_reason
+        summary["branches"] = _local_branches(brain)
     audit_tool_call(
         context,
         tool_name="get_work_summary",

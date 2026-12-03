@@ -470,10 +470,26 @@ def _search_durable_memories(
     )
 
 
-def _durable_as_workflow_hit(hit: dict[str, Any]) -> dict[str, Any]:
-    entry = dict(hit)
-    source_id = entry.get("source_event_id")
-    entry["source_event_ids"] = [source_id] if isinstance(source_id, str) and source_id else []
+def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
+    entry = dict(item)
+    tags = item.get("tags")
+    tag_map = tags if isinstance(tags, dict) else {}
+    content = item.get("content")
+    title = content.split(";", 1)[0].strip() if isinstance(content, str) else ""
+    score = item.get("importance_score")
+    importance = int(round(float(score) * 5)) if isinstance(score, (int, float)) else 3
+    entry["kind"] = str(tag_map.get("kind") or "workflow")
+    entry["title"] = title or str(tag_map.get("task_id") or item.get("id") or "workflow")
+    source_project = tag_map.get("project")
+    source_scope = item.get("scope")
+    if isinstance(source_project, str) and source_project:
+        entry["scope"] = "project"
+    elif isinstance(source_scope, str) and source_scope:
+        entry["scope"] = source_scope
+    else:
+        entry["scope"] = "project"
+    entry["importance"] = max(1, min(5, importance))
+    entry["status"] = str(tag_map.get("status") or "active")
     return entry
 
 
@@ -557,25 +573,45 @@ def _merge_workflow_results(
     event_workflows: list[dict[str, object]],
     top_k: int,
 ) -> list[dict[str, object]]:
+    durable_ids = {str(hit["id"]) for hit in durable_hits}
+    durable_keys = {
+        (str(hit["id"]), str(hit.get("project") or hit.get("project_path") or "")) for hit in durable_hits
+    }
+    durable_source_ids = {
+        hit["source_event_id"]
+        for hit in durable_hits
+        if isinstance(hit.get("source_event_id"), str) and hit["source_event_id"]
+    }
     merged: list[dict[str, object]] = []
     seen_keys: set[tuple[str, str]] = set()
-    for hit in durable_hits:
-        project_key = str(hit.get("project") or hit.get("project_path") or "")
-        seen_keys.add((str(hit["id"]), project_key))
-        merged.append(_durable_as_workflow_hit(hit))
     for item in event_workflows:
         tags = item.get("tags")
-        project_key = str(tags.get("project") or "") if isinstance(tags, dict) else ""
-        item_key = (str(item.get("id") or ""), project_key)
+        tag_map = tags if isinstance(tags, dict) else {}
+        project_key = str(tag_map.get("project") or "")
+        item_id = str(item.get("id") or "")
+        item_key = (item_id, project_key)
+        if item_id in durable_ids and (not project_key or item_key in durable_keys):
+            continue
         if item_key in seen_keys:
             continue
+        sources = item.get("source_event_ids")
+        if isinstance(sources, (list, tuple)) and any(str(source) in durable_source_ids for source in sources):
+            continue
         seen_keys.add(item_key)
-        merged.append(item)
+        merged.append(_normalize_event_workflow(item))
+        if len(merged) >= top_k:
+            break
     return merged[:top_k]
 
 
 @handle_tool_errors
 def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    """Search durable memories and event-derived workflows.
+
+    Durable records are returned only in ``memories``; ``similar_workflows``
+    contains event-derived workflows. ``outcome_hints`` covers both sources
+    once per record.
+    """
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
     durable_hits = _search_durable_memories(
@@ -610,7 +646,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     }
     if backend == "dense":
         result["retrieval_backend"] = backend
-    hints = _outcome_hints(merged_workflows)
+    hints = _outcome_hints(_outcome_hint_candidates(durable_hits, merged_workflows))
     if hints:
         result["outcome_hints"] = hints
     tool_args: dict[str, Any] = {
@@ -630,18 +666,45 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=result)
 
 
+def _outcome_hint_candidates(
+    durable_hits: list[dict[str, Any]],
+    workflows: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*durable_hits, *workflows]:
+        tags = item.get("tags")
+        tag_map = tags if isinstance(tags, dict) else {}
+        project = item.get("project") or item.get("project_path") or tag_map.get("project") or ""
+        key = (str(item.get("id") or ""), str(project))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(item)
+    return candidates
+
+
 def _outcome_hints(workflows: list[dict[str, object]]) -> list[dict[str, object]]:
     hints: list[dict[str, object]] = []
     for item in workflows:
         tags = item.get("tags")
-        if not isinstance(tags, dict) or tags.get("kind") != "workflow":
+        project: object = None
+        if isinstance(tags, dict):
+            if tags.get("kind") != "workflow":
+                continue
+            fields = tags.get("outcome_fields")
+            present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
+            project = tags.get("project")
+        elif isinstance(tags, list):
+            present = {str(tag) for tag in tags if str(tag) in _OUTCOME_HINT_FIELDS}
+            if not present:
+                continue
+            project = item.get("project") or item.get("project_path")
+        else:
             continue
-        fields = tags.get("outcome_fields")
-        present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
         missing = [field for field in _OUTCOME_HINT_FIELDS if field not in present]
         if missing:
             hint: dict[str, object] = {"id": str(item.get("id")), "missing_fields": missing}
-            project = tags.get("project")
             if isinstance(project, str) and project:
                 hint["project"] = project
             hints.append(hint)
@@ -770,7 +833,11 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         include_embeddings: bool = False,
         include_superseded: bool = False,
     ) -> dict[str, Any]:
-        """Search durable memories first, merged with event-derived workflows, sessions, and failure patterns."""
+        """Search durable memories first, merged with event-derived workflows, sessions, and failure patterns.
+
+        Durable records appear only in ``memories``; ``similar_workflows`` holds event-derived
+        items. ``outcome_hints`` covers durable and workflow records without duplicates.
+        """
         return retrieve_memory_impl(
             context,
             query=query,

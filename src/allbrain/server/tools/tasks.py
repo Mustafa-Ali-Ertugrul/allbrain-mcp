@@ -42,6 +42,7 @@ from allbrain.server.tools._tasks import (
     get_task_or_raise,
 )
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.projections import split_dangling_edges
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
@@ -471,7 +472,7 @@ def get_task_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
     task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=limit)
     agent_state = AgentStateBuilder().build(metrics=metrics, task_state=task_state)
-    graph = TaskGraphBuilder().build(task_state)
+    graph = split_dangling_edges(TaskGraphBuilder().build(task_state))
     audit_tool_call(
         context,
         tool_name="get_task_graph",

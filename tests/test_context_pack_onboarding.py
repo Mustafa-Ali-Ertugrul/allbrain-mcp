@@ -320,5 +320,7 @@ def test_context_pack_trim_keeps_legacy_response_shape(tmp_path: Path) -> None:
 
     roomy = get_context_pack_impl(context, include_git=False, event_limit=5, max_tokens=100000)
     assert roomy.ok is True, roomy.error
-    assert "trimmed" not in roomy.data
-    assert "token_budget_exceeded" not in roomy.data
+    assert roomy.data["trimmed"] is False
+    assert roomy.data["token_budget"] == 100000
+    assert roomy.data["token_budget_exceeded"] is False
+    assert roomy.data["trimmed_sections"] == []

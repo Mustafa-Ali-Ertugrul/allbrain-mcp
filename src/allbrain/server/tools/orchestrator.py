@@ -32,9 +32,127 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.server.tools.projections import slim_orchestrate_view
+from allbrain.server.tools.projections import (
+    canonical_open_task_ids,
+    count_invalid_open_tasks,
+    is_recoverable_task,
+    select_next_open_task,
+    select_recoverable_task,
+    slim_orchestrate_view,
+    split_dangling_edges,
+    valid_open_task_ids,
+)
 
 logger = logging.getLogger(__name__)
+
+_RECOVERY_ACTIONS = frozenset({"handoff_task", "assign_task", "escalate"})
+
+
+def _rebuild_recovery_decision(
+    task: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Rebuild a recovery recommendation for a chosen blocked/failed task."""
+    task_id = str(task["task_id"])
+    owner = task.get("owner")
+    if not owner:
+        return {
+            "next_step": f"assign blocked task {task_id}",
+            "required_action": "assign_task",
+            "task_id": task_id,
+            "confidence": 0.7,
+        }
+    from allbrain.orchestrator import DeterministicScheduler
+
+    try:
+        recommendation = DeterministicScheduler().choose_agent(
+            task=task,
+            task_state=task_view,
+            exclude_agent_id=owner,
+            metrics=metrics or {},
+        )
+    except ValueError:
+        return {
+            "next_step": f"no eligible agent for handoff of {task_id}",
+            "required_action": "escalate",
+            "task_id": task_id,
+            "confidence": 0.5,
+        }
+    return {
+        "next_step": f"handoff task {task_id} to {recommendation['agent_id']}",
+        "required_action": "handoff_task",
+        "task_id": task_id,
+        "recommended_agent": recommendation["agent_id"],
+        "score": recommendation["score"],
+        "breakdown": recommendation["breakdown"],
+        "confidence": 0.85,
+    }
+
+
+def _aligned_decision_view(
+    decision: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Return a decision view that only recommends workable open or recoverable tasks."""
+    aligned = dict(decision)
+    action = aligned.get("required_action")
+    if action in _RECOVERY_ACTIONS:
+        if is_recoverable_task(task_view, aligned.get("task_id")):
+            return aligned
+        # The engine may pick an invalid blocked/failed task (for example one
+        # whose goal repeats its task_id). Fall back to the best recoverable task
+        # instead of letting the invalid one hide it.
+        fallback = select_recoverable_task(task_view)
+        if fallback is not None:
+            return _rebuild_recovery_decision(fallback, task_view, metrics)
+    open_ids = canonical_open_task_ids(task_view)
+    recommended = aligned.get("task_id")
+    if recommended in valid_open_task_ids(task_view) and action not in (None, "none"):
+        return aligned
+    candidate = select_next_open_task(task_view)
+    if candidate is not None:
+        return {
+            "next_step": f"continue task {candidate['task_id']}",
+            "required_action": "continue",
+            "task_id": candidate["task_id"],
+            "confidence": 1.0,
+        }
+    if open_ids:
+        return {"next_step": "no valid open task to continue", "required_action": "none", "confidence": 1.0}
+    return {"next_step": "no active task", "required_action": "none", "confidence": 1.0}
+
+
+def _align_orchestration_view(
+    result: dict[str, Any], metrics: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Make one canonical open-task answer across every orchestration subview."""
+    task_view = result.get("task_view") if isinstance(result.get("task_view"), dict) else {}
+    open_ids = canonical_open_task_ids(task_view)
+
+    global_view = result.get("global_view") if isinstance(result.get("global_view"), dict) else {}
+    global_view["open_tasks"] = list(open_ids)
+    global_view["open_task_count"] = len(open_ids)
+    global_view["invalid_open_task_count"] = count_invalid_open_tasks(task_view)
+
+    assignment_view = result.get("assignment_view") if isinstance(result.get("assignment_view"), dict) else {}
+    agent_queue = assignment_view.get("agent_queue") if isinstance(assignment_view.get("agent_queue"), dict) else {}
+    assignment_view["agent_queue_task_count"] = sum(
+        len(task_ids) for task_ids in agent_queue.values() if isinstance(task_ids, list)
+    )
+    assignment_view["agent_queue_scope"] = "open_tasks_with_owner"
+    result["assignment_view"] = assignment_view
+
+    decision_view = _aligned_decision_view(
+        result.get("decision_view") if isinstance(result.get("decision_view"), dict) else {},
+        task_view,
+        metrics,
+    )
+    result["decision_view"] = decision_view
+    global_view["next_step"] = decision_view["next_step"]
+    result["global_view"] = global_view
+
+    graph = result.get("task_graph")
+    if isinstance(graph, dict):
+        result["task_graph"] = split_dangling_edges(graph)
+    return result
 
 
 @handle_tool_errors
@@ -79,6 +197,7 @@ def orchestrate_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult
         raise UserInputError(base.error or "resume failed")
     engine = OrchestratedResumeEngine()
     result = engine.build_from_task_state(task_state=task_state, base=base.data, metrics=metrics)
+    result = _align_orchestration_view(result, metrics=metrics)
     result["global_view"]["orchestrator_snapshot_used"] = bool(data.use_snapshot)
     audit_tool_call(
         context,
@@ -148,8 +267,9 @@ def _register_orchestrate_project_tool(mcp, context: BrainContext) -> None:
 
         The tool reads project state (snapshots and event replay) and returns an
         orchestration view without mutating tasks or agents. readOnlyHint
-        describes this intent; it does not promise the lifecycle never writes
-        telemetry, since the call still appends an audit tool_call event.
+        describes this intent. An audit tool_call event is appended only when
+        central audit is disabled; the default server enables central audit,
+        so the call then writes nothing.
 
         Args:
             limit: Max events to process (default 10000).
