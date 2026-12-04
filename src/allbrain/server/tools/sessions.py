@@ -6,8 +6,10 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
 
-from allbrain.models.entities import utc_now
+from allbrain.events import EventType
+from allbrain.models.entities import Session, utc_now
 from allbrain.models.schemas import ToolResult, UserInputError
+from allbrain.models.session_summary import build_session_summary
 from allbrain.server.constants import EMPTY_SESSION_TTL_HOURS
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
@@ -91,15 +93,87 @@ def summarize_sessions_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=report)
 
 
+def _load_project_session(context: BrainContext, session_id: int) -> Session | None:
+    """Return the Session if *session_id* exists and belongs to the bound project."""
+    from allbrain.storage.database import open_session
+
+    project = context.repository.get_project_by_path(context.project_path)
+    if project is None:
+        return None
+    with open_session(context.repository.engine) as db:
+        session = context.repository.get_session(db, session_id)
+    if session is None or session.project_id != project.id:
+        return None
+    return session
+
+
+def _verify_project_session(context: BrainContext, session_id: int) -> bool:
+    """Return True if *session_id* exists and belongs to the bound project."""
+    return _load_project_session(context, session_id) is not None
+
+
+def _ensure_session_summary_before_close(
+    context: BrainContext,
+    session: Session,
+    *,
+    reason: str,
+    ended_at: datetime,
+) -> bool:
+    """Append a deterministic SESSION_SUMMARY if the active session does not have one yet."""
+    if session.status != "active" or session.id is None:
+        return False
+    events = context.repository.list_session_events(session.id)
+    if any(event.type == EventType.SESSION_SUMMARY.value for event in events):
+        return False
+    summary = build_session_summary(
+        session,
+        events,
+        status="closed",
+        reason=reason,
+        git={},
+        ended_at=ended_at,
+        promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
+    )
+    agent = session.agent_name or context.agent_name
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=session.id,
+        type=EventType.SESSION_SUMMARY.value,
+        source="allbrain",
+        payload=summary,
+        agent_id=agent,
+        branch=agent,
+        importance=3,
+    )
+    return True
+
+
 @handle_tool_errors
 def close_session_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Manually close an active session."""
     session_id = kwargs.get("session_id")
     if session_id is None:
         raise UserInputError("session_id is required")
-    session_id = int(session_id)
+    if isinstance(session_id, bool):
+        raise UserInputError("session_id must be an integer")
+    try:
+        session_id = int(session_id)
+    except (TypeError, ValueError) as exc:
+        raise UserInputError("session_id must be an integer") from exc
     reason = str(kwargs.get("reason", "manual"))
-    closed = context.repository.close_session(session_id, status="closed", reason=reason)
+    if "\x00" in reason:
+        raise UserInputError("null byte (\\x00) is not allowed in input")
+    session = _load_project_session(context, session_id)
+    if session is None:
+        return ToolResult(ok=False, error=f"Session {session_id} not found")
+    ended_at = utc_now()
+    summary_created = _ensure_session_summary_before_close(
+        context,
+        session,
+        reason=reason,
+        ended_at=ended_at,
+    )
+    closed = context.repository.close_session(session_id, status="closed", reason=reason, ended_at=ended_at)
     if closed is None:
         return ToolResult(ok=False, error=f"Session {session_id} not found")
     with suppress(UserInputError):
@@ -120,6 +194,7 @@ def close_session_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             "session_id": closed.id,
             "status": closed.status,
             "ended_at": closed.ended_at.isoformat() if closed.ended_at else None,
+            "summary_created": summary_created,
         },
     )
 

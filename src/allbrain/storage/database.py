@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from alembic import command
@@ -14,6 +14,8 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, create_engine
 
+from allbrain.config import default_db_path
+
 # Serializes SQLite write transactions within a single OS process. SQLite only
 # permits one writer at a time; when an MCP server handles tool calls on a
 # thread pool, multiple concurrent writers in the same process contend on the
@@ -21,7 +23,7 @@ from sqlmodel import Session, create_engine
 # in-process writer count to one (cross-process contention is still resolved by
 # SQLite's lock + PRAGMA busy_timeout), which keeps "database is locked" from
 # surfacing under multi-agent load.
-_SQLITE_WRITE_LOCK = threading.Lock()
+_SQLITE_WRITE_LOCK = threading.RLock()
 
 
 def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
@@ -69,12 +71,10 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
     and primarily effective on Unix.     Windows users should rely on NTFS
     ACLs configured at the directory level for full isolation.
     """
-    import contextlib
-
     path = Path(db_path).expanduser()
     # Create parent dir with restrictive permissions (0o700 on Unix)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError, PermissionError):
+    with suppress(OSError, PermissionError):
         os.chmod(path.parent, 0o700)
 
     # Ensure DB file exists with 0o600 before engine connects.
@@ -83,7 +83,7 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
     is_new = not path.exists()
     if is_new:
         path.touch()
-    with contextlib.suppress(OSError, PermissionError):
+    with suppress(OSError, PermissionError):
         os.chmod(path, 0o600)
 
     # Set restrictive umask for engine creation so WAL/SHM files inherit 0o600
@@ -95,10 +95,21 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
 
     # Re-assert 0o600 on the DB file after engine creation (WAL may have changed it)
     if is_new:
-        with contextlib.suppress(OSError, PermissionError):
+        with suppress(OSError, PermissionError):
             os.chmod(path, 0o600)
 
     return engine
+
+
+def resolve_engine(
+    db_path: str | Path | None = None,
+    database_url: str | None = None,
+) -> Engine:
+    """Resolve an engine from an explicit URL, ``ALLBRAIN_DATABASE_URL``, or a SQLite path."""
+    url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+    if url:
+        return create_engine_for_url(url)
+    return create_engine_for_path(db_path or default_db_path())
 
 
 def _alembic_config(engine: Engine) -> Config:
@@ -133,7 +144,8 @@ def init_db(engine: Engine) -> None:
         event_columns = {column["name"] for column in inspect(engine).get_columns("event")}
         project_columns = {column["name"] for column in inspect(engine).get_columns("project")}
         if "stream_position" in event_columns and "next_event_position" in project_columns:
-            command.stamp(config, "head")
+            command.stamp(config, "0002_stream_position")
+            command.upgrade(config, "head")
             return
         command.stamp(config, "0001_initial")
         command.upgrade(config, "head")
@@ -264,11 +276,13 @@ def open_light_write_session(engine: Engine) -> Iterator[Session]:
 def open_write_session(engine: Engine) -> Iterator[Session]:
     """Open a write transaction with ``BEGIN IMMEDIATE``.
 
-    The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent writers
-    within a single OS process (e.g. a thread pool serving MCP tool calls).
-    Cross-process contention is handled by ``PRAGMA busy_timeout=30000``,
-    which lets SQLite queue writers for up to 30 seconds before raising
-    ``"database is locked"``.
+    The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent SQLite writers
+    within a single OS process (e.g. a thread pool serving MCP tool calls),
+    acquired before checking out a connection or running ``BEGIN IMMEDIATE``
+    and held across commit/rollback and session close. Non-SQLite dialects skip
+    the SQLite lock. Cross-process contention is handled by
+    ``PRAGMA busy_timeout=30000``, which lets SQLite queue writers for up to
+    30 seconds before raising ``"database is locked"``.
 
     A single attempt is made — no generator-level retry loop.  Retrying
     inside a ``@contextmanager`` generator is unsafe because the context
@@ -277,18 +291,21 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     throw()")``.  Any retry logic should be applied *outside* this context
     manager at the call site.
     """
-    db = Session(engine, expire_on_commit=False)
-    try:
-        if engine.dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        with _SQLITE_WRITE_LOCK:
+    is_sqlite = engine.dialect.name == "sqlite"
+    with ExitStack() as stack:
+        if is_sqlite:
+            stack.enter_context(_SQLITE_WRITE_LOCK)
+        db = Session(engine, expire_on_commit=False)
+        try:
+            if is_sqlite:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             yield db
             db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 def checkpoint_sqlite(engine: Engine, *, mode: str = "PASSIVE") -> tuple[int, int, int] | None:

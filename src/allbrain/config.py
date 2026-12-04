@@ -119,3 +119,9 @@ def canonicalize_project_path(project_path: str | Path | None) -> str:
     raise PathTraversalError(
         f"Project path {canonical} is not inside any allowed root ({'; '.join(str(r) for r in roots)})"
     )
+
+
+# Sandbox mode settings: isolated, temporary SQLite; never a live DB connection.
+SANDBOX_SOURCE = "sandbox-seed"
+SANDBOX_EVENT_TYPE = "sandbox.seed.task"
+SANDBOX_AGENT_ID = "sandbox-agent"

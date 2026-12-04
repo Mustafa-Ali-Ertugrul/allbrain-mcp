@@ -116,6 +116,8 @@ def test_all_projects_skips_disallowed_roots(tmp_path: Path, monkeypatch):
 
 
 def test_promotions_are_complete_project_scoped_and_not_cached(tmp_path: Path):
+    from allbrain.models.schemas import UserInputError
+
     context = make_context(tmp_path)
     target = append(context, quarantined=True)
     assert context.repository.get_promoted_event_ids(project_path=context.project_path) == set()
@@ -126,7 +128,23 @@ def test_promotions_are_complete_project_scoped_and_not_cached(tmp_path: Path):
     other = tmp_path / "other"
     other.mkdir()
     foreign = make_context_from_repo(context.repository, other)
-    append(foreign, type="quarantine_lifted", caused_by=target.id)
+    with pytest.raises(UserInputError):
+        append(foreign, type="quarantine_lifted", caused_by=target.id)
+    foreign_project = foreign.repository.get_project_by_path(foreign.project_path)
+    with Session(foreign.repository.engine) as db:
+        db.execute(
+            insert(Event),
+            {
+                "id": "legacy-cross-project-promotion",
+                "project_id": foreign_project.id,
+                "session_id": foreign.active_session_id,
+                "type": "quarantine_lifted",
+                "payload_json": "{}",
+                "stream_position": 999,
+                "caused_by": target.id,
+            },
+        )
+        db.commit()
     assert foreign.repository.get_promoted_event_ids(project_path=foreign.project_path) == set()
 
 

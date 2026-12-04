@@ -11,7 +11,7 @@ $ uvx allbrain-agent-runtime install --codex --verify
 
 ✓ Codex config written to ~/.codex/config.json
 ✓ AllBrain MCP server found
-✓ Handshake successful (55 tools available)
+✓ Handshake successful (74 tools available)
 ✓ Test event saved
 ✓ Event read back — content matches
 ✓ List events returns recorded event

@@ -10,7 +10,7 @@ import pytest
 @pytest.fixture(scope="module")
 def sdist_file() -> Path:
     result = subprocess.run(
-        ["uv", "build", "--sdist"],
+        ["uv", "build", "--sdist", "--offline"],
         cwd=Path(__file__).parent.parent,
         capture_output=True,
         text=True,
@@ -22,7 +22,7 @@ def sdist_file() -> Path:
     sdist_files = list(dist_dir.glob("*.tar.gz"))
     if not sdist_files:
         raise RuntimeError("No sdist file found in dist/")
-    return sdist_files[0]
+    return max(sdist_files, key=lambda p: p.stat().st_mtime)
 
 
 def test_sdist_no_node_modules(sdist_file: Path) -> None:

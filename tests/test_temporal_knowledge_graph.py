@@ -13,8 +13,12 @@ def relation(context, *, target="sqlite", start="2026-01-01T00:00:00Z", end=None
         context,
         type="knowledge_relation_asserted",
         payload={
-            "subject": "allbrain", "predicate": "uses", "object": target,
-            "valid_from": start, "valid_to": end, **extra,
+            "subject": "allbrain",
+            "predicate": "uses",
+            "object": target,
+            "valid_from": start,
+            "valid_to": end,
+            **extra,
         },
     )
 
@@ -70,8 +74,11 @@ def test_storage_rejects_invalid_relation(tmp_path: Path):
     context = make_context(tmp_path)
     with pytest.raises(ValidationError):
         context.repository.append_event(
-            project_path=context.project_path, session_id=context.active_session.id,
-            type="knowledge_relation_asserted", source="agent", payload={"description": "a note"},
+            project_path=context.project_path,
+            session_id=context.active_session.id,
+            type="knowledge_relation_asserted",
+            source="agent",
+            payload={"description": "a note"},
         )
 
 

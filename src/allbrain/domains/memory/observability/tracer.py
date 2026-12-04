@@ -110,7 +110,7 @@ class Tracer:
                         cost_usd=float(event.payload.get("cost_usd", 0.0) or 0.0),
                         status=status,
                         parent_span_id=parent_span_id,
-                        attributes={"event_id": event.id, "error": event.payload.get("error")},
+                        attributes={"event_id": event.id},
                     )
                 )
         return spans

@@ -9,24 +9,13 @@ from allbrain.models.schemas import EventRead
 class ReliabilityMetrics:
     def build(self, events: list[EventRead]) -> dict[str, Any]:
         counts = Counter(event.type for event in events)
-        active_workers = {
-            event.payload.get("worker_id")
-            for event in events
-            if event.type in {"worker_started", "worker_heartbeat"} and event.payload.get("worker_id")
-        }
-        stopped_workers = {
-            event.payload.get("worker_id")
-            for event in events
-            if event.type in {"worker_stopped", "worker_stale"} and event.payload.get("worker_id")
-        }
-        active_leases = (
-            counts["lease_acquired"] + counts["lease_renewed"] - counts["lease_released"] - counts["lease_expired"]
-        )
+        active_workers = _active_workers(events)
+        active_leases = counts["lease_acquired"] - counts["lease_released"] - counts["lease_expired"]
         recoveries = counts["recovery_completed"] + counts["recovery_failed"]
         snapshots = counts["snapshot_restored"] + counts["snapshot_created"]
         return {
             "worker_uptime_ms": _worker_uptime(events),
-            "active_workers": len(active_workers - stopped_workers),
+            "active_workers": len(active_workers),
             "stale_workers": counts["worker_stale"],
             "active_leases": max(active_leases, 0),
             "expired_leases": counts["lease_expired"],
@@ -44,6 +33,19 @@ class ReliabilityMetrics:
                 "queue_backend_outages": counts["queue_backend_outage"],
             },
         }
+
+
+def _active_workers(events: list[EventRead]) -> set[str]:
+    active: set[str] = set()
+    for event in events:
+        worker_id = event.payload.get("worker_id")
+        if not isinstance(worker_id, str) or not worker_id:
+            continue
+        if event.type in {"worker_started", "worker_heartbeat"}:
+            active.add(worker_id)
+        elif event.type in {"worker_stopped", "worker_stale"}:
+            active.discard(worker_id)
+    return active
 
 
 def _worker_uptime(events: list[EventRead]) -> int:
@@ -64,9 +66,9 @@ def _queue_depth(events: list[EventRead]) -> dict[str, int]:
     depth: Counter[str] = Counter()
     for event in events:
         backend = str(event.payload.get("queue_backend") or "unknown")
-        if event.type == "queue_item_enqueued":
+        if event.type in {"queue_item_enqueued", "task_requeued"}:
             depth[backend] += 1
-        elif event.type in {"queue_item_dequeued", "task_requeued"}:
+        elif event.type == "queue_item_dequeued":
             depth[backend] = max(depth[backend] - 1, 0)
     return dict(sorted(depth.items()))
 

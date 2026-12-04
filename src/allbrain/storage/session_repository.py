@@ -3,8 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 
@@ -66,25 +67,48 @@ class SessionRepository:
         return db.get(Session, session_id)
 
     def touch_session(self, session_id: int, *, at: datetime | None = None) -> Session | None:
-        # Heartbeats are low-contention single-row UPDATEs; use a DEFERRED
-        # transaction so we don't pre-acquire the SQLite writer lock and
-        # contend with bulk event appends on the write path.
+        # Heartbeats are low-contention single-row UPDATEs, so they keep the
+        # DEFERRED light-write transaction and do not pre-acquire SQLite's
+        # writer lock the way bulk event appends do.  The conditional UPDATE
+        # must nevertheless be the *first* statement: a DEFERRED transaction
+        # that reads the row and then mutates it has to upgrade its read
+        # snapshot to a write lock, and SQLite refuses that upgrade with an
+        # immediate "database is locked" instead of invoking busy_timeout.
+        # Mutating first lets the busy handler wait for a concurrent writer.
+        stamp = at or utc_now()
         with open_light_write_session(self.engine) as db:
+            db.execute(
+                update(Session)
+                .where(col(Session.id) == session_id, col(Session.status) == "active")
+                .values(last_heartbeat_at=stamp)
+                .execution_options(synchronize_session=False)
+            )
             session = db.get(Session, session_id)
             if session is None:
                 return None
             if session.status != "active":
-                # Terminal sessions (closed/stale/empty) must not be
-                # resurrected by a hung/zombie process that wakes up after
-                # another instance reconciled its session; otherwise
-                # last_heartbeat_at drifts past ended_at and corrupts
-                # staleness accounting. Return the stored row unchanged so
-                # callers can detect the detached state.
+                # Terminal sessions (closed/stale/empty) were skipped by the
+                # UPDATE predicate, so this returns their stored row unchanged
+                # instead of resurrecting it: a hung/zombie process that wakes
+                # up after another instance reconciled its session must not push
+                # last_heartbeat_at past ended_at. These rows stay exactly as
+                # stored (naive timestamps included) because callers compare
+                # them against the equally naive ended_at; only the active row
+                # below is normalized. Row state, not the UPDATE's rowcount, is
+                # authoritative because DBAPIs disagree on matched-versus-
+                # changed counts.
                 return session
-            session.last_heartbeat_at = at or utc_now()
-            db.add(session)
-            db.commit()
-            db.refresh(session)
+            if session.last_heartbeat_at is not None and session.last_heartbeat_at.tzinfo is None:
+                # Persisted datetimes are naive; normalize the refreshed value so
+                # callers keep the timezone-aware contract they had before the
+                # conditional-UPDATE rewrite. set_committed_value avoids marking
+                # the instance dirty, which would flush a redundant UPDATE when
+                # the context manager commits.
+                set_committed_value(
+                    session,
+                    "last_heartbeat_at",
+                    session.last_heartbeat_at.replace(tzinfo=UTC),
+                )
             return session
 
     def close_session(
@@ -165,7 +189,7 @@ class SessionRepository:
                     rows = db.exec(
                         select(Event.session_id, func.max(Event.created_at))
                         .where(col(Event.session_id).in_(session_ids))
-                        .group_by(Event.session_id)
+                        .group_by(col(Event.session_id))
                     ).all()
                     last_event_at = {int(sid): ts for sid, ts in rows if sid is not None}
             for session in expired:

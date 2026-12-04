@@ -40,6 +40,7 @@ TASK_EVENT_TYPES = {
     EventType.CAPABILITY_UPDATED.value,
     EventType.QUEUE_ITEM_ENQUEUED.value,
     EventType.QUEUE_ITEM_DEQUEUED.value,
+    EventType.LEASE_ACQUIRED.value,
     EventType.WORKER_STARTED.value,
     EventType.WORKER_STOPPED.value,
 }
@@ -80,6 +81,8 @@ class TaskStateReducer:
             EventType.AGENT_HEALTH_CHANGED.value: self._handle_agent_health,
             EventType.COST_CEILING_EXCEEDED.value: self._handle_cost_violation,
             EventType.CAPABILITY_UPDATED.value: self._handle_capability_update,
+            EventType.LEASE_ACQUIRED.value: self._handle_claim_event,
+            EventType.QUEUE_ITEM_DEQUEUED.value: self._handle_claim_event,
         }
 
     def build(self, events: list[EventRead]) -> dict[str, Any]:
@@ -173,13 +176,29 @@ class TaskStateReducer:
     def _handle_task_started(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
     ) -> None:
-        """Handle TASK_STARTED event - mark task as started with owner."""
+        """Handle TASK_STARTED event - mark task as started or in_progress with owner."""
         payload = event.payload
-        task["status"] = "started"
-        task["owner"] = event.agent_id or task["owner"]
-        if event.agent_id and (not task["ownership_history"] or task["ownership_history"][-1] != event.agent_id):
-            task["ownership_history"].append(event.agent_id)
+        agent_id = payload.get("agent_id") or event.agent_id
+        if isinstance(agent_id, str) and agent_id and agent_id != "any":
+            task["owner"] = agent_id
+            if not task["ownership_history"] or task["ownership_history"][-1] != agent_id:
+                task["ownership_history"].append(agent_id)
+        has_claim = bool(payload.get("queue_item_id") or payload.get("lease_id"))
+        task["status"] = "in_progress" if (has_claim or task.get("status") == "in_progress") else "started"
         task["goal"] = payload.get("task") or payload.get("goal") or task["goal"]
+
+    def _handle_claim_event(
+        self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
+    ) -> None:
+        """Handle LEASE_ACQUIRED / QUEUE_ITEM_DEQUEUED - mark claimed task in_progress."""
+        payload = event.payload
+        agent_id = payload.get("agent_id") or event.agent_id
+        if isinstance(agent_id, str) and agent_id and agent_id != "any":
+            task["owner"] = agent_id
+            if not task["ownership_history"] or task["ownership_history"][-1] != agent_id:
+                task["ownership_history"].append(agent_id)
+        if task.get("status") not in {"completed", "deleted"}:
+            task["status"] = "in_progress"
 
     def _handle_task_blocked(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -232,10 +251,24 @@ class TaskStateReducer:
     ) -> None:
         """Handle TASK_DEPENDENCY_ADDED event - add dependency edge."""
         depends_on = event.payload.get("depends_on")
-        if isinstance(depends_on, str) and depends_on:
-            edge = {"task_id": task["task_id"], "depends_on": depends_on}
-            if edge not in deps:
-                deps.append(edge)
+        node_id = event.payload.get("node_id")
+        if not isinstance(depends_on, str) or not depends_on:
+            return
+        subtasks = task.get("subtasks", {})
+        if isinstance(node_id, str) and node_id and (node_id in subtasks or depends_on in subtasks):
+            sub = subtasks.get(node_id)
+            if isinstance(sub, dict):
+                sub_deps = sub.setdefault("depends_on", [])
+                if depends_on not in sub_deps:
+                    sub_deps.append(depends_on)
+            target_id = node_id
+        else:
+            target_id = task["task_id"]
+        if target_id == depends_on:
+            return
+        edge = {"task_id": target_id, "depends_on": depends_on}
+        if edge not in deps:
+            deps.append(edge)
 
     def _handle_handoff_created(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -386,7 +419,7 @@ class TaskStateReducer:
         queue: dict[str, list[str]] = {}
         for task_id, task in tasks.items():
             owner = task.get("owner")
-            if not owner or task.get("status") in {"completed", "failed"}:
+            if not owner or task.get("status") in {"completed", "failed", "deleted"}:
                 continue
             queue.setdefault(owner, []).append(task_id)
         for task_ids in queue.values():
