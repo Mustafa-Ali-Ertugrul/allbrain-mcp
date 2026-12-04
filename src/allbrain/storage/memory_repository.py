@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, func, or_, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session as DbSession
@@ -499,6 +499,40 @@ class MemoryRepository:
             if len(results) >= limit:
                 break
         return results
+
+    def count_memories_by_scope(
+        self,
+        project_path: str | Path | None,
+        *,
+        scope: str = "all",
+        status: str | None = "active",
+    ) -> dict[str, int]:
+        """Count stored records per searched scope, ignoring query filters.
+
+        Used by retrieval diagnostics so callers can distinguish "the global
+        store is empty" from "no global record matched this query".
+        """
+        if scope not in _QUERY_SCOPES:
+            raise UserInputError(f"invalid scope '{scope}'; allowed: project, global, all")
+        targets = ("project", "global") if scope == "all" else (scope,)
+        counts = {target: 0 for target in targets}
+        now = utc_now()
+        with open_session(self.engine) as db:
+            for target in targets:
+                statement = self._build_scope_statement(db, project_path=project_path, scope=target)
+                if statement is None:
+                    continue
+                if status is not None:
+                    statement = statement.where(MemoryRecord.status == status)
+                if status == "active":
+                    statement = statement.where(
+                        or_(
+                            col(MemoryRecord.expires_at).is_(None),
+                            col(MemoryRecord.expires_at) > now,
+                        )
+                    )
+                counts[target] = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+        return counts
 
     def list_memories(
         self,

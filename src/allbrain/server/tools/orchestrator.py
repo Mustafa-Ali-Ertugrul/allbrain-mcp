@@ -33,96 +33,18 @@ from allbrain.server.tools._shared import (
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.server.tools.projections import (
+    aligned_decision_view,
     canonical_open_task_ids,
     count_invalid_open_tasks,
-    is_recoverable_task,
-    select_next_open_task,
-    select_recoverable_task,
+    filter_agent_queue,
     slim_orchestrate_view,
     split_dangling_edges,
-    valid_open_task_ids,
 )
 
 logger = logging.getLogger(__name__)
 
-_RECOVERY_ACTIONS = frozenset({"handoff_task", "assign_task", "escalate"})
 
-
-def _rebuild_recovery_decision(
-    task: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any] | None
-) -> dict[str, Any]:
-    """Rebuild a recovery recommendation for a chosen blocked/failed task."""
-    task_id = str(task["task_id"])
-    owner = task.get("owner")
-    if not owner:
-        return {
-            "next_step": f"assign blocked task {task_id}",
-            "required_action": "assign_task",
-            "task_id": task_id,
-            "confidence": 0.7,
-        }
-    from allbrain.orchestrator import DeterministicScheduler
-
-    try:
-        recommendation = DeterministicScheduler().choose_agent(
-            task=task,
-            task_state=task_view,
-            exclude_agent_id=owner,
-            metrics=metrics or {},
-        )
-    except ValueError:
-        return {
-            "next_step": f"no eligible agent for handoff of {task_id}",
-            "required_action": "escalate",
-            "task_id": task_id,
-            "confidence": 0.5,
-        }
-    return {
-        "next_step": f"handoff task {task_id} to {recommendation['agent_id']}",
-        "required_action": "handoff_task",
-        "task_id": task_id,
-        "recommended_agent": recommendation["agent_id"],
-        "score": recommendation["score"],
-        "breakdown": recommendation["breakdown"],
-        "confidence": 0.85,
-    }
-
-
-def _aligned_decision_view(
-    decision: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Return a decision view that only recommends workable open or recoverable tasks."""
-    aligned = dict(decision)
-    action = aligned.get("required_action")
-    if action in _RECOVERY_ACTIONS:
-        if is_recoverable_task(task_view, aligned.get("task_id")):
-            return aligned
-        # The engine may pick an invalid blocked/failed task (for example one
-        # whose goal repeats its task_id). Fall back to the best recoverable task
-        # instead of letting the invalid one hide it.
-        fallback = select_recoverable_task(task_view)
-        if fallback is not None:
-            return _rebuild_recovery_decision(fallback, task_view, metrics)
-    open_ids = canonical_open_task_ids(task_view)
-    recommended = aligned.get("task_id")
-    if recommended in valid_open_task_ids(task_view) and action not in (None, "none"):
-        return aligned
-    candidate = select_next_open_task(task_view)
-    if candidate is not None:
-        return {
-            "next_step": f"continue task {candidate['task_id']}",
-            "required_action": "continue",
-            "task_id": candidate["task_id"],
-            "confidence": 1.0,
-        }
-    if open_ids:
-        return {"next_step": "no valid open task to continue", "required_action": "none", "confidence": 1.0}
-    return {"next_step": "no active task", "required_action": "none", "confidence": 1.0}
-
-
-def _align_orchestration_view(
-    result: dict[str, Any], metrics: dict[str, Any] | None = None
-) -> dict[str, Any]:
+def _align_orchestration_view(result: dict[str, Any], metrics: dict[str, Any] | None = None) -> dict[str, Any]:
     """Make one canonical open-task answer across every orchestration subview."""
     task_view = result.get("task_view") if isinstance(result.get("task_view"), dict) else {}
     open_ids = canonical_open_task_ids(task_view)
@@ -132,15 +54,27 @@ def _align_orchestration_view(
     global_view["open_task_count"] = len(open_ids)
     global_view["invalid_open_task_count"] = count_invalid_open_tasks(task_view)
 
+    # The owned queue is a worker-facing surface, so it must carry the same
+    # validity predicate as next_step. The historical open-task totals above
+    # stay untouched; queue filtering is reported on its own counter.
     assignment_view = result.get("assignment_view") if isinstance(result.get("assignment_view"), dict) else {}
+    queue_invalid_count = 0
+    if isinstance(task_view.get("agent_queue"), dict):
+        filtered_queue, queue_invalid_count = filter_agent_queue(task_view)
+        assignment_view["agent_queue"] = filtered_queue
+        # task_view can be shared with the reducer/snapshot caller, so rebuild
+        # the output projection instead of rewriting the shared queue in place.
+        task_view = {**task_view, "agent_queue": filtered_queue}
+        result["task_view"] = task_view
     agent_queue = assignment_view.get("agent_queue") if isinstance(assignment_view.get("agent_queue"), dict) else {}
     assignment_view["agent_queue_task_count"] = sum(
         len(task_ids) for task_ids in agent_queue.values() if isinstance(task_ids, list)
     )
+    assignment_view["agent_queue_invalid_task_count"] = queue_invalid_count
     assignment_view["agent_queue_scope"] = "open_tasks_with_owner"
     result["assignment_view"] = assignment_view
 
-    decision_view = _aligned_decision_view(
+    decision_view = aligned_decision_view(
         result.get("decision_view") if isinstance(result.get("decision_view"), dict) else {},
         task_view,
         metrics,

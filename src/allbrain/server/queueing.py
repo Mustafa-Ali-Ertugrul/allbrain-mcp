@@ -14,6 +14,7 @@ from allbrain.models.entities import QueueItemRecord, WorkerLeaseRecord, utc_now
 from allbrain.orchestrator.task_state import TaskStateReducer
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
+from allbrain.server.tools.projections import has_actionable_goal, queue_task_retired
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
@@ -257,7 +258,7 @@ class QueueProcessor:
                     self._recover_expired(db, project_id=project_id)
                 elif rescue_expired:
                     self._recover_expired(db, project_id=project_id, task_id=task_id)
-                blocked_tasks, completed_tasks, deleted_tasks = self._dependency_snapshot()
+                blocked_tasks, completed_tasks, deleted_tasks, task_projection = self._dependency_snapshot()
                 if task_id is not None:
                     record = self._select_target_record(
                         db,
@@ -270,6 +271,7 @@ class QueueProcessor:
                         blocked_tasks=blocked_tasks,
                         completed_tasks=completed_tasks,
                         deleted_tasks=deleted_tasks,
+                        task_projection=task_projection,
                     )
                 else:
                     record = self._select_claimable_record(
@@ -282,6 +284,7 @@ class QueueProcessor:
                         blocked_tasks=blocked_tasks,
                         completed_tasks=completed_tasks,
                         deleted_tasks=deleted_tasks,
+                        task_projection=task_projection,
                     )
                 if record is None:
                     db.commit()
@@ -319,7 +322,7 @@ class QueueProcessor:
         project_id = _current_project_id(self.context)
         if project_id is None:
             return self._preview_page([], limit)
-        blocked_tasks, completed_tasks, deleted_tasks = self._dependency_snapshot()
+        blocked_tasks, completed_tasks, deleted_tasks, task_projection = self._dependency_snapshot()
         with open_session(self.context.repository.engine) as db:
             candidates = self._claimable_candidates(
                 db,
@@ -331,6 +334,7 @@ class QueueProcessor:
                 blocked_tasks=blocked_tasks,
                 completed_tasks=completed_tasks,
                 deleted_tasks=deleted_tasks,
+                task_projection=task_projection,
             )
         return self._preview_page(candidates, limit)
 
@@ -344,8 +348,11 @@ class QueueProcessor:
         blocked_tasks: set[str],
         completed_tasks: set[str],
         deleted_tasks: set[str],
+        task_projection: dict[str, Any],
     ) -> bool:
         if record.state != "queued" or record.attempts >= self.max_attempts:
+            return False
+        if _record_is_unworkable(record, task_projection):
             return False
         agent_match = (
             record.agent_id == agent_id
@@ -377,6 +384,7 @@ class QueueProcessor:
         blocked_tasks: set[str],
         completed_tasks: set[str],
         deleted_tasks: set[str],
+        task_projection: dict[str, Any],
     ) -> list[QueueItemRecord]:
         if project_id is None:
             return []
@@ -407,6 +415,7 @@ class QueueProcessor:
                 blocked_tasks,
                 completed_tasks,
                 deleted_tasks,
+                task_projection,
             )
         ]
 
@@ -422,6 +431,7 @@ class QueueProcessor:
         blocked_tasks: set[str],
         completed_tasks: set[str],
         deleted_tasks: set[str],
+        task_projection: dict[str, Any],
     ) -> QueueItemRecord | None:
         candidates = self._claimable_candidates(
             db,
@@ -433,6 +443,7 @@ class QueueProcessor:
             blocked_tasks=blocked_tasks,
             completed_tasks=completed_tasks,
             deleted_tasks=deleted_tasks,
+            task_projection=task_projection,
         )
         return candidates[0] if candidates else None
 
@@ -449,6 +460,7 @@ class QueueProcessor:
         blocked_tasks: set[str],
         completed_tasks: set[str],
         deleted_tasks: set[str],
+        task_projection: dict[str, Any],
     ) -> QueueItemRecord | None:
         """Select the exact *task_id* across all of its rows for the project.
 
@@ -477,6 +489,7 @@ class QueueProcessor:
                 blocked_tasks,
                 completed_tasks,
                 deleted_tasks,
+                task_projection,
             ):
                 return record
         return None
@@ -540,7 +553,7 @@ class QueueProcessor:
             items.append(data)
         return {"items": items, "count": len(items)}
 
-    def _dependency_snapshot(self) -> tuple[set[str], set[str], set[str]]:
+    def _dependency_snapshot(self) -> tuple[set[str], set[str], set[str], dict[str, Any]]:
         events = self.context.repository.list_visible_events(
             project_path=self.context.project_path,
             types=[
@@ -566,7 +579,7 @@ class QueueProcessor:
             for edge in task_state.get("dependencies", [])
             if edge.get("task_id") and edge.get("depends_on") and edge["depends_on"] not in completed
         )
-        return blocked, completed, deleted
+        return blocked, completed, deleted, tasks
 
     def renew(
         self,
@@ -915,6 +928,48 @@ def _item_priority(record: QueueItemRecord) -> int:
 def _claim_sort_key(record: QueueItemRecord) -> tuple[int, datetime, str]:
     created = record.created_at.replace(tzinfo=None) if record.created_at else datetime.min
     return (-_item_priority(record), created, record.id)
+
+
+def _record_is_unworkable(record: QueueItemRecord, task_projection: dict[str, Any]) -> bool:
+    tasks = task_projection if isinstance(task_projection, dict) else {}
+    for key in (record.task_id, record.node_id):
+        task = tasks.get(key) if key else None
+        if not isinstance(task, dict):
+            continue
+        if queue_task_retired(task):
+            return True
+        goal = task.get("goal")
+        if goal is None:
+            # Claim/lease events synthesize a task projection without a goal;
+            # the queue payload is then the only goal source.
+            return _payload_goal_invalid(record)
+        task_id = task.get("task_id") or record.task_id
+        return not has_actionable_goal({**task, "task_id": task_id})
+    return _payload_goal_invalid(record)
+
+
+def _payload_goal(record: QueueItemRecord) -> str | None:
+    try:
+        payload = _loads_json(record.payload_json)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
+    goal = node.get("goal") if isinstance(node, dict) else None
+    if goal is None:
+        goal = payload.get("goal")
+    return goal if isinstance(goal, str) else None
+
+
+def _payload_goal_invalid(record: QueueItemRecord) -> bool:
+    goal = _payload_goal(record)
+    if goal is None:
+        return False
+    if not goal.strip():
+        return True
+    task_id = record.task_id
+    return bool(task_id) and goal.strip() == str(task_id).strip()
 
 
 def _payload_deps_blocked(record: QueueItemRecord, completed_tasks: set[str]) -> bool:

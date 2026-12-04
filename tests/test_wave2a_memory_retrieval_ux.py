@@ -338,6 +338,101 @@ def test_retrieve_memory_scope_all_includes_global_while_project_does_not(tmp_pa
     assert global_memory.data["id"] not in project_ids
 
 
+def test_retrieve_memory_scope_all_reports_empty_global_store(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="convention",
+        title="Project recovery rule",
+        content="Recovery worker must flush pending writes before shutdown.",
+    )
+    assert saved.ok, saved.error
+
+    result = retrieve_memory_impl(context, query="recovery", scope="all", top_k=10)
+    assert result.ok, result.error
+    assert [item["id"] for item in result.data["memories"]] == [saved.data["id"]]
+
+    search = result.data["search"]
+    assert search["requested_scope"] == "all"
+    assert search["scopes_searched"] == ["project", "global"]
+    assert search["matched"] == {"project": 1, "global": 0}
+    assert search["stored_active"] == {"project": 1, "global": 0}
+
+
+def test_retrieve_memory_reports_lexical_miss_with_stored_counts(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="gotcha",
+        title="Observability zero limit fell back to 5000",
+        content="A zero limit silently fell back to 5000 in the observability query.",
+    )
+    assert saved.ok, saved.error
+
+    miss = retrieve_memory_impl(context, query="recovery", scope="project", top_k=5)
+    assert miss.ok, miss.error
+    assert miss.data["memories"] == []
+    assert miss.data["search"] == {
+        "requested_scope": "project",
+        "scopes_searched": ["project"],
+        "matched": {"project": 0},
+        "stored_active": {"project": 1},
+    }
+
+    hit = retrieve_memory_impl(context, query="observability", scope="project", top_k=5)
+    assert hit.ok, hit.error
+    assert [item["id"] for item in hit.data["memories"]] == [saved.data["id"]]
+
+
+def test_stored_active_counts_exclude_expired_active_memories(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    active = context.repository.memories.create_memory(
+        context.project_path,
+        kind="convention",
+        title="Active recovery rule",
+        content="Recovery worker must flush pending writes before shutdown.",
+    )
+    context.repository.memories.create_memory(
+        context.project_path,
+        kind="fact",
+        title="Expired recovery fact",
+        content="Recovery worker timeout is 30 seconds.",
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    global_expired = context.repository.memories.create_memory(
+        context.project_path,
+        kind="decision",
+        title="Old global recovery decision",
+        content="Recovery worker retried forever.",
+        scope="global",
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    context.repository.memories.supersede_memory(
+        context.project_path,
+        old_memory_id=global_expired["id"],
+        title="New global recovery decision",
+        content="Recovery worker retries twice.",
+    )
+
+    listed = context.repository.memories.list_memories(context.project_path, scope="project")
+    assert [item["id"] for item in listed] == [active["id"]]
+
+    counts = context.repository.memories
+    assert counts.count_memories_by_scope(context.project_path, scope="all") == {
+        "project": 1,
+        "global": 1,
+    }
+    assert counts.count_memories_by_scope(context.project_path, scope="global", status="superseded") == {"global": 1}
+    assert counts.count_memories_by_scope(context.project_path, scope="all", status=None) == {
+        "project": 2,
+        "global": 2,
+    }
+
+    result = retrieve_memory_impl(context, query="recovery", scope="all", top_k=10)
+    assert result.ok, result.error
+    assert result.data["search"]["stored_active"] == {"project": 1, "global": 1}
+
+
 def test_get_file_history_combines_sources_and_handles_missing_symbol_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

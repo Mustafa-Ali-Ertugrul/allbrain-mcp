@@ -58,6 +58,7 @@ def test_impl_on_task_free_project_with_snapshot_returns_empty_schema(tmp_path: 
     assert data["assignment_view"] == {
         "agent_queue": {},
         "agent_queue_task_count": 0,
+        "agent_queue_invalid_task_count": 0,
         "agent_queue_scope": "open_tasks_with_owner",
     }
     assert data["handoff_view"] == {"handoffs": [], "count": 0}
@@ -99,6 +100,7 @@ def test_impl_on_project_with_tasks_still_returns_owned_queue(tmp_path: Path) ->
     assert result.data["assignment_view"] == {
         "agent_queue": {"codex": [task_id]},
         "agent_queue_task_count": 1,
+        "agent_queue_invalid_task_count": 0,
         "agent_queue_scope": "open_tasks_with_owner",
     }
     assert result.data["decision_view"]["required_action"] == "continue"

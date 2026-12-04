@@ -19,6 +19,8 @@ from pathlib import Path
 
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.orchestrator import orchestrate_project_impl
+from allbrain.server.tools.projections import rebuild_recovery_decision, slim_resume_view
+from allbrain.server.tools.snapshots import create_snapshot_impl, resume_project_impl
 from allbrain.server.tools.tasks import (
     add_task_dependency_impl,
     assign_task_impl,
@@ -309,5 +311,212 @@ def test_failed_invalid_task_does_not_hide_owned_valid_failed_task(tmp_path: Pat
         assert decision["score"] > 0
         assert decision["breakdown"]
         assert "failed_invalid" not in str(decision)
+    finally:
+        context.repository.close()
+
+
+def test_rebuild_recovery_decision_escalates_on_malformed_scheduler_input() -> None:
+    task = {
+        "task_id": "task_needs_handoff",
+        "goal": "Fix the failing job",
+        "owner": "codex",
+        "kind": "implementation",
+    }
+    task_view = {"tasks": {"task_needs_handoff": task}, "agent_queue": {}}
+
+    # A metrics entry with the wrong shape makes the scheduler read a missing key.
+    malformed_metrics = rebuild_recovery_decision(
+        task, task_view, {"claude": {"total_tasks": 1, "secret": "s3cr3t-value"}}
+    )
+    assert malformed_metrics["required_action"] == "escalate"
+    assert malformed_metrics["task_id"] == "task_needs_handoff"
+    assert malformed_metrics["error_type"] == "KeyError"
+    assert "claude" not in str(malformed_metrics)
+    assert "s3cr3t-value" not in str(malformed_metrics)
+
+    # A task payload with a non-iterable skill list raises TypeError in the scheduler.
+    malformed_task = {
+        "task_id": "task_bad_payload",
+        "goal": "Fix the failing job",
+        "owner": "codex",
+        "kind": "implementation",
+        "required_skills": 7,
+    }
+    malformed_task_view = {"tasks": {"task_bad_payload": malformed_task}, "agent_queue": {}}
+    malformed_task_decision = rebuild_recovery_decision(malformed_task, malformed_task_view, {})
+    assert malformed_task_decision["required_action"] == "escalate"
+    assert malformed_task_decision["task_id"] == "task_bad_payload"
+    assert malformed_task_decision["error_type"] == "TypeError"
+
+
+def test_resume_project_reports_canonical_task_counts(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    try:
+        _seed_inconsistent_project(context)
+        for use_snapshot in (False, True):
+            if use_snapshot:
+                assert create_snapshot_impl(context, limit=200).ok
+
+            orchestrated = orchestrate_project_impl(
+                context, detail="full", include_git=False, use_snapshot=use_snapshot, limit=200
+            )
+            assert orchestrated.ok is True, orchestrated.error
+            task_view = orchestrated.data["task_view"]
+            expected_counts = {
+                "open_task_count": len(task_view["open_task_ids"]),
+                "completed_task_count": len(task_view["completed_task_ids"]),
+                "deleted_task_count": len(task_view["deleted_task_ids"]),
+                "invalid_open_task_count": orchestrated.data["global_view"]["invalid_open_task_count"],
+            }
+
+            for detail in ("slim", "full"):
+                resumed = resume_project_impl(
+                    context, detail=detail, include_git=False, use_snapshot=use_snapshot, limit=200
+                )
+                assert resumed.ok is True, resumed.error
+                for key, value in expected_counts.items():
+                    assert resumed.data.get(key) == value, (use_snapshot, detail, key)
+                if detail == "full":
+                    for key, value in expected_counts.items():
+                        assert resumed.data["global_view"].get(key) == value, (use_snapshot, key)
+    finally:
+        context.repository.close()
+
+
+def _expected_label(task_id: str, tasks: dict) -> str:
+    goal = tasks.get(task_id, {}).get("goal")
+    return goal if isinstance(goal, str) and goal.strip() else task_id
+
+
+def test_resume_project_task_arrays_match_canonical_counts(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    try:
+        _seed_inconsistent_project(context)
+        # Two canonical tasks share one legacy completion label. The state
+        # machine dedupes the label, so its completed list is shorter than the
+        # reducer's completed id set.
+        for task_id in ("dup_one", "dup_two"):
+            assert create_task_impl(
+                context, task_id=task_id, goal="Shared completion label", kind="implementation", priority=1
+            ).ok
+            assert save_event_impl(context, type="task_completed", payload={"task_id": task_id}, agent_id="codex").ok
+
+        for use_snapshot in (False, True):
+            if use_snapshot:
+                assert create_snapshot_impl(context, limit=200).ok
+
+            orchestrated = orchestrate_project_impl(
+                context, detail="full", include_git=False, use_snapshot=use_snapshot, limit=200
+            )
+            assert orchestrated.ok is True, orchestrated.error
+            task_view = orchestrated.data["task_view"]
+            open_ids = task_view["open_task_ids"]
+            completed_ids = task_view["completed_task_ids"]
+            assert len(open_ids) == 6
+            assert len(completed_ids) == 2
+            tasks = task_view["tasks"]
+            expected_open = [_expected_label(task_id, tasks) for task_id in open_ids]
+            expected_completed = [_expected_label(task_id, tasks) for task_id in completed_ids]
+            # Entries are labels, not IDs, and duplicate goals keep one entry per
+            # canonical task so the array length still equals the reducer count.
+            assert sorted(expected_open) == sorted(
+                [
+                    "Ship the valid task",
+                    "Ship the second valid task",
+                    "objective",
+                    "task_456",
+                    "8",
+                    "Was deleted",
+                ]
+            )
+            assert expected_completed == ["Shared completion label", "Shared completion label"]
+
+            for detail in ("slim", "full"):
+                resumed = resume_project_impl(
+                    context, detail=detail, include_git=False, use_snapshot=use_snapshot, limit=200
+                )
+                assert resumed.ok is True, resumed.error
+                assert resumed.data["open_tasks"] == expected_open, (use_snapshot, detail)
+                assert resumed.data["completed"] == expected_completed, (use_snapshot, detail)
+                assert len(resumed.data["open_tasks"]) == resumed.data["open_task_count"]
+                assert len(resumed.data["completed"]) == resumed.data["completed_task_count"]
+                if detail == "full":
+                    global_view = resumed.data["global_view"]
+                    assert global_view["open_tasks"] == expected_open, use_snapshot
+                    assert global_view["completed_tasks"] == expected_completed, use_snapshot
+    finally:
+        context.repository.close()
+
+
+def test_slim_resume_view_distinguishes_capped_lists_from_totals() -> None:
+    slim = slim_resume_view(
+        {
+            "open_task_count": 50,
+            "completed_task_count": 23,
+            "open_tasks": [f"open-{index}" for index in range(50)],
+            "completed": [f"done-{index}" for index in range(23)],
+        }
+    )
+
+    assert slim["open_task_count"] == 50
+    assert len(slim["open_tasks"]) == 20
+    assert slim["open_tasks_truncated"] is True
+    assert slim["completed_task_count"] == 23
+    assert len(slim["completed"]) == 20
+    assert slim["completed_truncated"] is True
+
+    short = slim_resume_view({"open_tasks": ["open"], "completed": ["done"]})
+    assert short["open_tasks"] == ["open"]
+    assert short["open_tasks_truncated"] is False
+    assert short["completed"] == ["done"]
+    assert short["completed_truncated"] is False
+
+
+def test_resume_project_next_step_matches_orchestrate_canonical_decision(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    try:
+        _seed_inconsistent_project(context)
+        for use_snapshot in (False, True):
+            if use_snapshot:
+                assert create_snapshot_impl(context, limit=200).ok
+
+            orchestrated = orchestrate_project_impl(
+                context, detail="slim", include_git=False, use_snapshot=use_snapshot, limit=200
+            )
+            assert orchestrated.ok is True, orchestrated.error
+            expected_next_step = orchestrated.data["next_step"]
+            assert expected_next_step == "continue task task_valid"
+
+            for detail in ("slim", "full"):
+                resumed = resume_project_impl(
+                    context, detail=detail, include_git=False, use_snapshot=use_snapshot, limit=200
+                )
+                assert resumed.ok is True, resumed.error
+                assert resumed.data.get("next_step") == expected_next_step, (use_snapshot, detail)
+                if detail == "full":
+                    assert resumed.data["decision_view"]["next_step"] == expected_next_step
+                    assert resumed.data["global_view"]["next_step"] == expected_next_step
+                    assert "task_deleted_started" not in str(resumed.data["decision_view"])
+    finally:
+        context.repository.close()
+
+
+def test_resume_project_keeps_blocker_reminder_over_canonical_open_task(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    try:
+        assert create_task_impl(context, goal="ship csv parser", kind="implementation", priority=3).ok
+        assert save_event_impl(
+            context, type="task_blocked", payload={"task_id": "task-index", "reason": "waiting on design"}
+        ).ok
+
+        for use_snapshot in (False, True):
+            resumed = resume_project_impl(
+                context, detail="full", include_git=False, use_snapshot=use_snapshot, limit=200
+            )
+            assert resumed.ok is True, resumed.error
+            assert resumed.data["blocked"], use_snapshot
+            assert resumed.data["next_step"] == "Resolve blockers first", use_snapshot
+            assert resumed.data["global_view"]["next_step"] == "Resolve blockers first", use_snapshot
+            assert resumed.data["open_task_count"] == 2, use_snapshot
     finally:
         context.repository.close()

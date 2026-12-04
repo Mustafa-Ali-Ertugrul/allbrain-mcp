@@ -574,9 +574,7 @@ def _merge_workflow_results(
     top_k: int,
 ) -> list[dict[str, object]]:
     durable_ids = {str(hit["id"]) for hit in durable_hits}
-    durable_keys = {
-        (str(hit["id"]), str(hit.get("project") or hit.get("project_path") or "")) for hit in durable_hits
-    }
+    durable_keys = {(str(hit["id"]), str(hit.get("project") or hit.get("project_path") or "")) for hit in durable_hits}
     durable_source_ids = {
         hit["source_event_id"]
         for hit in durable_hits
@@ -604,13 +602,42 @@ def _merge_workflow_results(
     return merged[:top_k]
 
 
+def _search_diagnostics(
+    context: BrainContext,
+    *,
+    scope: str,
+    all_projects: bool,
+    durable_hits: list[dict[str, Any]],
+) -> dict[str, object]:
+    scopes = ["project", "global"] if scope == "all" else [scope]
+    matched = {name: 0 for name in scopes}
+    for hit in durable_hits:
+        hit_scope = str(hit.get("scope") or "")
+        if hit_scope in matched:
+            matched[hit_scope] += 1
+    diagnostics: dict[str, object] = {
+        "requested_scope": scope,
+        "scopes_searched": scopes,
+        "matched": matched,
+    }
+    if all_projects and scope != "global":
+        diagnostics["all_projects"] = True
+    else:
+        diagnostics["stored_active"] = context.repository.memories.count_memories_by_scope(
+            context.project_path, scope=scope
+        )
+    return diagnostics
+
+
 @handle_tool_errors
 def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Search durable memories and event-derived workflows.
 
     Durable records are returned only in ``memories``; ``similar_workflows``
-    contains event-derived workflows. ``outcome_hints`` covers both sources
-    once per record.
+    contains event-derived workflows. ``search`` reports which scopes were
+    searched, how many records matched per scope, and how many active records
+    are stored per scope so an empty result set can be interpreted correctly.
+    ``outcome_hints`` covers both sources once per record.
     """
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -643,6 +670,12 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         "memories": durable_hits,
         "similar_workflows": merged_workflows,
         "failure_patterns": failure_patterns,
+        "search": _search_diagnostics(
+            context,
+            scope=opts["scope"],
+            all_projects=opts["all_projects"],
+            durable_hits=durable_hits,
+        ),
     }
     if backend == "dense":
         result["retrieval_backend"] = backend

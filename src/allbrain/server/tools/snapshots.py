@@ -18,7 +18,7 @@ from allbrain.models.schemas import (
     UserInputError,
 )
 from allbrain.server.context import BrainContext
-from allbrain.server.tools._events import load_events_through_cursor
+from allbrain.server.tools._events import load_events_through_cursor, load_task_projection
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
@@ -26,7 +26,11 @@ from allbrain.server.tools._shared import (
 from allbrain.server.tools._snapshot import snapshot_to_dict
 from allbrain.server.tools._tasks import semantic_event_count
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.server.tools.projections import slim_intent_view, slim_resume_view
+from allbrain.server.tools.projections import (
+    apply_canonical_task_view,
+    slim_intent_view,
+    slim_resume_view,
+)
 
 # Imports from allbrain.snapshot, allbrain.resume, and allbrain.storage.snapshot_repo
 # are done locally inside functions to avoid circular import chains.
@@ -35,9 +39,10 @@ logger = logging.getLogger(__name__)
 
 
 class _ResumeEventReader:
-    def __init__(self, events, raw_events):
+    def __init__(self, events, raw_events, *, delta_only: bool = False):
         self.events = events
         self.positions = {event.id: event.stream_position for event in raw_events}
+        self.delta_only = delta_only
 
     def list_events(self, *, project_path, limit=50):
         return self.events
@@ -158,8 +163,39 @@ def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapsh
     raw = ([cursor] if cursor else []) + events
     return (
         events,
-        _ResumeEventReader(events, raw),
+        _ResumeEventReader(events, raw, delta_only=True),
         _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=raw),
+    )
+
+
+def _load_task_projection_from_snapshot_delta(
+    snapshot: Any, events: list[Any]
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Project tasks from an already-fetched snapshot plus its delta events.
+
+    ``resume_project_impl`` already holds a compatible snapshot and the exact
+    events after its cursor. Re-reading both through ``load_task_projection``
+    repeats database work on the hot snapshot-resume path, so this reuses the
+    in-memory inputs. Returns None when the snapshot cannot seed the reducer,
+    letting the caller fall back to the generic projection.
+    """
+    from allbrain.orchestrator import TaskStateReducer
+    from allbrain.orchestrator.metrics import AgentPerformanceReducer
+    from allbrain.snapshot.adapters import SnapshotAdapter
+    from allbrain.snapshot.versions import is_compatible
+
+    if snapshot is None:
+        return None
+    adapted = SnapshotAdapter().adapt(snapshot)
+    if not is_compatible(adapted.metadata):
+        return None
+    task_state = dict(adapted.state.get("task_view", {}))
+    metrics = dict(adapted.state.get("agent_metrics", {}))
+    if not events:
+        return task_state, metrics
+    return (
+        TaskStateReducer().apply_events(task_state, events),
+        AgentPerformanceReducer().apply_events(metrics, events),
     )
 
 
@@ -242,6 +278,20 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         include_git=data.include_git,
         use_snapshot=data.use_snapshot,
     )
+    task_view: dict[str, Any] | None = None
+    metrics: dict[str, Any] = {}
+    if data.use_snapshot and reader.delta_only:
+        projection = _load_task_projection_from_snapshot_delta(snapshots.snapshot, events)
+        if projection is not None:
+            task_view, metrics = projection
+    if task_view is None:
+        task_view, metrics = load_task_projection(
+            context,
+            project_id=project.id,
+            batch_size=data.limit,
+            use_snapshot=data.use_snapshot,
+        )
+    resume = apply_canonical_task_view(resume, task_view, metrics)
     audit_tool_call(
         context,
         tool_name="resume_project",

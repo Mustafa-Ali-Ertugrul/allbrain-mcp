@@ -389,6 +389,8 @@ def test_memory_repository_crud_isolation_supersede_pin_forget_and_search(tmp_pa
         assert repo.memories.get_memory(mg["id"], project_path=proj_b) is not None
         assert len(repo.memories.list_memories(proj_b, scope="global")) == 1
         assert len(repo.memories.list_memories(proj_a, scope="all")) == 2
+        assert repo.memories.count_memories_by_scope(proj_a, scope="all") == {"project": 1, "global": 1}
+        assert repo.memories.count_memories_by_scope(proj_a, scope="global") == {"global": 1}
 
         # Expired memory excluded from list & search
         repo.memories.create_memory(

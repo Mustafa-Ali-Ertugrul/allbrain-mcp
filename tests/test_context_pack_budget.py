@@ -206,3 +206,48 @@ def test_pack_size_measures_characters_not_tokens() -> None:
     payload = {"k": "x" * 400}
     assert _pack_size(payload) == len(json.dumps(payload, ensure_ascii=False, default=str))
     assert _pack_size(payload) > 400
+
+
+def test_session_detail_returned_after_budget_trim(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    _seed_pack(context, events=100)
+    for index in range(10):
+        assert context.repository.create_session(context.project_path, f"agent-{index}-{'x' * 600}")
+
+    common_kwargs = {
+        "include_git": False,
+        "session_limit": 20,
+        "session_detail_limit": 10,
+        "event_limit": 100,
+    }
+
+    base = get_context_pack_impl(context, **common_kwargs)
+    assert base.ok is True, base.error
+    base_selection = base.data["sessions"]["detail_selection"]
+    assert len(base.data["sessions"]["details"]) == 10
+    assert base_selection["requested"] == 10
+    assert base_selection["returned"] == 10
+    assert base_selection["available"] == 11
+    assert base_selection["out_of_window"] == 0
+    assert base_selection["backfilled"] == 0
+    assert base_selection["backfilled_from_outside_window"] is False
+    assert base_selection["shortfall_reason"] is None
+
+    for max_tokens, expected_details in ((6000, 2), (200, 0)):
+        result = get_context_pack_impl(context, max_tokens=max_tokens, **common_kwargs)
+        assert result.ok is True, result.error
+        pack = result.data
+        sessions = pack["sessions"]
+        selection = sessions["detail_selection"]
+
+        assert len(sessions["details"]) == expected_details
+        assert selection["requested"] == 10
+        assert selection["returned"] == len(sessions["details"])
+        assert selection["available"] == 11
+        assert selection["out_of_window"] == 0
+        assert selection["backfilled"] == 0
+        assert selection["backfilled_from_outside_window"] is False
+        assert selection["shortfall_reason"] == "trimmed_by_budget"
+
+        assert pack["token_count"] == math.ceil(_pack_size(pack) / 4)
+        assert pack["token_budget_exceeded"] == (pack["token_count"] > max_tokens)

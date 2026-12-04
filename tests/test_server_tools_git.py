@@ -339,4 +339,3 @@ class TestGetWorkSummaryStashIsolation:
         assert summary["stash_exclusion_applied"] is True
         assert summary["stash_exclusion_reason"] is None
         assert summary["branches"] == []
-

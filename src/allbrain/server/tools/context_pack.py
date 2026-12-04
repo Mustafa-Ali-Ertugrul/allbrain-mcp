@@ -181,6 +181,26 @@ def _select_session_details(
     return selected, selection
 
 
+def _sync_session_detail_selection(pack: dict[str, Any]) -> None:
+    """Keep ``detail_selection.returned`` consistent with the trimmed ``details`` list.
+
+    Only ``returned`` and ``shortfall_reason`` are refreshed. ``available``,
+    ``out_of_window`` and ``backfilled`` describe the pre-trim selection pool
+    and are intentionally preserved.
+    """
+    sessions = pack.get("sessions")
+    if not isinstance(sessions, dict):
+        return
+    selection = sessions.get("detail_selection")
+    details = sessions.get("details")
+    if not isinstance(selection, dict) or not isinstance(details, list):
+        return
+    previous_returned = selection.get("returned")
+    selection["returned"] = len(details)
+    if isinstance(previous_returned, int) and len(details) < previous_returned:
+        selection["shortfall_reason"] = "trimmed_by_budget"
+
+
 def _session_summary_from_pool(pool: Any, *, limit: int) -> tuple[int, dict[str, int], dict[str, int]]:
     """Recompute the summary counts for the first ``limit`` pool rows.
 
@@ -253,27 +273,91 @@ def _load_recent_events(
     return events, False
 
 
+def _event_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, dict):
+        return _parse_iso(value.get("created_at"))
+    return _parse_iso(getattr(value, "created_at", None))
+
+
+def _latest_timestamp(events: list[Any]) -> datetime | None:
+    timestamps = [parsed for event in events if (parsed := _event_timestamp(event)) is not None]
+    return max(timestamps) if timestamps else None
+
+
+def _file_history_scan_limit(event_limit: int) -> int:
+    """Bounded scan width for file-bearing events.
+
+    The page used for ``recent_events`` can be fully consumed by session noise,
+    so file history reads its own wider, still bounded slice. The bound keeps
+    the lookup deterministic and independent of total project history.
+    """
+    return min(max(event_limit * 10, 200), 1000)
+
+
+def _load_file_events(
+    context: BrainContext,
+    *,
+    cutoff: datetime,
+    event_limit: int,
+    exclude_audit: bool,
+    window_fallback: bool,
+) -> list[Any]:
+    exclude_types = set(_AUDIT_EVENT_TYPES) if exclude_audit else None
+    events = context.repository.list_visible_events(
+        project_path=context.project_path,
+        since=None if window_fallback else cutoff,
+        exclude_types=exclude_types,
+        limit=_file_history_scan_limit(event_limit),
+    )
+    return [event for event in events if getattr(event, "file_path", None)]
+
+
 def _build_staleness(
     *,
-    events: list[Any],
+    source_events: list[Any],
+    returned_events: list[Any],
     window_hours: int,
     window_fallback: bool,
     now: datetime,
 ) -> dict[str, Any]:
-    timestamps = [parsed for event in events if (parsed := _parse_iso(getattr(event, "created_at", None))) is not None]
-    latest_dt = max(timestamps) if timestamps else None
-    hours_since = round(max(0.0, (now - latest_dt).total_seconds()) / 3600.0, 2) if latest_dt else None
+    """Distinguish the source store's latest event from the returned page's freshness.
+
+    ``latest_event_at``/``source_latest_event_at`` describe the widest bounded
+    event slice consulted (the event store), while ``returned_latest_event_at``
+    and ``returned_event_count`` describe the events actually returned after
+    filtering and budget trimming. A pack whose returned page was trimmed to
+    zero therefore reports a source timestamp but no returned-page timestamp.
+    """
+    source_latest = _latest_timestamp(source_events)
+    returned_latest = _latest_timestamp(returned_events)
+    hours_since = round(max(0.0, (now - source_latest).total_seconds()) / 3600.0, 2) if source_latest else None
     reasons: list[str] = []
     if window_fallback:
         reasons.append("window_fallback")
     if hours_since is not None and hours_since > window_hours:
         reasons.append("latest_event_stale")
+    source_iso = source_latest.isoformat() if source_latest else None
     return {
         "is_stale": bool(reasons),
         "reasons": reasons,
-        "latest_event_at": latest_dt.isoformat() if latest_dt else None,
+        "latest_event_at": source_iso,
         "hours_since_last_event": hours_since,
+        "source_latest_event_at": source_iso,
+        "returned_latest_event_at": returned_latest.isoformat() if returned_latest else None,
+        "returned_event_count": len(returned_events),
     }
+
+
+def _refresh_returned_page_freshness(pack: dict[str, Any]) -> None:
+    """Recompute returned-page staleness fields after a trim stage drops events."""
+    staleness = pack.get("staleness")
+    if not isinstance(staleness, dict):
+        return
+    events = pack.get("recent_events")
+    returned = events if isinstance(events, list) else []
+    returned_latest = _latest_timestamp(returned)
+    staleness["returned_latest_event_at"] = returned_latest.isoformat() if returned_latest else None
+    staleness["returned_event_count"] = len(returned)
 
 
 def _pack_size(pack: dict[str, Any]) -> int:
@@ -396,12 +480,18 @@ def _verification_evidence(*, events: list[Any], task_id: str | None) -> dict[st
     if not task_id:
         return no_evidence
     latest = None
+    latest_ts: datetime | None = None
     for event in events:
         if getattr(event, "type", None) not in _EVIDENCE_EVENT_TYPES:
             continue
         payload = getattr(event, "payload", None)
-        if isinstance(payload, dict) and payload.get("task_id") == task_id:
-            latest = event
+        if not isinstance(payload, dict) or payload.get("task_id") != task_id:
+            continue
+        parsed = _parse_iso(getattr(event, "created_at", None))
+        if parsed is None or (latest_ts is not None and parsed <= latest_ts):
+            continue
+        latest = event
+        latest_ts = parsed
     if latest is None:
         return no_evidence
     created_at = getattr(latest, "created_at", None)
@@ -525,6 +615,7 @@ def _apply_trim_stage(pack: dict[str, Any], stage: int) -> list[str]:
         changed.extend(_shrink_project_lists(pack.get("project"), max_items=2))
     else:
         changed.extend(_shrink_project_lists(pack.get("project"), max_items=0))
+    _refresh_returned_page_freshness(pack)
     return changed
 
 
@@ -574,12 +665,13 @@ def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int | None) -> dict[s
         stage += 1
         pack["trimmed"] = bool(trimmed_sections)
         pack["trimmed_sections"] = sorted(set(trimmed_sections))
+        _sync_session_detail_selection(pack)
         _sync_token_count(pack)
+    _sync_session_detail_selection(pack)
+    _sync_token_count(pack)
     if max_tokens is not None and pack["token_count"] > max_tokens:
         pack["token_budget_exceeded"] = True
-        pack["budget_exceeded_reason"] = (
-            "trimmable_sections_exhausted" if trimmed_sections else "no_trimmable_sections"
-        )
+        pack["budget_exceeded_reason"] = "trimmable_sections_exhausted" if trimmed_sections else "no_trimmable_sections"
         _sync_token_count(pack)
     return pack
 
@@ -657,15 +749,26 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     selected_details, detail_selection = _select_session_details(
         session_pool, cutoff=cutoff, requested=data.session_detail_limit
     )
-    session_count, session_agents, session_statuses = _session_summary_from_pool(
-        session_pool, limit=data.session_limit
-    )
+    session_count, session_agents, session_statuses = _session_summary_from_pool(session_pool, limit=data.session_limit)
     pinned_memories, active_locks, unread_messages_count, pending_approvals_count = _collect_signal_fields(
         context,
         include_global_memory=data.include_global_memory,
     )
+    recent_events = _filter_events(
+        [event.model_dump(mode="json") for event in events],
+        cutoff=None if window_fallback else cutoff,
+        limit=data.event_limit,
+    )
+    file_events = _load_file_events(
+        context,
+        cutoff=cutoff,
+        event_limit=data.event_limit,
+        exclude_audit=data.exclude_audit,
+        window_fallback=window_fallback,
+    )
     staleness = _build_staleness(
-        events=events,
+        source_events=events,
+        returned_events=recent_events,
         window_hours=data.window_hours,
         window_fallback=window_fallback,
         now=now,
@@ -701,14 +804,10 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         },
         "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
         "knowledge_graph": knowledge_graph,
-        "recent_events": _filter_events(
-            [event.model_dump(mode="json") for event in events],
-            cutoff=None if window_fallback else cutoff,
-            limit=data.event_limit,
-        ),
+        "recent_events": recent_events,
         "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": True},
     }
-    pack["file_history"] = _file_history(events)
+    pack["file_history"] = _file_history(file_events)
     pack["next_step_provenance"] = _next_step_provenance(
         task_id=data.task_id,
         task=task,
