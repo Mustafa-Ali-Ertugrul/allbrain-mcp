@@ -65,7 +65,8 @@ def append_selection_decision(
 
 def observability_project_and_limit(context: BrainContext, kwargs: dict[str, Any]) -> tuple[str, int]:
     project_path = context.project_path
-    limit = int(kwargs.get("limit", 5000) or 5000)
+    raw_limit = kwargs.get("limit", 5000)
+    limit = 5000 if raw_limit is None or raw_limit == "" or raw_limit is False else int(raw_limit)
     if limit < 1 or limit > 50000:
         raise UserInputError("limit must be between 1 and 50000")
     return project_path, limit

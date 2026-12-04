@@ -35,9 +35,7 @@ def test_desc_hidden_page_preserves_raw_cursor(tmp_path: Path):
     assert first.data["events"] == []
     assert first.data["has_more"] is True
     assert first.data["next_cursor"] == hidden.id
-    second = list_events_impl(
-        context, order="desc", limit=1, type="task_completed", cursor=first.data["next_cursor"]
-    )
+    second = list_events_impl(context, order="desc", limit=1, type="task_completed", cursor=first.data["next_cursor"])
     assert [event["id"] for event in second.data["events"]] == [visible.id]
     assert second.data["has_more"] is False
 

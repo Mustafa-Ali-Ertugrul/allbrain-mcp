@@ -29,30 +29,33 @@ class StateEngine:
             state["git"] = git or {}
             return state
 
-        # Full replay: apply all events from base_state forward.
-        final_machine = StateMachine(ProjectState.from_dict(base_state))
-        for event in events:
-            final_machine.apply(event)
-        final_state = final_machine.get_state().to_dict()
+        # Single pass: apply delta events onto a copy of base_state and slice
+        # out only newly appended items for append-strategy merger fields.
+        initial_state = ProjectState.from_dict(base_state)
+        completed_offset = len(initial_state.completed_tasks)
+        failures_offset = len(initial_state.failures)
+        blocked_offset = len(initial_state.blocked)
+        tool_usage_offset = len(initial_state.tool_usage)
 
-        # Delta replay: only append-strategy fields need the delta path.
-        # Non-append fields (goal, working_files, open_tasks, etc.) are
-        # taken directly from final_state.
-        delta_machine = StateMachine()
+        machine = StateMachine(initial_state)
         for event in events:
-            delta_machine.apply(event)
-        delta_state = delta_machine.get_state().to_dict()
+            machine.apply(event)
+        final_state = machine.get_state().to_dict()
 
-        # Override delta fields with final_state values for non-append fields
-        # so the merger only sees meaningful diffs on append-only lists.
-        delta_state["goal"] = final_state["goal"]
-        delta_state["working_files"] = final_state["working_files"]
-        delta_state["open_tasks"] = final_state["open_tasks"]
-        delta_state["open_task_refs"] = final_state.get("open_task_refs", {})
-        delta_state["last_event_id"] = final_state["last_event_id"]
-        delta_state["last_working_file"] = final_state["last_working_file"]
-        delta_state["event_count"] = len(events)
-        delta_state["git"] = git or {}
+        delta_state: dict[str, Any] = {
+            "goal": final_state["goal"],
+            "working_files": final_state["working_files"],
+            "open_tasks": final_state["open_tasks"],
+            "open_task_refs": final_state.get("open_task_refs", {}),
+            "completed_tasks": final_state["completed_tasks"][completed_offset:],
+            "failures": final_state["failures"][failures_offset:],
+            "blocked": final_state["blocked"][blocked_offset:],
+            "tool_usage": final_state["tool_usage"][tool_usage_offset:],
+            "last_event_id": final_state["last_event_id"],
+            "last_working_file": final_state["last_working_file"],
+            "event_count": len(events),
+            "git": git or {},
+        }
         return self.merger.merge(base_state, delta_state)
 
 

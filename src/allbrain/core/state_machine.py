@@ -70,8 +70,10 @@ class StateMachine:
     _HANDLER: dict[EventType, str] = {
         EventType.TOOL_CALL: "_record_tool_usage",
         EventType.GOAL_SET: "_apply_goal_set",
+        EventType.TASK_CREATED: "_apply_task_created",
         EventType.TASK_STARTED: "_apply_task_started",
         EventType.TASK_COMPLETED: "_apply_task_completed",
+        EventType.TASK_FAILED: "_apply_failure",
         EventType.TASK_UPDATED: "_apply_task_updated",
         EventType.TASK_DELETED: "_apply_task_deleted",
         EventType.FILE_MODIFIED: "_apply_file_modified",
@@ -82,6 +84,21 @@ class StateMachine:
     def __init__(self, state: ProjectState | None = None) -> None:
         self.state = state or ProjectState()
         self._applied_event_ids: set[str] = set()
+        self._failure_refs: list[tuple[str | None, str | None]] = [
+            self._failure_ref_from_payload(failure) for failure in self.state.failures
+        ]
+        self._tool_usage_index: dict[str, int] = {
+            usage["event_id"]: index
+            for index, usage in enumerate(self.state.tool_usage)
+            if isinstance(usage, dict) and isinstance(usage.get("event_id"), str)
+        }
+        open_labels = {_normalize_task_label(label) for label in self.state.open_task_refs.values()}
+        self._closed_task_refs: set[str] = set()
+        self._closed_task_labels: set[str] = {
+            _normalize_task_label(label)
+            for label in self.state.completed_tasks
+            if _normalize_task_label(label) not in open_labels
+        }
 
     def apply(self, event: EventRead) -> None:
         if event.id in self._applied_event_ids:
@@ -112,9 +129,19 @@ class StateMachine:
         if isinstance(goal, str) and goal:
             self.state.goal = goal
 
+    def _apply_task_created(self, event: EventRead) -> None:
+        key, task = self._task_ref(event)
+        if key and task:
+            self._closed_task_refs.discard(key)
+            self._closed_task_labels.discard(_normalize_task_label(task))
+            self.state.open_task_refs[key] = task
+            self._sync_open_tasks()
+
     def _apply_task_started(self, event: EventRead) -> None:
         key, task = self._task_ref(event)
         if key and task:
+            self._closed_task_refs.discard(key)
+            self._closed_task_labels.discard(_normalize_task_label(task))
             self.state.open_task_refs[key] = task
             self._sync_open_tasks()
 
@@ -122,6 +149,7 @@ class StateMachine:
         key, task = self._task_ref(event)
         if not key or not task:
             return
+        primary_key = key
         # Try the primary key first; if not found, try the alternate format
         # (legacy ↔ id) since TASK_STARTED may have used a different key
         # derivation than TASK_COMPLETED for the same task.
@@ -137,22 +165,49 @@ class StateMachine:
                     (ref for ref, value in self.state.open_task_refs.items() if _normalize_task_label(value) == label),
                     key,
                 )
-        self.state.open_task_refs.pop(key, None)
+        removed = self.state.open_task_refs.pop(key, None)
+        self._closed_task_refs.add(primary_key)
+        self._closed_task_refs.add(key)
+        self._closed_task_labels.add(_normalize_task_label(task))
+        if removed:
+            self._closed_task_labels.add(_normalize_task_label(removed))
         self._sync_open_tasks()
-        if task not in self.state.completed_tasks:
-            self.state.completed_tasks.append(task)
+        self._clear_task_failures(
+            keys={k for k in (primary_key, key) if k},
+            labels={_normalize_task_label(v) for v in (task, removed) if v},
+        )
+        payload_task_id = event.payload.get("task_id")
+        is_id_only = isinstance(payload_task_id, str) and task == payload_task_id
+        completed_label = removed if (removed and is_id_only) else task
+        if completed_label not in self.state.completed_tasks:
+            self.state.completed_tasks.append(completed_label)
 
     def _apply_task_deleted(self, event: EventRead) -> None:
         task_id = event.payload.get("task_id")
         if isinstance(task_id, str) and task_id:
-            self.state.open_task_refs.pop(f"id:{task_id}", None)
+            ref_key = f"id:{task_id}"
+            self._closed_task_refs.add(ref_key)
+            self.state.open_task_refs.pop(ref_key, None)
             self._sync_open_tasks()
 
     def _apply_task_updated(self, event: EventRead) -> None:
         task_id = event.payload.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return
+        ref_key = f"id:{task_id}"
+        raw_status = event.payload.get("status")
+        if isinstance(raw_status, str) and raw_status.strip().lower() in {"completed", "deleted"}:
+            self._closed_task_refs.add(ref_key)
+            self.state.open_task_refs.pop(ref_key, None)
+            self._sync_open_tasks()
+            return
+        if ref_key in self._closed_task_refs:
+            return
         goal = event.payload.get("goal") or event.payload.get("task") or event.task_hint
-        if isinstance(task_id, str) and task_id and isinstance(goal, str) and goal:
-            self.state.open_task_refs[f"id:{task_id}"] = goal
+        if isinstance(goal, str) and goal:
+            if ref_key not in self.state.open_task_refs and _normalize_task_label(goal) in self._closed_task_labels:
+                return
+            self.state.open_task_refs[ref_key] = goal
             self._sync_open_tasks()
 
     def _apply_file_modified(self, event: EventRead) -> None:
@@ -162,6 +217,43 @@ class StateMachine:
 
     def _apply_failure(self, event: EventRead) -> None:
         self.state.failures.append(event.payload)
+        self._failure_refs.append(self._failure_ref_from_event(event))
+
+    def _failure_ref_from_event(self, event: EventRead) -> tuple[str | None, str | None]:
+        if not (
+            event.payload.get("task_id") or event.payload.get("task") or event.payload.get("goal") or event.task_hint
+        ):
+            return None, None
+        return self._task_ref(event)
+
+    def _failure_ref_from_payload(self, payload: Any) -> tuple[str | None, str | None]:
+        if not isinstance(payload, dict):
+            return None, None
+        task_id = payload.get("task_id")
+        task = payload.get("task") or payload.get("goal")
+        key = f"id:{task_id}" if isinstance(task_id, str) and task_id else None
+        label = task if isinstance(task, str) and task else (task_id if isinstance(task_id, str) and task_id else None)
+        if key is None and label is not None:
+            key = f"legacy:{_normalize_task_label(label)}"
+        return key, label
+
+    def _clear_task_failures(self, *, keys: set[str], labels: set[str]) -> None:
+        if not self.state.failures:
+            return
+        kept_failures: list[dict[str, Any]] = []
+        kept_refs: list[tuple[str | None, str | None]] = []
+        for index, failure in enumerate(self.state.failures):
+            f_key, f_label = (
+                self._failure_refs[index]
+                if index < len(self._failure_refs)
+                else self._failure_ref_from_payload(failure)
+            )
+            if (f_key and f_key in keys) or (f_label and _normalize_task_label(f_label) in labels):
+                continue
+            kept_failures.append(failure)
+            kept_refs.append((f_key, f_label))
+        self.state.failures = kept_failures
+        self._failure_refs = kept_refs
 
     def _apply_blocked(self, event: EventRead) -> None:
         self.state.blocked.append(event.payload)
@@ -190,8 +282,9 @@ class StateMachine:
         self.state.open_tasks = list(self.state.open_task_refs.values())
 
     def _record_tool_usage(self, event: EventRead) -> None:
-        if any(usage.get("event_id") == event.id for usage in self.state.tool_usage):
+        if event.id in self._tool_usage_index:
             return
+        self._tool_usage_index[event.id] = len(self.state.tool_usage)
         self.state.tool_usage.append(
             {
                 "event_id": event.id,

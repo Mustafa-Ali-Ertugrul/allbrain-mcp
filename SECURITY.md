@@ -24,7 +24,7 @@ uv run --group dev pip-audit
 
 The `allbrain ui` dashboard serves raw event data (prompts, tool arguments, repository context) and is therefore treated as sensitive:
 
-- **Authentication:** every `/api/*` endpoint requires a bearer token. A fresh random token (`secrets.token_urlsafe(24)`) is generated per start and included in the URL printed at startup. Set `ALLBRAIN_DASHBOARD_TOKEN` to pin a fixed token for scripted access. Only `/` (static shell) and `/health` (no data) are reachable without it.
+- **Authentication:** every `/api/*` endpoint requires a bearer token sent as an `Authorization: Bearer <token>` header. A fresh random token (`secrets.token_urlsafe(24)`) is generated per start and printed at startup. Set `ALLBRAIN_DASHBOARD_TOKEN` to pin a fixed token for scripted access. The query-string `token` fallback is removed; only `/` (static shell) and `/health` (no data) are reachable without it.
 - **CORS:** no cross-origin access by default. `Access-Control-Allow-Origin` is only echoed for origins listed in `ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS` (comma-separated). The bundled page is served same-origin and needs no CORS.
 - **Binding:** the default bind is `127.0.0.1`. Binding to a non-loopback interface prints an explicit warning; prefer an SSH tunnel over direct network exposure. There is no TLS — do not expose the dashboard over untrusted networks.
 - **Input validation:** `/api/events?limit=` accepts integers in the range 1–1000 and returns 400 for anything else.

@@ -109,9 +109,8 @@ def _diverse_top_k(
         if len(seen_clusters) < CAUSAL_DIVERSITY_CLUSTERS:
             selected.append(aid)
             seen_clusters.add(cluster)
-        elif cluster in seen_clusters:
-            if len(selected) < COUNTERFACTUAL_TOP_K:
-                selected.append(aid)
+        elif cluster in seen_clusters and len(selected) < COUNTERFACTUAL_TOP_K:
+            selected.append(aid)
 
     return selected[:COUNTERFACTUAL_TOP_K]
 

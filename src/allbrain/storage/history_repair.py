@@ -7,13 +7,17 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy.engine import Engine
-from sqlmodel import select
+from sqlmodel import Session as DbSession
+from sqlmodel import col, select
 
 from allbrain.events import EventType
-from allbrain.models.entities import Event, Project, Session, utc_now
+from allbrain.models.entities import Event, MemoryRecord, Project, Session, utc_now
+from allbrain.models.schemas import UserInputError
 from allbrain.models.session_summary import build_session_summary
 from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
-from allbrain.storage.database import open_session
+from allbrain.storage.database import open_session, open_write_session
+from allbrain.storage.memory_repository import upsert_memory_fts
+from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.repository import BrainRepository
 from allbrain.storage.snapshot_repo import SnapshotRepo
 
@@ -141,22 +145,12 @@ class HistoryRepairer:
                             target_session_id=session_map[int(row["session_id"])],
                         )
                         target.add(
-                            Event(
-                                id=row["id"],
+                            _build_merged_event(
+                                row,
+                                event_columns=event_columns,
                                 project_id=project_map[int(row["project_id"])],
                                 session_id=session_map[int(row["session_id"])],
-                                agent_id=row["agent_id"] if "agent_id" in event_columns else None,
-                                type=row["type"],
-                                source=row["source"],
-                                file_path=row["file_path"],
                                 payload_json=payload,
-                                payload_version=row["payload_version"] if "payload_version" in event_columns else 1,
-                                task_hint=row["task_hint"],
-                                importance=row["importance"],
-                                impact_score=row["impact_score"],
-                                caused_by=row["caused_by"],
-                                branch=row["branch"],
-                                created_at=_datetime(row["created_at"]),
                                 stream_position=_claim_stream_position(project_map[int(row["project_id"])]),
                             )
                         )
@@ -296,3 +290,394 @@ def _remap_payload_session_id(payload_json: str, *, source_session_id: int, targ
     if "session_id" in payload:
         payload["session_id"] = target_session_id
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _build_merged_event(
+    row: sqlite3.Row,
+    *,
+    event_columns: set[str],
+    project_id: int,
+    session_id: int,
+    payload_json: str,
+    stream_position: int,
+) -> Event:
+    return Event(
+        id=row["id"],
+        project_id=project_id,
+        session_id=session_id,
+        agent_id=row["agent_id"] if "agent_id" in event_columns else None,
+        type=row["type"],
+        source=row["source"],
+        file_path=row["file_path"],
+        payload_json=payload_json,
+        payload_version=row["payload_version"] if "payload_version" in event_columns else 1,
+        task_hint=row["task_hint"],
+        importance=row["importance"],
+        impact_score=row["impact_score"],
+        caused_by=row["caused_by"],
+        branch=row["branch"],
+        created_at=_datetime(row["created_at"]),
+        stream_position=stream_position,
+        integrity_hash=row["integrity_hash"] if "integrity_hash" in event_columns else None,
+        meta_json=row["meta_json"] if "meta_json" in event_columns else None,
+    )
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC).isoformat()
+    return value.astimezone(UTC).isoformat()
+
+
+def _parse_utc_naive(value: str | datetime) -> datetime:
+    dt = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    if dt.tzinfo is not None:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+def _serialize_session_record(session: Session, project_path: str) -> dict[str, Any]:
+    return {
+        "record_type": "session",
+        "source_session_id": session.id,
+        "project_path": project_path,
+        "agent_name": session.agent_name,
+        "server_instance_id": session.server_instance_id,
+        "client_name": session.client_name,
+        "client_version": session.client_version,
+        "started_at": _iso_or_none(session.started_at),
+        "last_heartbeat_at": _iso_or_none(session.last_heartbeat_at),
+        "ended_at": _iso_or_none(session.ended_at),
+        "status": session.status,
+        "close_reason": session.close_reason,
+    }
+
+
+def _serialize_event_record(event: Event, project_path: str) -> dict[str, Any]:
+    return {
+        "record_type": "event",
+        "id": event.id,
+        "project_path": project_path,
+        "session_id": event.session_id,
+        "agent_id": event.agent_id,
+        "type": event.type,
+        "source": event.source,
+        "file_path": event.file_path,
+        "payload_json": event.payload_json,
+        "payload_version": event.payload_version,
+        "task_hint": event.task_hint,
+        "importance": event.importance,
+        "impact_score": event.impact_score,
+        "caused_by": event.caused_by,
+        "branch": event.branch,
+        "created_at": _iso_or_none(event.created_at),
+        "stream_position": event.stream_position,
+        "integrity_hash": event.integrity_hash,
+        "meta_json": event.meta_json,
+    }
+
+
+def _serialize_memory_record(memory: MemoryRecord, project_path: str) -> dict[str, Any]:
+    return {
+        "record_type": "memory",
+        "id": memory.id,
+        "project_path": project_path,
+        "scope": memory.scope,
+        "kind": memory.kind,
+        "title": memory.title,
+        "content": memory.content,
+        "rationale": memory.rationale,
+        "files_json": memory.files_json,
+        "tags_json": memory.tags_json,
+        "importance": memory.importance,
+        "pinned": bool(memory.pinned),
+        "status": memory.status,
+        "superseded_by": memory.superseded_by,
+        "source_event_id": memory.source_event_id,
+        "agent_id": memory.agent_id,
+        "embedding_json": memory.embedding_json,
+        "created_at": _iso_or_none(memory.created_at),
+        "updated_at": _iso_or_none(memory.updated_at),
+        "expires_at": _iso_or_none(memory.expires_at),
+    }
+
+
+def export_project_jsonl(
+    engine: Engine,
+    project_path: str | Path | None,
+    output_path: str | Path,
+    *,
+    include_memories: bool = True,
+) -> dict[str, Any]:
+    """Export a project's sessions, events, and optional memories to a JSONL file."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    project_repo = ProjectRepository(engine, owns_engine=False)
+    project = project_repo.get_project_by_path(project_path)
+    if project is None:
+        out.write_text("", encoding="utf-8")
+        return {
+            "project_path": project_repo.resolve_project_path(project_path),
+            "output_path": str(out),
+            "exported_sessions": 0,
+            "exported_events": 0,
+            "exported_memories": 0,
+        }
+
+    with open_session(engine) as db:
+        sessions = list(
+            db.exec(select(Session).where(Session.project_id == project.id).order_by(col(Session.id))).all()
+        )
+        events = list(
+            db.exec(
+                select(Event).where(Event.project_id == project.id).order_by(col(Event.stream_position), col(Event.id))
+            ).all()
+        )
+        memories = (
+            list(
+                db.exec(
+                    select(MemoryRecord)
+                    .where(MemoryRecord.project_id == project.id)
+                    .order_by(col(MemoryRecord.created_at), col(MemoryRecord.id))
+                ).all()
+            )
+            if include_memories
+            else []
+        )
+
+    canonical = project.canonical_project_path
+    with out.open("w", encoding="utf-8", newline="\n") as handle:
+        for session in sessions:
+            handle.write(json.dumps(_serialize_session_record(session, canonical), ensure_ascii=False) + "\n")
+        for event in events:
+            handle.write(json.dumps(_serialize_event_record(event, canonical), ensure_ascii=False) + "\n")
+        for memory in memories:
+            handle.write(json.dumps(_serialize_memory_record(memory, canonical), ensure_ascii=False) + "\n")
+
+    return {
+        "project_path": canonical,
+        "output_path": str(out),
+        "exported_sessions": len(sessions),
+        "exported_events": len(events),
+        "exported_memories": len(memories),
+    }
+
+
+def _import_session_line(
+    db: DbSession,
+    row: dict[str, Any],
+    *,
+    project_id: int,
+    session_map: dict[int, int],
+) -> bool:
+    started_at = _parse_utc_naive(row["started_at"])
+    agent_name = str(row.get("agent_name") or "jsonl_import")
+    existing = db.exec(
+        select(Session).where(
+            Session.project_id == project_id,
+            Session.agent_name == agent_name,
+            Session.started_at == started_at,
+        )
+    ).first()
+    created = False
+    if existing is None:
+        existing = Session(
+            project_id=project_id,
+            agent_name=agent_name,
+            server_instance_id=row.get("server_instance_id"),
+            client_name=row.get("client_name"),
+            client_version=row.get("client_version"),
+            started_at=started_at,
+            last_heartbeat_at=(
+                _parse_utc_naive(row["last_heartbeat_at"]) if row.get("last_heartbeat_at") else started_at
+            ),
+            ended_at=_parse_utc_naive(row["ended_at"]) if row.get("ended_at") else None,
+            status=str(row.get("status") or "closed"),
+            close_reason=row.get("close_reason"),
+        )
+        db.add(existing)
+        db.flush()
+        created = True
+    source_sid = row.get("source_session_id")
+    if isinstance(source_sid, int):
+        session_map[source_sid] = existing.id or 0
+    return created
+
+
+def _ensure_fallback_session(db: DbSession, *, project_id: int, fallback_session_id: int | None) -> int:
+    if fallback_session_id is not None:
+        return fallback_session_id
+    fallback = Session(
+        project_id=project_id,
+        agent_name="jsonl_import",
+        status="closed",
+        close_reason="jsonl_import",
+    )
+    db.add(fallback)
+    db.flush()
+    return fallback.id or 0
+
+
+def _import_event_line(
+    db: DbSession,
+    row: dict[str, Any],
+    *,
+    project_id: int,
+    session_map: dict[int, int],
+    known_event_ids: set[str],
+    next_position: int,
+    fallback_session_id: int | None,
+) -> tuple[bool, int, int | None]:
+    event_id = str(row["id"])
+    if event_id in known_event_ids:
+        return False, next_position, fallback_session_id
+
+    source_sid = row.get("session_id")
+    target_sid = session_map.get(source_sid) if isinstance(source_sid, int) else None
+    if target_sid is None:
+        fallback_session_id = _ensure_fallback_session(
+            db, project_id=project_id, fallback_session_id=fallback_session_id
+        )
+        target_sid = fallback_session_id
+
+    caused_by = row.get("caused_by")
+    if caused_by is not None and str(caused_by) not in known_event_ids:
+        caused_by = None
+
+    event = Event(
+        id=event_id,
+        project_id=project_id,
+        session_id=target_sid,
+        agent_id=row.get("agent_id"),
+        type=str(row["type"]),
+        source=str(row.get("source") or "jsonl_import"),
+        file_path=row.get("file_path"),
+        payload_json=str(row.get("payload_json") or "{}"),
+        payload_version=int(row.get("payload_version") or 1),
+        task_hint=row.get("task_hint"),
+        importance=row.get("importance"),
+        impact_score=row.get("impact_score"),
+        caused_by=caused_by,
+        branch=row.get("branch"),
+        created_at=_parse_utc_naive(row["created_at"]) if row.get("created_at") else utc_now(),
+        stream_position=next_position,
+        integrity_hash=row.get("integrity_hash"),
+        meta_json=row.get("meta_json"),
+    )
+    db.add(event)
+    known_event_ids.add(event_id)
+    return True, next_position + 1, fallback_session_id
+
+
+def _import_memory_line(
+    db: DbSession,
+    row: dict[str, Any],
+    *,
+    project_id: int,
+    known_memory_ids: set[str],
+) -> bool:
+    memory_id = str(row["id"])
+    if memory_id in known_memory_ids:
+        return False
+    scope = str(row.get("scope") or "project")
+    record = MemoryRecord(
+        id=memory_id,
+        project_id=project_id if scope == "project" else None,
+        scope=scope,
+        kind=str(row.get("kind") or "fact"),
+        title=str(row["title"]),
+        content=str(row["content"]),
+        rationale=row.get("rationale"),
+        files_json=str(row.get("files_json") or "[]"),
+        tags_json=str(row.get("tags_json") or "[]"),
+        importance=int(row.get("importance") or 3),
+        pinned=bool(row.get("pinned", False)),
+        status=str(row.get("status") or "active"),
+        superseded_by=row.get("superseded_by"),
+        source_event_id=row.get("source_event_id"),
+        agent_id=row.get("agent_id"),
+        embedding_json=row.get("embedding_json"),
+        created_at=_parse_utc_naive(row["created_at"]) if row.get("created_at") else utc_now(),
+        updated_at=_parse_utc_naive(row["updated_at"]) if row.get("updated_at") else utc_now(),
+        expires_at=_parse_utc_naive(row["expires_at"]) if row.get("expires_at") else None,
+    )
+    db.add(record)
+    db.flush()
+    if record.status != "forgotten":
+        upsert_memory_fts(db, record)
+    known_memory_ids.add(memory_id)
+    return True
+
+
+def _load_jsonl_records(input_path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    with input_path.open("r", encoding="utf-8") as handle:
+        for lineno, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise UserInputError(f"invalid JSON on line {lineno}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise UserInputError(f"expected JSON object on line {lineno}")
+            records.append(parsed)
+    return records
+
+
+def import_project_jsonl(
+    engine: Engine,
+    input_path: str | Path,
+    target_project_path: str | Path | None,
+) -> dict[str, Any]:
+    """Import sessions, events, and memories from JSONL into *target_project_path*."""
+    records = _load_jsonl_records(Path(input_path))
+    project_repo = ProjectRepository(engine, owns_engine=False)
+    counts = {
+        "imported_sessions": 0,
+        "imported_events": 0,
+        "skipped_events": 0,
+        "imported_memories": 0,
+        "skipped_memories": 0,
+    }
+
+    with open_write_session(engine) as db:
+        project = project_repo.get_or_create_project(db, target_project_path)
+        project_id = project.id or 0
+        next_pos = project.next_event_position
+        known_event_ids = {str(val) for val in db.exec(select(Event.id)).all()}
+        known_memory_ids = {str(val) for val in db.exec(select(MemoryRecord.id)).all()}
+        session_map: dict[int, int] = {}
+        fallback_sid: int | None = None
+
+        for row in records:
+            record_type = str(row.get("record_type") or "event")
+            if record_type == "session":
+                if _import_session_line(db, row, project_id=project_id, session_map=session_map):
+                    counts["imported_sessions"] += 1
+            elif record_type == "memory":
+                if _import_memory_line(db, row, project_id=project_id, known_memory_ids=known_memory_ids):
+                    counts["imported_memories"] += 1
+                else:
+                    counts["skipped_memories"] += 1
+            elif record_type == "event":
+                imported, next_pos, fallback_sid = _import_event_line(
+                    db,
+                    row,
+                    project_id=project_id,
+                    session_map=session_map,
+                    known_event_ids=known_event_ids,
+                    next_position=next_pos,
+                    fallback_session_id=fallback_sid,
+                )
+                counts["imported_events" if imported else "skipped_events"] += 1
+
+        project.next_event_position = next_pos
+        db.add(project)
+        db.flush()
+        canonical_target = project.canonical_project_path
+
+    return {"target_project_path": canonical_target, **counts}

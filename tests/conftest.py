@@ -23,7 +23,7 @@ import pytest
 
 _extra_roots = {str(Path.home()), tempfile.gettempdir()}
 os.environ.setdefault(
-    "ALLOWED_PROJECT_ROOTS",
+    "ALLBRAIN_ALLOWED_PROJECT_ROOTS",
     (";" if os.name == "nt" else ":").join(sorted(_extra_roots)),
 )
 

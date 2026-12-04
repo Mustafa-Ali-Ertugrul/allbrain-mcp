@@ -9,6 +9,7 @@ from allbrain.domains.governance.reliability.metrics import ReliabilityMetrics
 from allbrain.domains.memory.api.observability_api import ObservabilityAPI
 from allbrain.domains.memory.observability import ObservabilityBuilder
 from allbrain.models.schemas import OrchestratorInput, ToolResult, UserInputError
+from allbrain.security.input_guard import sanitize_user_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools._tasks import observability_project_and_limit
@@ -20,20 +21,27 @@ logger = logging.getLogger(__name__)
 
 @handle_tool_errors
 def get_observability_dashboard_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    include_exports = bool(kwargs.pop("include_exports", False))
     data = OrchestratorInput.model_validate({"include_git": True, "use_snapshot": True, **kwargs})
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=data.limit)
+    events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
     audit_tool_call(
-        context, tool_name="get_observability_dashboard", tool_args={"limit": data.limit}, session_id=bound_session_id
+        context,
+        tool_name="get_observability_dashboard",
+        tool_args={"limit": data.limit, "include_exports": include_exports},
+        session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data=ObservabilityBuilder().build(events))
+    dash = ObservabilityBuilder().build(events)
+    if not include_exports:
+        dash.pop("exports", None)
+    return ToolResult(ok=True, data=dash)
 
 
 @handle_tool_errors
 def replay_workflow_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=project_path, limit=limit)
+    events = context.repository.list_visible_events(project_path=project_path, limit=limit)
     try:
         cursor = int(kwargs.get("cursor", 0) or 0)
     except (TypeError, ValueError) as exc:
@@ -74,18 +82,39 @@ def replay_workflow_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data={"replay": replay})
 
 
+def _collect_psutil_summary() -> dict[str, Any]:
+    try:
+        import psutil
+
+        return {
+            "cpu_percent": psutil.cpu_percent(interval=None),
+            "memory_percent": psutil.virtual_memory().percent,
+            "disk_percent": psutil.disk_usage(".").percent,
+        }
+    except Exception:
+        return {"cpu_percent": None, "memory_percent": None, "disk_percent": None}
+
+
 @handle_tool_errors
 def get_workflow_trace_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    include_exports = bool(kwargs.pop("include_exports", False))
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(project_path=project_path, limit=limit)
     result = ObservabilityAPI().workflow_trace(
         events, workflow_id=kwargs.get("workflow_id"), task_id=kwargs.get("task_id")
     )
+    if not include_exports:
+        result.pop("exports", None)
     audit_tool_call(
         context,
         tool_name="get_workflow_trace",
-        tool_args={"workflow_id": kwargs.get("workflow_id"), "task_id": kwargs.get("task_id"), "limit": limit},
+        tool_args={
+            "workflow_id": kwargs.get("workflow_id"),
+            "task_id": kwargs.get("task_id"),
+            "limit": limit,
+            "include_exports": include_exports,
+        },
         session_id=bound_session_id,
     )
     return ToolResult(ok=True, data=result)
@@ -95,9 +124,15 @@ def get_workflow_trace_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def get_system_metrics_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
-    result = ObservabilityAPI().system_metrics(events)
-    result["reliability"] = ReliabilityMetrics().build(events)
+    events = context.repository.list_visible_events(project_path=project_path, limit=limit)
+    dash = ObservabilityBuilder().build(events)
+    result = {
+        "dashboard_metrics": dash.get("dashboard_metrics", {}),
+        "advanced_metrics": dash.get("advanced_metrics", {}),
+        "agent_ranking": dash.get("agent_ranking", {}),
+        "reliability": ReliabilityMetrics().build(events),
+        "system": _collect_psutil_summary(),
+    }
     audit_tool_call(context, tool_name="get_system_metrics", tool_args={"limit": limit}, session_id=bound_session_id)
     return ToolResult(ok=True, data=result)
 
@@ -106,7 +141,7 @@ def get_system_metrics_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def get_reliability_status_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(project_path=project_path, limit=limit)
     result = ReliabilityMetrics().build(events)
     from allbrain.server.tools.sessions import build_session_report
 
@@ -149,7 +184,7 @@ def get_reliability_status_impl(context: BrainContext, **kwargs: Any) -> ToolRes
 def get_workflow_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(project_path=project_path, limit=limit)
     result = ObservabilityAPI().graph(events, workflow_id=kwargs.get("workflow_id"), task_id=kwargs.get("task_id"))
     audit_tool_call(
         context,
@@ -164,22 +199,63 @@ def get_workflow_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def compare_agents_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = OrchestratorInput.model_validate({"include_git": True, "use_snapshot": True, **kwargs})
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=data.limit)
+    events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
     comparison = ObservabilityBuilder().agent_comparison(events)
     audit_tool_call(context, tool_name="compare_agents", tool_args={"limit": data.limit}, session_id=bound_session_id)
     return ToolResult(ok=True, data=comparison)
 
 
+@handle_tool_errors
+def workflow_info_impl(
+    context: BrainContext,
+    *,
+    view: str = "trace",
+    workflow_id: str | None = None,
+    task_id: str | None = None,
+    cursor: int = 0,
+    step_count: int | None = None,
+    deterministic: bool = True,
+    limit: int = 5000,
+    include_exports: bool = False,
+) -> ToolResult:
+    """Dispatch workflow_info requests while rejecting unknown view names."""
+    if not isinstance(view, str):
+        raise UserInputError("Invalid view; expected one of: trace, graph, replay")
+    view_lower = view.strip().lower()
+    if view_lower == "trace":
+        return get_workflow_trace_impl(
+            context,
+            workflow_id=workflow_id,
+            task_id=task_id,
+            limit=limit,
+            include_exports=include_exports,
+        )
+    if view_lower == "graph":
+        return get_workflow_graph_impl(context, workflow_id=workflow_id, task_id=task_id, limit=limit)
+    if view_lower == "replay":
+        return replay_workflow_impl(
+            context,
+            workflow_id=workflow_id,
+            task_id=task_id,
+            cursor=cursor,
+            step_count=step_count,
+            deterministic=deterministic,
+            limit=limit,
+        )
+    raise UserInputError(f"Invalid view {sanitize_user_text(view)!r}; expected one of: trace, graph, replay")
+
+
 def register_tools(mcp, context: BrainContext) -> None:
 
     @mcp.tool
-    def get_observability_dashboard(limit: int = 5000) -> dict[str, Any]:
+    def get_observability_dashboard(limit: int = 5000, include_exports: bool = False) -> dict[str, Any]:
         """Observability dashboard: agents, workflows, system overview (read-only).
 
         Args:
             limit: Max events to process (default 5000).
+            include_exports: Include raw exported traces (default False to avoid duplication).
         """
-        result = get_observability_dashboard_impl(context, limit=limit)
+        result = get_observability_dashboard_impl(context, limit=limit, include_exports=include_exports)
         return result.model_dump(mode="json")
 
     @mcp.tool
@@ -191,6 +267,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         step_count: int | None = None,
         deterministic: bool = True,
         limit: int = 5000,
+        include_exports: bool = False,
     ) -> dict[str, Any]:
         """Retrieve workflow execution data: trace, graph, or replay.
 
@@ -214,26 +291,22 @@ def register_tools(mcp, context: BrainContext) -> None:
             deterministic: Whether to enforce seeded deterministic replay (default
                 True). Only used when view is "replay".
             limit: Max events to process (default 5000).
+            include_exports: Include raw exported traces for view="trace" (default False).
 
         Returns:
             Workflow data in the requested view format: execution trace steps,
             graph nodes/edges, or replayed state transitions.
         """
-        view_lower = view.lower()
-        if view_lower == "graph":
-            result = get_workflow_graph_impl(context, workflow_id=workflow_id, task_id=task_id, limit=limit)
-        elif view_lower == "replay":
-            result = replay_workflow_impl(
-                context,
-                workflow_id=workflow_id,
-                task_id=task_id,
-                cursor=cursor,
-                step_count=step_count,
-                deterministic=deterministic,
-                limit=limit,
-            )
-        else:
-            result = get_workflow_trace_impl(context, workflow_id=workflow_id, task_id=task_id, limit=limit)
+        result = workflow_info_impl(
+            context,
+            view=view,
+            workflow_id=workflow_id,
+            task_id=task_id,
+            cursor=cursor,
+            step_count=step_count,
+            deterministic=deterministic,
+            limit=limit,
+        )
         return result.model_dump(mode="json")
 
     @mcp.tool

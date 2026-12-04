@@ -184,7 +184,7 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def _lookup_foresight_plan(
     context: BrainContext, plan_id: str, bound_session_id: int, project_path: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    events = context.repository.list_events(project_path=context.project_path, limit=5000)
+    events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
     plan_payload: dict[str, Any] | None = None
     for event in events:
         if event.type == EventType.FORESIGHT_EVALUATED.value and event.payload.get("plan_id") == plan_id:
@@ -242,7 +242,7 @@ def estimate_confidence_impl(context: BrainContext, **kwargs: Any) -> ToolResult
 
     selected_plan = FuturePlan.model_validate(plan_payload)
     try:
-        events = context.repository.list_events(project_path=context.project_path, limit=5000)
+        events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
         historical = observed_success_rate(events)
     except Exception:
         historical = 0.7

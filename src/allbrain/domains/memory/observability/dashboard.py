@@ -3,10 +3,16 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any
 
+from allbrain.domains.collaboration.collaboration import CollaborationMetrics
+from allbrain.domains.governance.governance.metrics import GovernanceMetrics
+from allbrain.domains.governance.reliability.metrics import ReliabilityMetrics
+from allbrain.domains.learning.evolution.metrics import LearningMetrics
 from allbrain.domains.memory.metrics import AdvancedMetrics, AgentRanking
 from allbrain.domains.memory.observability.dashboard_data_builder import DashboardDataBuilder
 from allbrain.domains.memory.observability.exporter import SpanExporter
+from allbrain.domains.memory.observability.span import Span
 from allbrain.domains.memory.observability.tracer import Tracer
+from allbrain.domains.memory.runtime_core.projections import RuntimeCoreMetrics
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 from allbrain.orchestrator.metrics import AgentPerformanceReducer
@@ -16,19 +22,59 @@ class ObservabilityBuilder:
     def build(self, events: list[EventRead]) -> dict[str, Any]:
         decisions = self.selection_decisions(events)
         spans = Tracer().build_spans(events)
+        exporter = SpanExporter()
         return {
             "selection_decisions": decisions,
             "workflow_replay": self.workflow_replay(events, decisions=decisions),
             "agent_comparison": self.agent_comparison(events, decisions=decisions),
-            "trace": Tracer().trace_tree(events),
-            "dashboard_metrics": DashboardDataBuilder().build(events),
+            "trace": self._trace_tree_from_spans(spans),
+            "dashboard_metrics": self._dashboard_metrics_from_spans(events, spans),
             "advanced_metrics": AdvancedMetrics().build(events),
             "agent_ranking": AgentRanking().leaderboard(events),
             "exports": {
-                "json": SpanExporter().to_json(spans),
-                "otel": SpanExporter().to_otel(spans),
-                "prometheus": SpanExporter().to_prometheus(spans),
+                "json": exporter.to_json(spans),
+                "otel": exporter.to_otel(spans),
+                "prometheus": exporter.to_prometheus(spans),
             },
+        }
+
+    @staticmethod
+    def _trace_tree_from_spans(spans: list[Span]) -> dict[str, object]:
+        children: dict[str | None, list[dict[str, object]]] = defaultdict(list)
+        for span in spans:
+            children[span.parent_span_id].append(span.to_dict())
+        for grouped in children.values():
+            grouped.sort(key=lambda item: (str(item["start_time"]), str(item["span_id"])))
+        return {
+            "spans": [span.to_dict() for span in spans],
+            "roots": children[None],
+            "children": {key: value for key, value in children.items() if key is not None},
+        }
+
+    @staticmethod
+    def _dashboard_metrics_from_spans(events: list[EventRead], spans: list[Span]) -> dict[str, Any]:
+        builder = DashboardDataBuilder()
+        latencies = sorted(span.latency_ms or 0 for span in spans)
+        cost_by_kind: dict[str, float] = defaultdict(float)
+        failures: Counter[tuple[str, str]] = Counter()
+        for span in spans:
+            cost_by_kind[span.kind] += span.cost_usd
+            if span.status == "error":
+                failures[(span.kind, span.agent_id or "unknown")] += 1
+        return {
+            "latency_histogram": builder._histogram(latencies),
+            "latency_p95_ms": builder._percentile(latencies, 0.95),
+            "latency_p99_ms": builder._percentile(latencies, 0.99),
+            "cost_breakdown": dict(sorted(cost_by_kind.items())),
+            "failure_heatmap": [
+                {"kind": kind, "agent_id": agent_id, "count": count}
+                for (kind, agent_id), count in sorted(failures.items())
+            ],
+            "reliability": ReliabilityMetrics().build(events),
+            "collaboration": CollaborationMetrics().build(events),
+            "learning": LearningMetrics().build(events),
+            "governance": GovernanceMetrics().build(events),
+            "runtime_core": RuntimeCoreMetrics().build(events),
         }
 
     def selection_decisions(self, events: list[EventRead]) -> list[dict[str, Any]]:

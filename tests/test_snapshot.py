@@ -9,11 +9,14 @@ from allbrain.domains.memory.resume.incremental import IncrementalResumeEngine
 from allbrain.events import EventType
 from allbrain.models.entities import utc_now
 from allbrain.server import BrainContext
+from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools.events import save_event_impl
+from allbrain.server.tools.projections import apply_canonical_task_view
 from allbrain.server.tools.snapshots import (
     create_snapshot_impl,
     resume_project_impl,
 )
+from allbrain.server.tools.tasks import create_task_impl
 from allbrain.snapshot import SnapshotCompactor
 from allbrain.snapshot.engine import Snapshot
 from allbrain.snapshot.versions import snapshot_versions
@@ -163,6 +166,12 @@ def test_snapshot_limit_is_batch_size_and_preserves_early_history(tmp_path: Path
     snapshot_result = create_snapshot_impl(context, force=True, limit=2)
     events = repo.list_events(project_path=project_root, limit=100)
     full = ResumeEngine().resume(events=events, project_path=str(project_root), include_git=False)
+    project = context.repository.get_project_by_path(project_root)
+    assert project is not None and project.id is not None
+    full_task_view, full_metrics = load_task_projection(
+        context, project_id=project.id, batch_size=100, use_snapshot=False
+    )
+    full = apply_canonical_task_view(full, full_task_view, full_metrics)
     incremental = resume_project_impl(context, detail="full", include_git=False, use_snapshot=True, limit=2)
 
     assert snapshot_result.ok
@@ -395,3 +404,24 @@ def test_snapshot_can_include_derived_layers_on_demand(tmp_path: Path) -> None:
     assert snapshot_result.data["metadata"]["snapshot_profile"] == "full"
     assert snapshot_result.data["metadata"]["derived_layers_included"] is True
     assert snapshot_result.data["state"]["intent_view"]["active_intents"] == 1
+
+
+def test_snapshot_resume_reuses_snapshot_delta_for_task_projection(tmp_path: Path, monkeypatch) -> None:
+    repo, project_root = make_repo(tmp_path)
+    context = make_context_from_repo(repo, project_root, "codex", auto_snapshot_threshold=100_000)
+    assert create_task_impl(context, goal="ship csv parser", kind="implementation", priority=3).ok
+    assert create_snapshot_impl(context, force=True, limit=1_000).ok
+
+    import allbrain.server.tools.snapshots as snapshots_module
+
+    def _fail_replay(*args, **kwargs):
+        raise AssertionError("snapshot resume must not re-query the generic task projection")
+
+    monkeypatch.setattr(snapshots_module, "load_task_projection", _fail_replay)
+    resumed = resume_project_impl(context, detail="full", include_git=False, use_snapshot=True, limit=1_000)
+
+    assert resumed.ok is True, resumed.error
+    assert resumed.data["snapshot_used"] is True
+    assert resumed.data["delta_event_count"] == 1
+    assert resumed.data["open_task_count"] == 1
+    assert resumed.data["decision_view"]["next_step"].startswith("continue task ")

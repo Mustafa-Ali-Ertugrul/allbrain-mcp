@@ -1,4 +1,4 @@
-﻿# Sprint 41.2 - Projection Ordering
+# Sprint 41.2 - Projection Ordering
 
 ## Objective
 Standardize event sorting across all projections to enforce the canonical ordering contract. Replace implicit, error-prone created_at dominant sorts with the centralized canonical_event_sort.

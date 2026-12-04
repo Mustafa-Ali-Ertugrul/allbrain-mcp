@@ -15,6 +15,7 @@ from uuid6 import uuid7
 from allbrain.events import EventType
 from allbrain.models.schemas import ToolResult
 from allbrain.security import rate_limit as _rate_limit
+from allbrain.security import sanitize_payload
 from allbrain.security.input_guard import sanitize_input_value
 from allbrain.security.quarantine import mark_quarantined, scan_prompt_injection
 from allbrain.security.rate_limit import RateLimitError, check_tool_rate
@@ -70,8 +71,6 @@ _READ_ONLY_TOOLS = frozenset(
         "ui_view",
         "orchestrate_project",
         "preview_claimable_tasks",
-        "claim_paths",
-        "release_paths",
     }
 )
 
@@ -106,10 +105,10 @@ def _should_audit_outcome(
 
 _MAX_TRACE_LABEL_LEN = 128
 _TRACE_LABEL_KEYS = ("run_id", "subagent_id", "parent_run_id")
-_TRACE_LABEL_SAFE = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
-)
-_trace_labels: ContextVar[dict[str, str]] = ContextVar("allbrain_trace_labels", default={})
+_TRACE_LABEL_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+
+
+_trace_labels: ContextVar[dict[str, str] | None] = ContextVar("allbrain_trace_labels", default=None)
 
 
 def _extract_trace_labels(meta: Any) -> dict[str, str]:
@@ -180,7 +179,7 @@ def _build_tool_call_audit_payload(
     else:
         audit_args = dict(tool_args)
     injection_hits = scan_prompt_injection(audit_args)
-    sanitized_args = sanitize_input_value(audit_args)
+    sanitized_args = sanitize_input_value(sanitize_payload(audit_args))
     payload: dict[str, Any] = {
         "call_id": call_id,
         "tool_name": tool_name,
@@ -305,19 +304,9 @@ def _maybe_record_outcome(
     error: str | None,
     trace_labels: dict[str, str] | None = None,
 ) -> None:
+    should_audit = _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error)
     force_trace = bool(trace_labels) and tool_name in _READ_ONLY_TOOLS and not audited_start
-    if not _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error):
-        if not force_trace:
-            return
-        _record_trace_outcome(
-            brain,
-            session,
-            call_id=call_id,
-            tool_name=tool_name,
-            ok=ok,
-            duration_ms=duration_ms,
-            trace_labels=trace_labels,
-        )
+    if not should_audit and not force_trace:
         return
     try:
         _record_outcome(

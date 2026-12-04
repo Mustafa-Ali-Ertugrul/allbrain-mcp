@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from allbrain.domains.analysis.world import WorldModel
+from allbrain.domains.analysis.world import EnvironmentTracker, WorldModel
 from allbrain.events import EventType
 from allbrain.models.schemas import (
     ObserveWorldInput,
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 def observe_world_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ObserveWorldInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    world_model = WorldModel()
+    world_model = WorldModel(tracker=EnvironmentTracker(project_path=context.project_path))
     state = world_model.observe()
     event = context.repository.append_event(
         project_path=context.project_path,
@@ -54,7 +54,7 @@ def observe_world_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def simulate_action_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = SimulateActionInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    world_model = WorldModel()
+    world_model = WorldModel(tracker=EnvironmentTracker(project_path=context.project_path))
     state = world_model.observe()
     observation_event = context.repository.append_event(
         project_path=context.project_path,
@@ -64,12 +64,14 @@ def simulate_action_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         payload=state.model_dump(mode="json"),
     )
     sim_result = world_model.simulate(data.action, state)
+    sim_payload = sim_result.model_dump(mode="json")
+    sim_payload["action"] = data.action
     sim_event = context.repository.append_event(
         project_path=context.project_path,
         session_id=bound_session_id,
         type=EventType.WORLD_SIMULATION_RUN.value,
         source="world",
-        payload=sim_result.model_dump(mode="json"),
+        payload=sim_payload,
         caused_by=observation_event.id,
         impact_score=sim_result.prediction.risk,
     )

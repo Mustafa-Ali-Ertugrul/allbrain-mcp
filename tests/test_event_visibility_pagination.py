@@ -109,13 +109,31 @@ def test_valid_promotion_older_than_ten_thousand_is_honored(tmp_path: Path):
 
 
 def test_cached_or_cross_project_promotions_cannot_grant_visibility(tmp_path: Path):
+    from allbrain.models.schemas import UserInputError
+
     context = make_context(tmp_path)
     hidden = append(context, quarantined=True)
     context.set_promoted_ids({hidden.id})
     other_root = tmp_path / "foreign"
     other_root.mkdir()
     other = make_context_from_repo(context.repository, other_root)
-    append(other, type="quarantine_lifted", caused_by=hidden.id)
+    with pytest.raises(UserInputError):
+        append(other, type="quarantine_lifted", caused_by=hidden.id)
+    other_project = other.repository.get_project_by_path(other.project_path)
+    with Session(other.repository.engine) as db:
+        db.execute(
+            insert(Event),
+            {
+                "id": "legacy-cross-project-visibility-promotion",
+                "project_id": other_project.id,
+                "session_id": other.active_session_id,
+                "type": "quarantine_lifted",
+                "payload_json": "{}",
+                "stream_position": 999,
+                "caused_by": hidden.id,
+            },
+        )
+        db.commit()
     result = list_events_impl(context, type="task_completed")
     assert result.ok
     assert result.data["events"] == []

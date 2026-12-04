@@ -22,16 +22,18 @@ class MemoryItem:
     source_event_ids: list[str] = field(default_factory=list)
     match_content: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, include_embedding: bool = True) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "id": self.id,
             "content": self.content,
-            "embedding": self.embedding,
             "tags": self.tags,
             "timestamp": self.timestamp.isoformat() if self.timestamp else None,
             "importance_score": self.importance_score,
             "source_event_ids": self.source_event_ids,
         }
+        if include_embedding:
+            data["embedding"] = self.embedding
+        return data
 
 
 class SemanticMemory:
@@ -74,9 +76,39 @@ class SemanticMemory:
 
 
 _TURKISH_TRANSLATION = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+_EXTENSION_STOPWORDS = frozenset(
+    {"py", "js", "ts", "tsx", "jsx", "md", "json", "yml", "yaml", "toml", "txt", "db", "sql"}
+)
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def _split_code_identifier(raw: str) -> list[str]:
+    stripped = raw.strip("_")
+    if not stripped:
+        return []
+    subtokens: list[str] = []
+    for part in stripped.split("_"):
+        if not part:
+            continue
+        expanded = _CAMEL_BOUNDARY_2.sub(r"\1 \2", _CAMEL_BOUNDARY_1.sub(r"\1 \2", part))
+        for piece in expanded.split():
+            lowered = piece.lower()
+            if lowered:
+                subtokens.append(lowered)
+    if not subtokens:
+        return []
+    compound = stripped.lower()
+    if len(subtokens) > 1 and compound not in subtokens:
+        return [compound, *subtokens]
+    return subtokens
 
 
 def _tokens(content: str) -> list[str]:
-    normalized = unicodedata.normalize("NFKD", content.translate(_TURKISH_TRANSLATION).lower())
+    normalized = unicodedata.normalize("NFKD", content.translate(_TURKISH_TRANSLATION))
     normalized = "".join(character for character in normalized if not unicodedata.combining(character))
-    return re.findall(r"\w+", normalized)
+    tokens: list[str] = []
+    for raw in re.findall(r"\w+", normalized):
+        tokens.extend(_split_code_identifier(raw))
+    non_ext = [token for token in tokens if token not in _EXTENSION_STOPWORDS]
+    return non_ext if non_ext else tokens

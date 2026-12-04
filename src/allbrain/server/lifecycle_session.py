@@ -24,6 +24,8 @@ def ensure_session_started(context: BrainContext) -> Session:
     if need_init:
         try:
             git_baseline = GitBrain(context.project_path).build_fingerprint()
+            real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
+            effective_branch = str(real_branch) if real_branch else None
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session.id or 0,
@@ -38,7 +40,7 @@ def ensure_session_started(context: BrainContext) -> Session:
                     "git": git_baseline,
                 },
                 agent_id=context.agent_name,
-                branch=context.agent_name,
+                branch=effective_branch,
             )
             with context._session_lock:
                 context.git_baseline = git_baseline
@@ -87,6 +89,8 @@ def finalize_active_session(
                 ended_at=ended_at,
                 promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
             )
+            summary_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
+            effective_summary_branch = str(summary_branch) if summary_branch else None
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session.id,
@@ -94,7 +98,7 @@ def finalize_active_session(
                 source="allbrain",
                 payload=summary,
                 agent_id=context.agent_name,
-                branch=context.agent_name,
+                branch=effective_summary_branch,
                 importance=3,
             )
         closed = context.repository.close_session(session.id, status=status, reason=reason, ended_at=ended_at)
@@ -176,7 +180,8 @@ def record_git_changes(
 
     # Lock again for state mutation: write events + update baseline.
     with context._session_lock:
-        branch = final_fingerprint.get("branch") or context.agent_name
+        real_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
+        branch = str(real_branch) if real_branch else None
         fingerprints = dict(final_fingerprint.get("files") or {})
         for change in changes:
             path = change["path"]
@@ -202,7 +207,7 @@ def record_git_changes(
                 },
                 file_path=path,
                 agent_id=context.agent_name,
-                branch=str(branch),
+                branch=branch,
             )
             recorded.add(key)
         context.git_baseline = final_fingerprint

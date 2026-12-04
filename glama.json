@@ -59,7 +59,7 @@
       "core"
     ],
     "env": {
-      "ALLOWED_PROJECT_ROOTS": "/app"
+      "ALLBRAIN_ALLOWED_PROJECT_ROOTS": "/app"
     }
   },
   "config": {

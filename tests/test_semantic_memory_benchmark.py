@@ -23,8 +23,12 @@ SPEC.loader.exec_module(benchmark)
 @pytest.fixture(autouse=True)
 def restore_environment(monkeypatch):
     for key in (
-        "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY",
-        "DO_NOT_TRACK", "CUDA_VISIBLE_DEVICES", "TOKENIZERS_PARALLELISM",
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_HUB_DISABLE_TELEMETRY",
+        "DO_NOT_TRACK",
+        "CUDA_VISIBLE_DEVICES",
+        "TOKENIZERS_PARALLELISM",
     ):
         if key in os.environ:
             monkeypatch.setenv(key, os.environ[key])
@@ -150,9 +154,7 @@ def test_run_emits_metadata_and_measured_memory_with_fake_model(tmp_path, monkey
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(get_num_threads=lambda: 1))
     weights = tmp_path / "model.safetensors"
     weights.write_bytes(b"synthetic-test-weights-not-a-real-model")
-    args = argparse.Namespace(
-        fixture=ROOT / "benchmarks/semantic-memory-cases.json", model_path=tmp_path, repeats=1
-    )
+    args = argparse.Namespace(fixture=ROOT / "benchmarks/semantic-memory-cases.json", model_path=tmp_path, repeats=1)
     report = benchmark.run(args)
     assert report["model"]["weights"][0]["sha256"] == benchmark.file_hash(weights)
     assert report["model"]["revision"] == benchmark.MODEL_REVISION
@@ -172,14 +174,16 @@ def test_run_emits_metadata_and_measured_memory_with_fake_model(tmp_path, monkey
 
 def test_main_writes_once_and_refuses_existing_report(tmp_path, monkeypatch, capsys):
     report = {
-        "cold": {}, "dense": {"metrics": {}, "warm_retrieval": {}},
-        "lexical": {"metrics": {}, "warm_retrieval": {}}, "memory": {},
+        "cold": {},
+        "dense": {"metrics": {}, "warm_retrieval": {}},
+        "lexical": {"metrics": {}, "warm_retrieval": {}},
+        "memory": {},
     }
     output = tmp_path / "report.json"
     monkeypatch.setattr(benchmark, "run", lambda args: report)
-    monkeypatch.setattr(sys, "argv", [
-        "semantic_memory_benchmark.py", "--model-path", str(tmp_path), "--output", str(output)
-    ])
+    monkeypatch.setattr(
+        sys, "argv", ["semantic_memory_benchmark.py", "--model-path", str(tmp_path), "--output", str(output)]
+    )
     benchmark.main()
     assert json.loads(output.read_text(encoding="utf-8")) == report
     assert json.loads(capsys.readouterr().out)["output"] == str(output)
@@ -190,10 +194,19 @@ def test_main_writes_once_and_refuses_existing_report(tmp_path, monkeypatch, cap
 
 
 def test_main_rejects_invalid_repeats(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "argv", [
-        "semantic_memory_benchmark.py", "--model-path", str(tmp_path),
-        "--output", str(tmp_path / "report.json"), "--repeats", "0",
-    ])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "semantic_memory_benchmark.py",
+            "--model-path",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "report.json"),
+            "--repeats",
+            "0",
+        ],
+    )
     with pytest.raises(SystemExit) as error:
         benchmark.main()
     assert error.value.code == 2
@@ -208,9 +221,9 @@ def test_model_manifest_covers_configs_tokenizer_pooling_and_excludes_cache(tmp_
     cache.parent.mkdir(parents=True)
     cache.write_text("download metadata", encoding="utf-8")
     first = benchmark.model_manifest(tmp_path)
-    assert [entry["path"] for entry in first["files"]] == sorted([
-        "model.safetensors", "config.json", "tokenizer.json", "modules.json", "1_Pooling/config.json"
-    ])
+    assert [entry["path"] for entry in first["files"]] == sorted(
+        ["model.safetensors", "config.json", "tokenizer.json", "modules.json", "1_Pooling/config.json"]
+    )
     assert first["manifest_sha256"] == benchmark.canonical_hash(first["files"])
     cache.write_text("changed metadata", encoding="utf-8")
     assert benchmark.model_manifest(tmp_path) == first
@@ -255,10 +268,19 @@ def test_supplementary_attestation_preserves_report_and_never_loads_model(tmp_pa
     assert "operator_attestations" in attestation
     assert len(attestation["model_assets"]["files"]) == 2
     output = tmp_path / "supplement.json"
-    monkeypatch.setattr(sys, "argv", [
-        "semantic_memory_benchmark.py", "--model-path", str(model), "--output", str(output),
-        "--attest-report", str(original),
-    ])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "semantic_memory_benchmark.py",
+            "--model-path",
+            str(model),
+            "--output",
+            str(output),
+            "--attest-report",
+            str(original),
+        ],
+    )
     benchmark.main()
     assert json.loads(output.read_text(encoding="utf-8"))["measurement_rerun"] is False
     assert json.loads(capsys.readouterr().out)["asset_count"] == 2

@@ -5,6 +5,7 @@ import logging
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from functools import partial
 
 import anyio
 
@@ -125,9 +126,11 @@ async def _cleanup_loop(context: BrainContext) -> None:
 
             before = utc_now() - timedelta(hours=EMPTY_SESSION_TTL_HOURS)
             deleted = await anyio.to_thread.run_sync(
-                context.repository.cleanup_empty_sessions,
-                project_path=context.project_path,
-                before=before,
+                partial(
+                    context.repository.cleanup_empty_sessions,
+                    project_path=context.project_path,
+                    before=before,
+                )
             )
             if deleted:
                 logger.info("Cleaned up %d empty session(s)", deleted)

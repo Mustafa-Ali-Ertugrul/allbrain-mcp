@@ -94,6 +94,8 @@ def test_probe_reads_back_event_from_a_real_server(tmp_path: Path) -> None:
     project.mkdir()
     _seed_file_modified_events(tmp_path / "probe.db", project, 60)
     env = {key: value for key, value in os.environ.items() if "ALLOWED_PROJECT_ROOTS" in key}
+    if os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     server = {
         "command": sys.executable,
         "args": [
