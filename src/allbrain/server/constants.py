@@ -20,6 +20,10 @@ EMPTY_SESSION_TTL_HOURS = int(os.environ.get("ALLBRAIN_EMPTY_SESSION_TTL_HOURS",
 Empty sessions carry no semantic data — a shorter TTL reduces table bloat
 without history loss.  Set to ``24``+ for audit-heavy deployments."""
 
+STALE_SESSION_CLOSE_TTL_SECONDS = int(os.environ.get("ALLBRAIN_STALE_SESSION_CLOSE_TTL_SECONDS", "604800"))
+"""Long-stale sessions (status=stale beyond this TTL) are transitioned to closed
+by the proactive reaper (default 7 days)."""
+
 # Queue management
 DEFAULT_LEASE_TTL_SECONDS = 120
 """Default time-to-live for queue item leases."""

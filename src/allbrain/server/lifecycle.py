@@ -4,15 +4,25 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import anyio
+from sqlalchemy.engine import Engine
+from sqlmodel import col, select
 
+from allbrain.models.entities import (
+    PathLockRecord,
+    QueueItemRecord,
+    Session,
+    WorkerLeaseRecord,
+    utc_now,
+)
 from allbrain.server.constants import (
     EMPTY_SESSION_TTL_HOURS,
     HEARTBEAT_INTERVAL_SECONDS,
     SESSION_CLEANUP_INTERVAL_SECONDS,
+    STALE_SESSION_CLOSE_TTL_SECONDS,
 )
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_middleware import AllBrainMiddleware  # noqa: F401
@@ -23,6 +33,7 @@ from allbrain.server.lifecycle_session import (
     reconcile_stale_sessions,  # noqa: F401
     record_git_changes,  # noqa: F401
 )
+from allbrain.storage.database import open_write_session
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +148,83 @@ async def _cleanup_loop(context: BrainContext) -> None:
         except Exception:
             logger.exception("Empty session cleanup failed")
         try:
+            engine = getattr(context.repository, "engine", None)
+            if engine is not None:
+                reaped = await anyio.to_thread.run_sync(_sweep_expired_state, engine)
+                if any(reaped.values()):
+                    logger.info("Reaped stale state: %s", reaped)
+        except Exception:
+            logger.exception("Stale state sweep failed")
+        try:
             context.record_cleanup_run(reconciled_count, deleted)
         except Exception:
             logger.exception("Cleanup bookkeeping failed")
+
+
+def _sweep_expired_state(
+    engine: Engine,
+    *,
+    now: datetime | None = None,
+    max_attempts: int = 3,
+    stale_ttl_seconds: int = STALE_SESSION_CLOSE_TTL_SECONDS,
+) -> dict[str, int]:
+    """Release expired leases/locks and close long-stale sessions in one write txn.
+
+    Safe to run concurrently: every mutation is a conditional update on a
+    committed row, so two servers never reclaim the same row, and a second
+    sweep is a no-op.
+    """
+    stamp = now or utc_now()
+    cutoff = stamp - timedelta(seconds=stale_ttl_seconds)
+    counts = {"leases_expired": 0, "items_requeued": 0, "locks_expired": 0, "sessions_closed": 0}
+    with open_write_session(engine) as db:
+        # Expired worker leases -> return their queue items to queued/failed.
+        for lease in db.exec(
+            select(WorkerLeaseRecord).where(
+                WorkerLeaseRecord.state == "active",
+                col(WorkerLeaseRecord.expires_at) <= stamp,
+            )
+        ).all():
+            lease.state = "expired"
+            lease.released_at = stamp
+            db.add(lease)
+            counts["leases_expired"] += 1
+            record = db.get(QueueItemRecord, lease.queue_item_id)
+            if record is None or record.state != "leased" or record.lease_id != lease.id:
+                continue
+            if record.lease_expires_at is not None:
+                expires = record.lease_expires_at
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=UTC)
+                if expires > stamp:
+                    continue
+            record.state = "queued" if record.attempts < max_attempts else "failed"
+            record.lease_id = None
+            record.leased_by = None
+            record.lease_expires_at = None
+            record.updated_at = stamp
+            db.add(record)
+            counts["items_requeued"] += 1
+
+        # Unreleased path locks past their TTL.
+        for lock in db.exec(
+            select(PathLockRecord).where(
+                col(PathLockRecord.released_at).is_(None),
+                col(PathLockRecord.expires_at) <= stamp,
+            )
+        ).all():
+            lock.released_at = stamp
+            db.add(lock)
+            counts["locks_expired"] += 1
+
+        # Long-stale sessions -> closed.
+        for session in db.exec(select(Session).where(Session.status == "stale")).all():
+            mark = session.ended_at or session.last_heartbeat_at or session.started_at
+            if mark is None:
+                continue
+            comparable = mark if mark.tzinfo is not None else mark.replace(tzinfo=UTC)
+            if comparable < cutoff:
+                session.status = "closed"
+                db.add(session)
+                counts["sessions_closed"] += 1
+    return counts

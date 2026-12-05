@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import unicodedata
+from ctypes import wintypes
 from pathlib import Path
 
 from sqlalchemy import func
@@ -12,6 +14,42 @@ from sqlmodel import col, select
 from allbrain.config import PathTraversalError, canonicalize_project_path
 from allbrain.models.entities import Project, QueueItemRecord, SnapshotRecord
 from allbrain.storage.database import open_session
+
+
+def _expand_short_path_names(path: str) -> str:
+    """Expand Windows 8.3 short-path components (e.g. MASAST~1) to long names.
+
+    Best-effort: on non-Windows, or when the API is unavailable, the path is
+    returned unchanged.
+    """
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+
+        get_long_path = ctypes.windll.kernel32.GetLongPathNameW
+        get_long_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long_path.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(4096)
+        needed = get_long_path(path, buffer, 4096)
+        if 0 < needed <= 4096:
+            return buffer.value
+    except (OSError, AttributeError):
+        return path
+    return path
+
+
+def _normalize_project_key(project_path: str | Path) -> str:
+    """Single canonical key for a project directory.
+
+    Applies Unicode NFC, realpath (symlink/junction resolution), and Windows
+    8.3 short-name expansion. Case is preserved; lookups use COLLATE NOCASE so
+    that case variants of the same directory resolve to one project.
+    """
+    path = Path(project_path).expanduser()
+    canonical = os.path.realpath(str(path))
+    canonical = unicodedata.normalize("NFC", canonical)
+    return _expand_short_path_names(canonical)
 
 
 def _resolve_worktree_project_path(canonical_path: str) -> str:
@@ -74,7 +112,8 @@ class ProjectRepository:
 
     def resolve_project_path(self, project_path: str | Path | None) -> str:
         """Canonicalize *project_path* and map linked git worktrees to their main repo."""
-        return _resolve_worktree_project_path(canonicalize_project_path(project_path))
+        canonical = canonicalize_project_path(project_path)
+        return _resolve_worktree_project_path(_normalize_project_key(canonical))
 
     def get_or_create_project(self, db: DbSession, project_path: str | Path | None) -> Project:
         """Get existing project or create new one for the given path.
@@ -84,7 +123,9 @@ class ProjectRepository:
         lookup if the insert collides on the unique canonical path.
         """
         canonical_path = self.resolve_project_path(project_path)
-        project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+        project = db.exec(
+            select(Project).where(Project.canonical_project_path.collate("NOCASE") == canonical_path)
+        ).first()
         if project is not None:
             return project
 
@@ -102,7 +143,9 @@ class ProjectRepository:
         except IntegrityError:
             # Another writer created the project between our lookup and insert.
             stale = project
-            project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+            project = db.exec(
+                select(Project).where(Project.canonical_project_path.collate("NOCASE") == canonical_path)
+            ).first()
             if project is None:
                 raise
             # A nested rollback does not necessarily remove the transient
