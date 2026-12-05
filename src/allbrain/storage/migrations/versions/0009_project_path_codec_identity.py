@@ -158,13 +158,13 @@ def _select_repair(
     return next(iter(qualifying.values()))
 
 
-def _upgrade_merge(connection, existing_tables: set[str]) -> None:
+def _collect_project_groups(connection) -> dict[str, list[dict]]:
     rows = connection.execute(
         sa.text("SELECT id, canonical_project_path, next_event_position FROM project ORDER BY id ASC")
     ).fetchall()
 
     raw_keys: dict[int, str] = {}
-    key_to_rows: dict[str, list[int]] = {}
+    key_to_rows: dict[str, set[int]] = {}
     for pid, ppath, _next_position in rows:
         key = _normalize_key(ppath)
         raw_keys[pid] = key
@@ -185,86 +185,94 @@ def _upgrade_merge(connection, existing_tables: set[str]) -> None:
         groups.setdefault(key_for_id[pid], []).append(
             {"id": pid, "path": ppath, "next_pos": next_position or 1, "repair": repairs[pid]}
         )
+    return groups
 
-    for members in groups.values():
-        if len(members) < 2:
-            member = members[0]
-            if member["repair"] is not None and member["repair"] != member["path"]:
-                connection.execute(
-                    sa.text("UPDATE project SET canonical_project_path = :path WHERE id = :id"),
-                    {"path": member["repair"], "id": member["id"]},
-                )
+
+def _apply_project_group(connection, members: list[dict], existing_tables: set[str]) -> None:
+    if len(members) < 2:
+        member = members[0]
+        if member["repair"] is not None and member["repair"] != member["path"]:
+            connection.execute(
+                sa.text("UPDATE project SET canonical_project_path = :path WHERE id = :id"),
+                {"path": member["repair"], "id": member["id"]},
+            )
+        return
+
+    members.sort(key=lambda member: member["id"])
+    live_members = [member for member in members if _is_dir(member["path"])]
+    survivor = live_members[0] if live_members else members[0]
+    survivor_id = survivor["id"]
+
+    if _is_dir(survivor["path"]):
+        survivor_path = survivor["path"]
+    elif survivor["repair"] is not None:
+        survivor_path = survivor["repair"]
+    else:
+        repaired_members = [member for member in members if member["repair"] is not None]
+        survivor_path = repaired_members[0]["repair"] if repaired_members else survivor["path"]
+
+    merged_next_position = max(member["next_pos"] for member in members)
+
+    survivor_max = connection.execute(
+        sa.text("SELECT COALESCE(MAX(stream_position), 0) FROM event WHERE project_id = :id"),
+        {"id": survivor_id},
+    ).scalar_one()
+
+    for member in members:
+        pid = member["id"]
+        if pid == survivor_id:
             continue
-
-        members.sort(key=lambda member: member["id"])
-        live_members = [member for member in members if _is_dir(member["path"])]
-        survivor = live_members[0] if live_members else members[0]
-        survivor_id = survivor["id"]
-
-        if _is_dir(survivor["path"]):
-            survivor_path = survivor["path"]
-        elif survivor["repair"] is not None:
-            survivor_path = survivor["repair"]
-        else:
-            repaired_members = [member for member in members if member["repair"] is not None]
-            survivor_path = repaired_members[0]["repair"] if repaired_members else survivor["path"]
-
-        merged_next_position = max(member["next_pos"] for member in members)
-
-        survivor_max = connection.execute(
-            sa.text("SELECT COALESCE(MAX(stream_position), 0) FROM event WHERE project_id = :id"),
-            {"id": survivor_id},
-        ).scalar_one()
-
-        for member in members:
-            pid = member["id"]
-            if pid == survivor_id:
+        events = connection.execute(
+            sa.text(
+                "SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"
+            ),
+            {"pid": pid},
+        ).fetchall()
+        position = int(survivor_max)
+        for (event_id,) in events:
+            position += 1
+            connection.execute(
+                sa.text(
+                    "UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"
+                ),
+                {"survivor": survivor_id, "pos": position, "eid": event_id},
+            )
+        survivor_max = position
+        for table in _PROJECT_FK_TABLES:
+            if table not in existing_tables:
                 continue
-            events = connection.execute(
-                sa.text(
-                    "SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"
-                ),
-                {"pid": pid},
-            ).fetchall()
-            position = int(survivor_max)
-            for (event_id,) in events:
-                position += 1
-                connection.execute(
-                    sa.text(
-                        "UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"
-                    ),
-                    {"survivor": survivor_id, "pos": position, "eid": event_id},
-                )
-            survivor_max = position
-            for table in _PROJECT_FK_TABLES:
-                if table not in existing_tables:
-                    continue
-                if table == "event":
-                    continue
-                connection.execute(
-                    sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
-                    {"survivor": survivor_id, "pid": pid},
-                )
-            connection.execute(sa.text("DELETE FROM project WHERE id = :pid"), {"pid": pid})
+            if table == "event":
+                continue
+            connection.execute(
+                sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
+                {"survivor": survivor_id, "pid": pid},
+            )
+        connection.execute(sa.text("DELETE FROM project WHERE id = :pid"), {"pid": pid})
 
-        max_stream = connection.execute(
-            sa.text("SELECT COALESCE(MAX(stream_position), 0) FROM event WHERE project_id = :id"),
-            {"id": survivor_id},
-        ).scalar_one()
-        next_event_position = max(merged_next_position, int(max_stream) + 1)
-        if survivor_path != survivor["path"]:
-            connection.execute(
-                sa.text(
-                    "UPDATE project SET canonical_project_path = :path, "
-                    "next_event_position = :next_position WHERE id = :id"
-                ),
-                {"path": survivor_path, "next_position": next_event_position, "id": survivor_id},
-            )
-        else:
-            connection.execute(
-                sa.text("UPDATE project SET next_event_position = :next_position WHERE id = :id"),
-                {"next_position": next_event_position, "id": survivor_id},
-            )
+    max_stream = connection.execute(
+        sa.text("SELECT COALESCE(MAX(stream_position), 0) FROM event WHERE project_id = :id"),
+        {"id": survivor_id},
+    ).scalar_one()
+    next_event_position = max(merged_next_position, int(max_stream) + 1)
+    if survivor_path != survivor["path"]:
+        connection.execute(
+            sa.text(
+                "UPDATE project SET canonical_project_path = :path, "
+                "next_event_position = :next_position WHERE id = :id"
+            ),
+            {"path": survivor_path, "next_position": next_event_position, "id": survivor_id},
+        )
+    else:
+        connection.execute(
+            sa.text("UPDATE project SET next_event_position = :next_position WHERE id = :id"),
+            {"next_position": next_event_position, "id": survivor_id},
+        )
+
+
+def _upgrade_merge(connection, existing_tables: set[str]) -> None:
+    groups = _collect_project_groups(connection)
+    for members in groups.values():
+        _apply_project_group(connection, members, existing_tables)
 
 
 def upgrade() -> None:
