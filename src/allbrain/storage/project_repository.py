@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import unicodedata
+from ctypes import wintypes
 from pathlib import Path
 
 from sqlalchemy import func
@@ -12,6 +14,119 @@ from sqlmodel import col, select
 from allbrain.config import PathTraversalError, canonicalize_project_path
 from allbrain.models.entities import Project, QueueItemRecord, SnapshotRecord
 from allbrain.storage.database import open_session
+
+
+def _expand_short_path_names(path: str) -> str:
+    """Expand Windows 8.3 short-path components (e.g. MASAST~1) to long names.
+
+    Best-effort: on non-Windows, or when the API is unavailable, the path is
+    returned unchanged.
+    """
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+
+        get_long_path = ctypes.windll.kernel32.GetLongPathNameW
+        get_long_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long_path.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(4096)
+        needed = get_long_path(path, buffer, 4096)
+        if 0 < needed <= 4096:
+            return buffer.value
+    except (OSError, AttributeError):
+        return path
+    return path
+
+
+# Classic UTF-8-decoded-as-windows-1252 mojibake markers (e.g. ü -> Ã¼).
+_MOJIBAKE_MARKERS = ("Ã", "Â", "ï¿½")
+
+
+def _looks_like_mojibake(path: str) -> bool:
+    return any(marker in path for marker in _MOJIBAKE_MARKERS)
+
+
+def _decode_mojibake_path(path: str) -> str | None:
+    """Best-effort repair of UTF-8-as-windows-1252 mojibake.
+
+    Returns the repaired path, or None when it cannot be decoded or decodes
+    to itself.  Callers apply the guard rules before trusting the result.
+    """
+    if not _looks_like_mojibake(path):
+        return None
+    try:
+        repaired = path.encode("windows-1252").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        try:
+            repaired = path.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            return None
+    return repaired if repaired != path else None
+
+
+def _repair_mojibake_path(canonical: str) -> str | None:
+    """Repair a mojibake path only when every guard rule passes.
+
+    Guard rules:
+      * the raw path contains classic mojibake markers (Ã, Â, ï¿½);
+      * the raw path does NOT resolve to an existing directory;
+      * the repaired path resolves to an existing directory.
+
+    A path that resolves to a live directory is never silently rewritten,
+    and mojibake markers alone are never enough to rewrite a path.
+    """
+    if not _looks_like_mojibake(canonical):
+        return None
+    if os.path.exists(canonical):
+        return None
+    repaired = _decode_mojibake_path(canonical)
+    if repaired is None or not os.path.exists(repaired):
+        return None
+    return repaired
+
+
+def _normalize_project_key(project_path: str | Path) -> str:
+    """Single canonical key for a project directory.
+
+    Applies Unicode NFC, realpath (symlink/junction resolution), and Windows
+    8.3 short-name expansion. Case is preserved; lookups use COLLATE NOCASE so
+    that case variants of the same directory resolve to one project.  Classic
+    mojibake markers are repaired before grouping when the guard rules in
+    _repair_mojibake_path pass; callers holding a session additionally fall
+    back to matching a stored project row's key (_alias_key_for) so a repair
+    still resolves when neither the raw nor the repaired path resolves on disk.
+    """
+    path = Path(project_path).expanduser()
+    canonical = os.path.realpath(str(path))
+    canonical = unicodedata.normalize("NFC", canonical)
+    repaired = _repair_mojibake_path(canonical)
+    if repaired is not None:
+        canonical = repaired
+    return _expand_short_path_names(canonical)
+
+
+def _alias_key_for(db: DbSession, project_path: str | Path) -> str | None:
+    """Guard rule 3b: mojibake repair that matches a stored project row key.
+
+    When neither the raw path nor its repaired form resolves on disk, the
+    repair still applies if a stored project row's normalized key equals
+    the repaired key (e.g. the directory was deleted after the row was
+    stored).  Returns the stored row's canonical path or None.
+    """
+    raw = canonicalize_project_path(project_path)
+    if not _looks_like_mojibake(raw):
+        return None
+    repaired = _decode_mojibake_path(raw)
+    if repaired is None:
+        return None
+    repaired_key = _normalize_project_key(repaired)
+    row = db.exec(
+        select(Project.canonical_project_path).where(
+            Project.canonical_project_path.collate("NOCASE") == repaired_key
+        )
+    ).first()
+    return row if row is not None else None
 
 
 def _resolve_worktree_project_path(canonical_path: str) -> str:
@@ -74,7 +189,8 @@ class ProjectRepository:
 
     def resolve_project_path(self, project_path: str | Path | None) -> str:
         """Canonicalize *project_path* and map linked git worktrees to their main repo."""
-        return _resolve_worktree_project_path(canonicalize_project_path(project_path))
+        canonical = canonicalize_project_path(project_path)
+        return _resolve_worktree_project_path(_normalize_project_key(canonical))
 
     def get_or_create_project(self, db: DbSession, project_path: str | Path | None) -> Project:
         """Get existing project or create new one for the given path.
@@ -84,7 +200,10 @@ class ProjectRepository:
         lookup if the insert collides on the unique canonical path.
         """
         canonical_path = self.resolve_project_path(project_path)
-        project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+        lookup_key = _alias_key_for(db, project_path) or canonical_path
+        project = db.exec(
+            select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)
+        ).first()
         if project is not None:
             return project
 
@@ -102,7 +221,9 @@ class ProjectRepository:
         except IntegrityError:
             # Another writer created the project between our lookup and insert.
             stale = project
-            project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+            project = db.exec(
+                select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)
+            ).first()
             if project is None:
                 raise
             # A nested rollback does not necessarily remove the transient
@@ -116,7 +237,8 @@ class ProjectRepository:
     def get_project_by_path(self, project_path: str | Path | None) -> Project | None:
         canonical_path = self.resolve_project_path(project_path)
         with open_session(self.engine) as db:
-            return db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+            lookup_key = _alias_key_for(db, project_path) or canonical_path
+            return db.exec(select(Project).where(Project.canonical_project_path == lookup_key)).first()
 
     def list_project_paths(self) -> list[str]:
         with open_session(self.engine) as db:
