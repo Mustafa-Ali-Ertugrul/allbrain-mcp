@@ -28,9 +28,7 @@ _SQLITE_WRITE_LOCK = threading.RLock()
 
 
 @contextmanager
-def _serialize_db_init(
-    db_path: str | Path | None = None, database_url: str | None = None
-) -> Iterator[None]:
+def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
     """Cross-process file lock serializing schema init on fresh SQLite DBs.
 
     Multiple MCP servers started at once against a brand-new SQLite database all
@@ -38,11 +36,17 @@ def _serialize_db_init(
     Holding a cross-process lock around the check-and-upgrade makes exactly one
     process perform the migration while the others wait and then find a
     completely initialized DB.
+
+    The lock is skipped for in-memory databases (``:memory:``), for targets that
+    are not real file-backed SQLite databases, and when no path is given -- none
+    of those can race across processes, so locking would only create spurious
+    lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
     """
-    if database_url:
+    is_file_db = bool(db_path) and str(db_path) not in {"", ":memory:"}
+    if not is_file_db:
         yield
         return
-    path = Path(db_path or default_db_path())
+    path = Path(db_path)
     lock_path = path.with_suffix(path.suffix + ".init-lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
@@ -77,7 +81,10 @@ def _serialize_db_init(
         finally:
             _unlock()
     finally:
-        os.close(fd)
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            lock_path.unlink()
 
 
 def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:

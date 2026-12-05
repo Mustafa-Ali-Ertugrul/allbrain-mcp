@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from allbrain.domains.memory.runtime_core import SystemDecisionPipeline
+from allbrain.domains.memory.runtime_core.pipeline_steps.decision import DecisionPreparationStep
 from allbrain.events import EventType
 from tests.runtime_core.test_system_decision_pipeline import objective
 from tests.test_sprint12_memory_policy_ui import events, make_context
@@ -96,3 +97,63 @@ def test_pipeline_failure_rolls_back_partial_writes(tmp_path: Path) -> None:
     # The failure record itself remains.
     failures = [e for e in after_events if e.type == EventType.PIPELINE_RUN_FAILED.value]
     assert len(failures) == 1, after_events
+
+
+def test_real_pipeline_failure_rolls_back_all_events(tmp_path: Path) -> None:
+    """P-B: a failing real pipeline step must roll back every event it emitted,
+    including PIPELINE_RUN_STARTED and the task-graph events, leaving no dangling
+    ``caused_by`` references."""
+    context = make_context(tmp_path)
+
+    def failing_execute(_state, _services):
+        raise RuntimeError("boom after task graph")
+
+    steps = [
+        DecisionPreparationStep(),
+        type("FailingStep", (), {"execute": staticmethod(failing_execute)})(),
+    ]
+    with pytest.raises(RuntimeError):
+        SystemDecisionPipeline(steps=steps).run(context, objective())
+
+    after = events(context)
+    types_after = [e.type for e in after]
+    # PIPELINE_RUN_STARTED was emitted before the failure: it must be rolled back.
+    assert EventType.PIPELINE_RUN_STARTED.value not in types_after, after
+    # Task-graph events (emitted by DecisionPreparationStep) must be rolled back too.
+    assert EventType.TASK_CREATED.value not in types_after, after
+    assert EventType.SELECTION_DECISION.value not in types_after, after
+    # Only the failure records remain.
+    failures = [e for e in after if e.type == EventType.PIPELINE_RUN_FAILED.value]
+    assert len(failures) == 1, after
+    states = [e for e in after if e.type == EventType.PIPELINE_STATE_CHANGED.value]
+    assert len(states) == 1, after
+    # No dangling caused_by: every reference points to a surviving event.
+    ids = {e.id for e in after}
+    for e in after:
+        assert e.caused_by is None or e.caused_by in ids, f"dangling caused_by {e.caused_by} on {e.id}"
+
+
+def test_timeout_rollback_leaves_zero_step_events(tmp_path: Path) -> None:
+    """P-C: a step that keeps emitting after the hard timeout must leave ZERO
+    events from its own emissions (publishes no-op under ``aborted``, then
+    rollback deletes anything written before the timeout)."""
+    import time
+
+    context = make_context(tmp_path)
+    SLOW_TYPE = "allbrain.test.slow_emit"
+
+    def slow_execute(state, _services):
+        deadline = time.time() + 35  # well beyond the 30 s hard timeout
+        while time.time() < deadline:
+            state.publish(SLOW_TYPE, {"i": 0}, caused_by=state.last_event_id)
+            time.sleep(0.05)
+        return True
+
+    with pytest.raises(TimeoutError):
+        SystemDecisionPipeline(steps=[type("SlowStep", (), {"execute": staticmethod(slow_execute)})()]).run(
+            context, objective()
+        )
+
+    after = events(context)
+    assert not any(e.type == SLOW_TYPE for e in after), f"slow step events persisted: {after}"
+    assert not any(e.type == EventType.PIPELINE_RUN_STARTED.value for e in after), after

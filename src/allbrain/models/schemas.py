@@ -126,7 +126,7 @@ def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
     layer answers with a structured ``validation_error`` instead of a 500.
     """
     if _depth > 64:
-        return
+        raise ValueError("input exceeds maximum nesting depth")
     if isinstance(obj, bool):
         return
     if isinstance(obj, int):

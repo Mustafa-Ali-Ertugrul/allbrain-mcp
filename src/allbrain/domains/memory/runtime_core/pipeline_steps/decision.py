@@ -101,7 +101,8 @@ class DecisionPreparationStep:
     def _emit_task_graph(state: PipelineRunState) -> None:
         task_id = state.decomposition["task_id"]
         objective = state.objective
-        state.bus.publish(
+        caused_by = state.last_event_id
+        state.publish(
             type=EventType.TASK_CREATED.value,
             payload={
                 "run_id": state.run_id,
@@ -111,7 +112,7 @@ class DecisionPreparationStep:
                 "related_files": objective.get("related_files", []),
                 "priority": int(objective.get("priority", 3) or 3),
             },
-            caused_by=state.last_event_id,
+            caused_by=caused_by,
             importance=int(objective.get("priority", 3) or 3),
         )
         subtasks = state.decomposition.get("subtasks", [])
@@ -120,10 +121,10 @@ class DecisionPreparationStep:
             node_id = subtask.get("node_id")
             if isinstance(node_id, str) and node_id:
                 valid_ids.add(node_id)
-            state.bus.publish(
+            state.publish(
                 type=EventType.SUBTASK_CREATED.value,
                 payload={"run_id": state.run_id, **subtask},
-                caused_by=state.last_event_id,
+                caused_by=caused_by,
             )
         for edge in state.decomposition.get("edges", []):
             depends_on = edge.get("depends_on") or edge.get("from")
@@ -132,7 +133,7 @@ class DecisionPreparationStep:
                 continue
             if depends_on not in valid_ids or node_id not in valid_ids or depends_on == node_id:
                 continue
-            state.bus.publish(
+            state.publish(
                 type=EventType.TASK_DEPENDENCY_ADDED.value,
                 payload={
                     "run_id": state.run_id,
@@ -140,7 +141,7 @@ class DecisionPreparationStep:
                     "depends_on": depends_on,
                     "node_id": node_id,
                 },
-                caused_by=state.last_event_id,
+                caused_by=caused_by,
             )
 
     @staticmethod

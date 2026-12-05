@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -24,6 +25,9 @@ from allbrain.storage.database import open_write_session
 # (git subprocesses, socket checks) are bounded on their own, but this timeout
 # guarantees a run can never hang the serving thread no matter what.
 _PIPELINE_TIMEOUT_S = 30.0
+# Grace given to the worker thread to observe ``aborted`` and drain before
+# rollback runs on the serving thread.
+_PIPELINE_GRACE_S = 5.0
 
 
 class SystemDecisionPipeline:
@@ -111,17 +115,20 @@ class SystemDecisionPipeline:
             return state.result()
         except BaseException as exc:
             # Roll back every event appended during this run so a failed run
-            # never leaves partial state behind, then record the failure.
+            # never leaves partial state behind, then record the failure on the
+            # serving thread (the worker is already stopped by ``aborted``).
             self._rollback(state)
+            state.aborted.clear()
             self._record_failure(state, exc)
             raise
 
     def _run_steps(self, state: PipelineRunState) -> None:
-        """Run the pipeline steps under a hard timeout.
+        """Run the pipeline steps under a hard timeout with cooperative cancel.
 
         The worker thread executes the steps; the main thread waits with a hard
-        deadline so a run can never hang the serving thread, even if a step's
-        blocking primitive (git subprocess, socket check) misbehaves.
+        deadline.  On timeout the worker is asked to stop (``aborted``) so its
+        subsequent publishes no-op, then rollback runs on the serving thread
+        without racing a live writer.
         """
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="allbrain-pipeline")
         future = executor.submit(self._execute_steps, state)
@@ -130,6 +137,14 @@ class SystemDecisionPipeline:
             # call ``shutdown(wait=True)`` and block on the still-running worker,
             # re-introducing the very hang this guard is meant to prevent.
             future.result(timeout=_PIPELINE_TIMEOUT_S)
+        except TimeoutError:
+            # Ask the worker to stop publishing, then wait a bounded grace so it
+            # can observe ``aborted`` and exit before we roll back.
+            state.aborted.set()
+            with contextlib.suppress(TimeoutError):
+                future.result(timeout=_PIPELINE_GRACE_S)
+            # worker is stuck but its publishes no-op under ``aborted``
+            raise
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 

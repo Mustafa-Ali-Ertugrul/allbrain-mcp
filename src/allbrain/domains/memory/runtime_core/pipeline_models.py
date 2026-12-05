@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,6 +10,22 @@ from allbrain.domains.memory.runtime_core.event_bus import RuntimeEventBus
 from allbrain.domains.memory.runtime_core.state import RuntimeStateMachine, RuntimeStatus
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
+
+
+class _SkippedEvent:
+    """Placeholder returned by :meth:`PipelineRunState.publish` when the run is
+    aborted (timeout).  No DB write is performed; the placeholder is benign
+    enough for callers that only read ``.id`` (e.g. for ``caused_by`` chaining)
+    and never persists anything.
+    """
+
+    id = None
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    def __getattr__(self, name: str) -> Any:
+        return None
 
 
 @dataclass(frozen=True)
@@ -61,6 +78,7 @@ class PipelineRunState:
     machine: RuntimeStateMachine
     emitted: list[EventRead] = field(default_factory=list)
     last_event_id: str | None = None
+    aborted: threading.Event = field(default_factory=threading.Event, repr=False)
     status: str = "RUNNING"
     governance: dict[str, Any] = field(default_factory=dict)
     economic: dict[str, Any] = field(default_factory=dict)
@@ -100,6 +118,14 @@ class PipelineRunState:
         )
 
     def publish(self, type: str, payload: dict[str, Any], caused_by: str | None = None, **extra: Any) -> EventRead:
+        """Publish an event and track it so a failed run can be rolled back.
+
+        When the run has been aborted (hard timeout), no write is performed and
+        a benign placeholder is returned so callers that only read ``.id`` keep
+        working without persisting late events.
+        """
+        if self.aborted.is_set():
+            return _SkippedEvent()  # type: ignore[return-value]
         event = self.bus.publish(
             type=type,
             payload={"run_id": self.run_id, **payload},
@@ -109,6 +135,12 @@ class PipelineRunState:
         self.emitted.append(event)
         self.last_event_id = event.id
         return event
+
+    def track(self, event: EventRead) -> None:
+        """Register an event written outside :meth:`publish` (e.g. a direct
+        ``repository.append_event_read`` call) so it is included in rollback."""
+        self.emitted.append(event)
+        self.last_event_id = event.id
 
     def transition(self, target: RuntimeStatus, reason: str) -> str:
         payload = self.machine.transition(target, reason=reason)

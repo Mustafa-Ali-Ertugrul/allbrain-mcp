@@ -12,11 +12,12 @@ import os
 import pathlib
 import queue
 import subprocess
+import sys
 import threading
 from typing import Any
 
-PY = r"C:\Users\Ali\OneDrive\Masaüstü\AllBrain MCP\.venv\Scripts\python.exe"
-SRC = r"C:\Users\Ali\AppData\Local\Temp\opencode\abmcp-merge\src"
+PY = sys.executable
+SRC = str(pathlib.Path(__file__).resolve().parents[1] / "src")
 
 
 def start_server(tmp_path: pathlib.Path, agent: str = "wave1a", db_name: str = "v.db"):

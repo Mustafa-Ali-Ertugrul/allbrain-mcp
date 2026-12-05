@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 
-PY = r"C:\Users\Ali\OneDrive\Masaüstü\AllBrain MCP\.venv\Scripts\python.exe"
-SRC = r"C:\Users\Ali\AppData\Local\Temp\opencode\abmcp-merge\src"
+from tests.wave1a_support import PY, SRC
+
 WRITERS = 4
 
 
@@ -108,3 +108,31 @@ def test_concurrent_init_db_all_succeed(tmp_path: Path) -> None:
     survivors = sum(1 for r in results if r["handshake_ok"])
     assert survivors == WRITERS, results
     assert all(not r["stderr_has_NoResultFound"] for r in results), results
+
+
+def test_init_db_memory_sqlite_no_lock(tmp_path: Path) -> None:
+    """An in-memory SQLite DB must initialize without raising or creating a lock file."""
+    from sqlalchemy import create_engine
+
+    from allbrain.storage.database import _serialize_db_init, init_db
+
+    # :memory: and None are not real file targets: _serialize_db_init skips locking.
+    for target in (None, ":memory:"):
+        with _serialize_db_init(target):
+            pass
+    assert not Path(":memory:.init-lock").exists()
+
+    eng = create_engine("sqlite:///:memory:")
+    init_db(eng)  # must not raise, must not create a lock file
+    assert not Path(":memory:.init-lock").exists()
+    eng.dispose()
+
+
+def test_init_db_non_sqlite_url_no_lock_file(tmp_path: Path) -> None:
+    """A non-SQLite URL must not acquire/init a SQLite init lock file."""
+    from allbrain.storage.database import _serialize_db_init
+
+    # resolve_engine produces db_path=None for non-SQLite URLs; the lock is skipped.
+    with _serialize_db_init(None):
+        pass
+    assert not Path(".init-lock").exists()

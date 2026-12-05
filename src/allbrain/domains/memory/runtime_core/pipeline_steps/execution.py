@@ -67,7 +67,7 @@ class ExecutionFeedbackStep:
             events=events,
             metrics=metrics,
         )
-        assigned = state.bus.publish(
+        assigned = state.publish(
             type=EventType.TASK_ASSIGNED.value,
             payload={
                 "run_id": state.run_id,
@@ -101,6 +101,9 @@ class ExecutionFeedbackStep:
             task_hint=task.get("goal"),
             caused_by=assigned.id,
         )
+        # append_event_read carries agent_id/task_hint as top-level columns that
+        # state.publish cannot set, so register it explicitly for rollback.
+        state.track(decision)
         return {
             "summary": {"task_id": task_id, "assignment": assignment, "decision_event_id": decision.id},
             "assignment": assignment,

@@ -34,6 +34,12 @@ _GIT_CONFIG_OVERRIDES: tuple[str, ...] = (
     "filter.lfs.clean=",
 )
 
+# Watchdog deadline for a git subprocess.  ``proc.wait(timeout=...)`` does not
+# reliably interrupt on Windows, so a watchdog timer kills the process after
+# this deadline and the un-timed ``proc.wait()`` returns once the process is
+# dead.
+_GIT_COMMAND_TIMEOUT_S = 2.0
+
 
 def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = safe_git_env()
@@ -64,7 +70,12 @@ def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]
             )
             # ``proc.wait(timeout=...)`` does not reliably interrupt on Windows,
             # so a watchdog timer kills the process after the deadline.
-            watchdog = threading.Timer(2.0, proc.kill)
+            def _kill_watchdog() -> None:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+
+            watchdog = threading.Timer(_GIT_COMMAND_TIMEOUT_S, _kill_watchdog)
             watchdog.start()
             try:
                 return_code = proc.wait()
