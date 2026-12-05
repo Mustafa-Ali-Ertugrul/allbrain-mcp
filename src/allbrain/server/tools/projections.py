@@ -524,6 +524,9 @@ def slim_orchestrate_view(data: dict[str, Any]) -> dict[str, Any]:
         "invalid_open_task_count": count_invalid_open_tasks(task_view),
         "completed_task_count": len(completed_ids),
         "deleted_task_count": len(deleted_ids),
+        # Same shape as slim_resume_view: the real total stays in open_task_count
+        # while open_tasks is capped at _SLIM_TASKS_CAP.
+        "open_tasks_truncated": len(open_ids) > len(top_tasks),
         "open_tasks": top_tasks,
         "agent_queue": {agent: list(ids)[:_SLIM_LIST_CAP] for agent, ids in queue.items() if isinstance(ids, list)},
         "agent_queue_task_count": sum(len(ids) for ids in queue.values() if isinstance(ids, list)),
