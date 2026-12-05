@@ -60,9 +60,23 @@ def test_protected_db_reason_skips_non_file_targets() -> None:
 
 def test_init_db_raises_live_database_error_on_repo_db(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
-    protected = _REPO_ROOT / ".allbrain.db"
+    # A throwaway fake repository root keeps the test deterministic: it does not
+    # depend on whether the real working tree already contains a `.allbrain.db`
+    # (the live repo at C:\ABMCP does), and it cannot resolve to the known live
+    # runtime database path, so the repository-working-tree branch of the guard
+    # is always the one exercised.
+    fake_repo_root = tmp_path / "repo"
+    fake_repo_root.mkdir()
+    monkeypatch.setattr(database_module, "_REPO_ROOT", fake_repo_root)
+    monkeypatch.setattr(
+        database_module,
+        "_REPO_ROOT_NORMALIZED",
+        database_module._normalize_db_path(fake_repo_root),
+    )
+    protected = fake_repo_root / ".allbrain.db"
     engine = create_engine(f"sqlite:///{protected.as_posix()}")
     try:
         with pytest.raises(LiveDatabaseError) as exc_info:
@@ -72,7 +86,7 @@ def test_init_db_raises_live_database_error_on_repo_db(
         assert database_module.LIVE_MIGRATION_ENV_VAR in message
     finally:
         engine.dispose()
-        assert not protected.exists()  # guard refuses before touching any file
+        assert not protected.exists()  # guard refused before creating/touching the file
 
 
 def test_init_db_refuses_live_runtime_database_path(
