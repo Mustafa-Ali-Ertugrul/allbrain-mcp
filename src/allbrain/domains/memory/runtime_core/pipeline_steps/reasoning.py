@@ -143,7 +143,7 @@ class ReasoningStep:
             horizon_risk=float(payload.get("horizon_risk", best.cumulative_risk) or 0.0),
             plans=all_plans,
         )
-        started = state.bus.publish(
+        started = state.publish(
             type=EventType.META_REASONING_STARTED.value,
             payload={
                 "action": payload.get("action", "unknown"),
@@ -155,13 +155,13 @@ class ReasoningStep:
         explanation = services.meta_reasoning.explain(best, candidates, analysis)
         explained_payload = explanation.model_dump(mode="json")
         explained_payload["foresight_analysis_id"] = str(analysis_id)
-        explained = state.bus.publish(
+        explained = state.publish(
             type=EventType.DECISION_EXPLAINED.value,
             payload=explained_payload,
             caused_by=started.id,
             impact_score=explanation.confidence.confidence,
         )
-        completed = state.bus.publish(
+        completed = state.publish(
             type=EventType.META_REASONING_COMPLETED.value,
             payload={
                 "foresight_analysis_id": str(analysis_id),
@@ -213,7 +213,7 @@ class ReasoningStep:
             analysis_id=analysis_id,
             belief=None,
         )
-        estimated = state.bus.publish(
+        estimated = state.publish(
             type=EventType.UNCERTAINTY_ESTIMATED.value,
             payload=estimate.model_dump(mode="json"),
             caused_by=state.last_event_id,
@@ -221,7 +221,7 @@ class ReasoningStep:
         )
         gap_event = None
         if estimate.knowledge_gaps:
-            gap_event = state.bus.publish(
+            gap_event = state.publish(
                 type=EventType.KNOWLEDGE_GAP_DETECTED.value,
                 payload={
                     "analysis_id": analysis_id,
@@ -231,7 +231,7 @@ class ReasoningStep:
                 },
                 caused_by=estimated.id,
             )
-        calibrated = state.bus.publish(
+        calibrated = state.publish(
             type=EventType.CONFIDENCE_CALIBRATED.value,
             payload={
                 "analysis_id": analysis_id,
@@ -265,7 +265,7 @@ class ReasoningStep:
         caused_by = state.last_event_id
         last_need_id = caused_by
         for need in plan.needs:
-            event = state.bus.publish(
+            event = state.publish(
                 type=EventType.INFORMATION_NEED_DETECTED.value,
                 payload={
                     "analysis_id": str(plan.analysis_id),
@@ -282,7 +282,7 @@ class ReasoningStep:
             last_need_id = event.id
         caused_by = last_need_id
         if plan.selected_action is not None:
-            gain = state.bus.publish(
+            gain = state.publish(
                 type=EventType.INFORMATION_GAIN_ESTIMATED.value,
                 payload={
                     "analysis_id": str(plan.analysis_id),
@@ -299,7 +299,7 @@ class ReasoningStep:
             )
             events.append(gain)
             caused_by = gain.id
-        selected = state.bus.publish(
+        selected = state.publish(
             type=EventType.INFORMATION_ACTION_SELECTED.value,
             payload=plan.model_dump(mode="json"),
             caused_by=caused_by,

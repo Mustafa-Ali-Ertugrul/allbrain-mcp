@@ -119,7 +119,8 @@ class SystemDecisionPipeline:
             # serving thread (the worker is already stopped by ``aborted``).
             self._rollback(state)
             state.aborted.clear()
-            self._record_failure(state, exc)
+            with contextlib.suppress(Exception):
+                self._record_failure(state, exc)
             raise
 
     def _run_steps(self, state: PipelineRunState) -> None:

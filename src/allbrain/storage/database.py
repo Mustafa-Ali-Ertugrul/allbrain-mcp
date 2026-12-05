@@ -42,8 +42,12 @@ def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
     of those can race across processes, so locking would only create spurious
     lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
     """
-    is_file_db = bool(db_path) and str(db_path) not in {"", ":memory:"}
-    if not is_file_db:
+    db_str = str(db_path) if db_path else ""
+    # Skip locking for non-file-backed SQLite targets: in-memory (``:memory:``),
+    # empty path, or ``file:`` URI forms (e.g. ``file:memdb1?mode=memory``).
+    # Those cannot race across processes, so locking would only create spurious
+    # lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
+    if not db_str or db_str == ":memory:" or db_str.startswith("file:"):
         yield
         return
     path = Path(db_path)

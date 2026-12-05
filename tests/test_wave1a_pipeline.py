@@ -157,3 +157,40 @@ def test_timeout_rollback_leaves_zero_step_events(tmp_path: Path) -> None:
     after = events(context)
     assert not any(e.type == SLOW_TYPE for e in after), f"slow step events persisted: {after}"
     assert not any(e.type == EventType.PIPELINE_RUN_STARTED.value for e in after), after
+
+
+def test_simulate_before_execute_short_timeout_rolls_back_zero_events(tmp_path: Path) -> None:
+    """R1: ``simulate_before_execute=True`` (plus foresight) past a patched short
+    timeout must leave ZERO step events after rollback, including events written
+    through ``state.bus``.  All publishes now route through ``state.publish``,
+    which no-ops once ``aborted`` is set.
+    """
+    import allbrain.domains.memory.runtime_core.pipeline as pipe_mod
+
+    context = make_context(tmp_path)
+    original_timeout = pipe_mod._PIPELINE_TIMEOUT_S
+    pipe_mod._PIPELINE_TIMEOUT_S = 0.05  # force an immediate timeout
+    try:
+        with pytest.raises(TimeoutError):
+            SystemDecisionPipeline().run(
+                context,
+                objective(),
+                simulate_before_execute=True,
+                enable_foresight=True,
+            )
+    finally:
+        pipe_mod._PIPELINE_TIMEOUT_S = original_timeout
+
+    after = events(context)
+    # No step-level events may survive rollback (PIPELINE_RUN_STARTED,
+    # WORLD_STATE_OBSERVED, WORLD_SIMULATION_RUN, FORESIGHT_GENERATED, etc.).
+    step_types = {e.type for e in after}
+    allowed = {
+        EventType.PIPELINE_STATE_CHANGED.value,
+        EventType.PIPELINE_RUN_FAILED.value,
+    }
+    assert step_types <= allowed, f"step events persisted after rollback: {step_types}"
+    # Every remaining reference must point to a surviving event.
+    ids = {e.id for e in after}
+    for e in after:
+        assert e.caused_by is None or e.caused_by in ids, f"dangling caused_by {e.caused_by} on {e.id}"

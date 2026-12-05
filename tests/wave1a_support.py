@@ -23,8 +23,9 @@ SRC = str(pathlib.Path(__file__).resolve().parents[1] / "src")
 def start_server(tmp_path: pathlib.Path, agent: str = "wave1a", db_name: str = "v.db"):
     """Start a real stdio MCP server subprocess.
 
-    Returns ``(process, recv_fn, db_path)`` where ``recv_fn(timeout)`` reads one
-    stdout line or returns None on timeout.
+    Returns ``(process, recv_fn, project_dir, stderr_path)`` where
+    ``recv_fn(timeout)`` reads one stdout line or returns None on timeout.
+    The SQLite DB lives at ``project_dir / db_name``.
     """
     d = pathlib.Path(tmp_path) / "srv"
     d.mkdir(parents=True, exist_ok=True)

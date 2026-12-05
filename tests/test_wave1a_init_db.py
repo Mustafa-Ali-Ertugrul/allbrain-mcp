@@ -136,3 +136,32 @@ def test_init_db_non_sqlite_url_no_lock_file(tmp_path: Path) -> None:
     with _serialize_db_init(None):
         pass
     assert not Path(".init-lock").exists()
+
+
+def test_init_db_file_uri_no_lock_file(tmp_path: Path) -> None:
+    """``file:`` URI SQLite forms must not create bogus lock files.
+
+    ``file:memdb1?mode=memory&cache=shared&uri=true`` (in-memory shared) and
+    ``file:/path/to/db.db?mode=rwc&uri=true`` (read-write-create file) both
+    carry ``uri=true`` and start with ``file:``; neither can race across
+    processes, so locking is skipped and no ``.init-lock`` file is created.
+    """
+    from sqlalchemy import create_engine
+
+    from allbrain.storage.database import _serialize_db_init, init_db
+
+    # In-memory shared-memory URI (uri=true, file: prefix)
+    eng = create_engine("sqlite:///file:memdb1?mode=memory&cache=shared&uri=true")
+    init_db(eng)
+    eng.dispose()
+
+    # File-backed URI with uri=true, using a path under tmp_path
+    db_path = tmp_path / "file_uri.db"
+    eng = create_engine(f"sqlite:///file:{db_path}?mode=rwc&uri=true")
+    init_db(eng)
+    eng.dispose()
+
+    # No .init-lock files must exist anywhere.
+    assert not Path(str(db_path) + ".init-lock").exists()
+    assert not Path("memdb1.init-lock").exists()
+    assert not Path(".init-lock").exists()
