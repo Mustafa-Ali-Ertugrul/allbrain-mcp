@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -24,6 +25,70 @@ from allbrain.config import default_db_path
 # SQLite's lock + PRAGMA busy_timeout), which keeps "database is locked" from
 # surfacing under multi-agent load.
 _SQLITE_WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
+    """Cross-process file lock serializing schema init on fresh SQLite DBs.
+
+    Multiple MCP servers started at once against a brand-new SQLite database all
+    see a missing/empty ``alembic_version`` table and race to stamp+upgrade it.
+    Holding a cross-process lock around the check-and-upgrade makes exactly one
+    process perform the migration while the others wait and then find a
+    completely initialized DB.
+
+    The lock is skipped for in-memory databases (``:memory:``), for targets that
+    are not real file-backed SQLite databases, and when no path is given -- none
+    of those can race across processes, so locking would only create spurious
+    lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
+    """
+    db_str = str(db_path) if db_path else ""
+    # Skip locking for non-file-backed SQLite targets: in-memory (``:memory:``),
+    # empty path, or ``file:`` URI forms (e.g. ``file:memdb1?mode=memory``).
+    # Those cannot race across processes, so locking would only create spurious
+    # lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
+    if not db_str or db_str == ":memory:" or db_str.startswith("file:"):
+        yield
+        return
+    path = Path(db_path)
+    lock_path = path.with_suffix(path.suffix + ".init-lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = None
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+
+            def _unlock() -> None:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def _unlock() -> None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        try:
+            yield
+        finally:
+            _unlock()
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            lock_path.unlink()
 
 
 def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
@@ -131,31 +196,46 @@ def _backup_legacy_sqlite(engine: Engine) -> None:
 
 
 def init_db(engine: Engine) -> None:
-    """Upgrade a new or existing database to the current Alembic revision."""
-    tables = set(inspect(engine).get_table_names())
+    """Upgrade a new or existing database to the current Alembic revision.
+
+    The check-and-upgrade is serialized with a cross-process file lock so that
+    several servers started at once against a fresh SQLite database do not race:
+    exactly one process performs the migration while the others wait and then
+    find a fully initialized DB. ``scalar_one_or_none`` tolerates an empty
+    ``alembic_version`` table (row not yet inserted by a concurrent process).
+    """
     config = _alembic_config(engine)
-    if tables and "alembic_version" not in tables:
-        if engine.dialect.name != "sqlite":
-            raise RuntimeError("Unversioned non-SQLite databases require an explicit migration")
-        _backup_legacy_sqlite(engine)
-        ensure_event_payload_version_column(engine)
-        ensure_session_lifecycle_columns(engine)
-        ensure_stream_position_columns(engine)
-        event_columns = {column["name"] for column in inspect(engine).get_columns("event")}
-        project_columns = {column["name"] for column in inspect(engine).get_columns("project")}
-        if "stream_position" in event_columns and "next_event_position" in project_columns:
-            command.stamp(config, "0002_stream_position")
+    is_sqlite = engine.dialect.name == "sqlite"
+    db_path = engine.url.database if is_sqlite else None
+    with _serialize_db_init(db_path=db_path):
+        tables = set(inspect(engine).get_table_names())
+        if tables and "alembic_version" not in tables:
+            if not is_sqlite:
+                raise RuntimeError("Unversioned non-SQLite databases require an explicit migration")
+            _backup_legacy_sqlite(engine)
+            ensure_event_payload_version_column(engine)
+            ensure_session_lifecycle_columns(engine)
+            ensure_stream_position_columns(engine)
+            event_columns = {column["name"] for column in inspect(engine).get_columns("event")}
+            project_columns = {column["name"] for column in inspect(engine).get_columns("project")}
+            if "stream_position" in event_columns and "next_event_position" in project_columns:
+                command.stamp(config, "0002_stream_position")
+                command.upgrade(config, "head")
+                return
+            command.stamp(config, "0001_initial")
             command.upgrade(config, "head")
             return
-        command.stamp(config, "0001_initial")
-        command.upgrade(config, "head")
-        return
-    if engine.dialect.name == "sqlite" and "alembic_version" in tables:
-        with engine.connect() as connection:
-            current_revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        if current_revision != ScriptDirectory.from_config(config).get_current_head():
+        current_revision = None
+        if is_sqlite and "alembic_version" in tables:
+            with engine.connect() as connection:
+                current_revision = connection.exec_driver_sql(
+                    "SELECT version_num FROM alembic_version"
+                ).scalar_one_or_none()
+        if current_revision is not None and current_revision != ScriptDirectory.from_config(
+            config
+        ).get_current_head():
             _backup_legacy_sqlite(engine)
-    command.upgrade(config, "head")
+        command.upgrade(config, "head")
 
 
 def ensure_event_payload_version_column(engine: Engine) -> None:

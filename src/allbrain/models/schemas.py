@@ -113,6 +113,33 @@ def _check_null_bytes_recursive(obj: Any, *, _depth: int = 0) -> None:
             _check_null_bytes_recursive(item, _depth=_depth + 1)
 
 
+_INT64_SIGNED_MIN = -(2**63)
+_INT64_UNSIGNED_MAX = 2**64 - 1
+
+
+def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
+    """Reject integers outside orjson's 64-bit range.
+
+    orjson serializes positive ints up to 2**64-1 and negative ints down to
+    -(2**63); anything outside raises ``TypeError: Integer exceeds 64-bit
+    range`` at serialization time.  Reject early with a ValueError so the MCP
+    layer answers with a structured ``validation_error`` instead of a 500.
+    """
+    if _depth > 64:
+        raise ValueError("input exceeds maximum nesting depth")
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        if obj < _INT64_SIGNED_MIN or obj > _INT64_UNSIGNED_MAX:
+            raise ValueError("integer exceeds 64-bit range")
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _reject_int_overflow(v, _depth=_depth + 1)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            _reject_int_overflow(item, _depth=_depth + 1)
+
+
 class BaseInputModel(BaseModel):
     """Base for all input models with security validation.
 
@@ -202,6 +229,7 @@ class SaveEventInput(BaseInputModel):
     @classmethod
     def validate_payload_size(cls, value: dict[str, Any]) -> dict[str, Any]:
         value = sanitize_payload(value)
+        _reject_int_overflow(value)
         import json
 
         raw = json.dumps(value)
