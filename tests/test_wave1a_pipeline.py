@@ -45,6 +45,24 @@ def test_simulation_stage_responds_within_timeout(tmp_path: Path, flag: str) -> 
         kill(p, stderr_path)
 
 
+def test_simulate_before_execute_responds_within_timeout(tmp_path: Path) -> None:
+    """run_decision_pipeline(simulate_before_execute=true) must not hang the server.
+
+    Exercises the WorldModel/EnvironmentTracker git subprocess path (defect 3).
+    """
+    p, recv, d, stderr_path = start_server(tmp_path, agent="pipe")
+    try:
+        assert handshake(p, recv) is True
+        args = {"objective": OBJECTIVE, "simulate_before_execute": True, "limit": 5000}
+        reply = call(p, recv, 2, "run_decision_pipeline", args, 60)
+        assert reply is not None, "simulate_before_execute did not respond within 60 s"
+        assert '"internal_error"' not in reply, reply
+        # The server stays responsive afterwards.
+        assert call(p, recv, 3, "list_events", {"limit": 1}, 10) is not None
+    finally:
+        kill(p, stderr_path)
+
+
 @pytest.mark.parametrize("limit", [1, 2])
 def test_small_limit_does_not_crash(tmp_path: Path, limit: int) -> None:
     p, recv, d, stderr_path = start_server(tmp_path, agent="pipe")
