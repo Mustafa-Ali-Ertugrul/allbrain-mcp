@@ -15,14 +15,17 @@ from allbrain.models.entities import (
     PathLockRecord,
     QueueItemRecord,
     Session,
+    WorkerHeartbeatRecord,
     WorkerLeaseRecord,
     utc_now,
 )
 from allbrain.server.constants import (
     EMPTY_SESSION_TTL_HOURS,
     HEARTBEAT_INTERVAL_SECONDS,
+    LEASE_EXPIRY_GRACE_SECONDS,
     SESSION_CLEANUP_INTERVAL_SECONDS,
     STALE_SESSION_CLOSE_TTL_SECONDS,
+    WORKER_LIVENESS_SECONDS,
 )
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_middleware import AllBrainMiddleware  # noqa: F401
@@ -175,16 +178,32 @@ def _sweep_expired_state(
     sweep is a no-op.
     """
     stamp = now or utc_now()
+    reclaim_limit = stamp - timedelta(seconds=LEASE_EXPIRY_GRACE_SECONDS)
+    liveness_limit = stamp - timedelta(seconds=WORKER_LIVENESS_SECONDS)
     cutoff = stamp - timedelta(seconds=stale_ttl_seconds)
     counts = {"leases_expired": 0, "items_requeued": 0, "locks_expired": 0, "sessions_closed": 0}
     with open_write_session(engine) as db:
+        # Workers with a recent heartbeat are live: their active leases are
+        # fenced from reclamation until the heartbeat goes stale.
+        live_workers = set(
+            db.exec(
+                select(WorkerHeartbeatRecord.worker_id).where(
+                    col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit
+                )
+            ).all()
+        )
         # Expired worker leases -> return their queue items to queued/failed.
         for lease in db.exec(
             select(WorkerLeaseRecord).where(
                 WorkerLeaseRecord.state == "active",
-                col(WorkerLeaseRecord.expires_at) <= stamp,
+                col(WorkerLeaseRecord.expires_at) <= reclaim_limit,
             )
         ).all():
+            if lease.worker_id in live_workers:
+                # Invariant: a lease is reclaimed only when it is past its TTL by
+                # more than the grace buffer and its worker shows no recent
+                # heartbeat.  A still-live worker keeps its lease mid-write.
+                continue
             lease.state = "expired"
             lease.released_at = stamp
             db.add(lease)

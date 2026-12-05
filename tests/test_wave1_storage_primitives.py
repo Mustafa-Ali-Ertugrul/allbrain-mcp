@@ -63,8 +63,11 @@ def test_migration_0005_creates_tables_indexes_fts5_and_is_idempotent(tmp_path: 
         cfg = database_module._alembic_config(engine)
         assert rev == ScriptDirectory.from_config(cfg).get_current_head()
 
-        # Downgrade to 0004 and upgrade back to head cleanly
+        # Downgrade to 0004 and upgrade back to head cleanly.  0008_project_path_identity
+        # is destructive and its downgrade is intentionally irreversible, so the walk
+        # starts at 0007 and never invokes it.
         cfg = database_module._alembic_config(engine)
+        alembic_command.stamp(cfg, "0007_queue_project_scope")
         alembic_command.downgrade(cfg, "0004_integrity_meta_columns")
         tables_after_down = set(inspect(engine).get_table_names())
         assert "memoryrecord" not in tables_after_down
