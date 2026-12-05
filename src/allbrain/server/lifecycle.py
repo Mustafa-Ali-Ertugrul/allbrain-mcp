@@ -164,6 +164,84 @@ async def _cleanup_loop(context: BrainContext) -> None:
             logger.exception("Cleanup bookkeeping failed")
 
 
+def _expire_worker_leases(db, *, stamp, reclaim_limit, liveness_limit, max_attempts):
+    """Release expired worker leases and requeue their leased queue items.
+
+    Safe to run concurrently: every mutation is a conditional update on a
+    committed row, so two servers never reclaim the same row, and a second
+    sweep is a no-op. A lease is reclaimed only when it is past its TTL by
+    more than the grace buffer and its worker shows no recent heartbeat.
+    """
+    live_workers = set(
+        db.exec(
+            select(WorkerHeartbeatRecord.worker_id).where(
+                col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit
+            )
+        ).all()
+    )
+    expired = 0
+    requeued = 0
+    for lease in db.exec(
+        select(WorkerLeaseRecord).where(
+            WorkerLeaseRecord.state == "active",
+            col(WorkerLeaseRecord.expires_at) <= reclaim_limit,
+        )
+    ).all():
+        if lease.worker_id in live_workers:
+            continue
+        lease.state = "expired"
+        lease.released_at = stamp
+        db.add(lease)
+        expired += 1
+        record = db.get(QueueItemRecord, lease.queue_item_id)
+        if record is None or record.state != "leased" or record.lease_id != lease.id:
+            continue
+        if record.lease_expires_at is not None:
+            expires = record.lease_expires_at
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires > stamp:
+                continue
+        record.state = "queued" if record.attempts < max_attempts else "failed"
+        record.lease_id = None
+        record.leased_by = None
+        record.lease_expires_at = None
+        record.updated_at = stamp
+        db.add(record)
+        requeued += 1
+    return expired, requeued
+
+
+def _expire_path_locks(db, *, stamp):
+    """Release unreleased path locks past their TTL."""
+    expired = 0
+    for lock in db.exec(
+        select(PathLockRecord).where(
+            col(PathLockRecord.released_at).is_(None),
+            col(PathLockRecord.expires_at) <= stamp,
+        )
+    ).all():
+        lock.released_at = stamp
+        db.add(lock)
+        expired += 1
+    return expired
+
+
+def _close_stale_sessions(db, *, cutoff):
+    """Close long-stale sessions."""
+    closed = 0
+    for session in db.exec(select(Session).where(Session.status == "stale")).all():
+        mark = session.ended_at or session.last_heartbeat_at or session.started_at
+        if mark is None:
+            continue
+        comparable = mark if mark.tzinfo is not None else mark.replace(tzinfo=UTC)
+        if comparable < cutoff:
+            session.status = "closed"
+            db.add(session)
+            closed += 1
+    return closed
+
+
 def _sweep_expired_state(
     engine: Engine,
     *,
@@ -171,79 +249,16 @@ def _sweep_expired_state(
     max_attempts: int = 3,
     stale_ttl_seconds: int = STALE_SESSION_CLOSE_TTL_SECONDS,
 ) -> dict[str, int]:
-    """Release expired leases/locks and close long-stale sessions in one write txn.
-
-    Safe to run concurrently: every mutation is a conditional update on a
-    committed row, so two servers never reclaim the same row, and a second
-    sweep is a no-op.
-    """
+    """Release expired leases/locks and close long-stale sessions in one write txn."""
     stamp = now or utc_now()
     reclaim_limit = stamp - timedelta(seconds=LEASE_EXPIRY_GRACE_SECONDS)
     liveness_limit = stamp - timedelta(seconds=WORKER_LIVENESS_SECONDS)
     cutoff = stamp - timedelta(seconds=stale_ttl_seconds)
     counts = {"leases_expired": 0, "items_requeued": 0, "locks_expired": 0, "sessions_closed": 0}
     with open_write_session(engine) as db:
-        # Workers with a recent heartbeat are live: their active leases are
-        # fenced from reclamation until the heartbeat goes stale.
-        live_workers = set(
-            db.exec(
-                select(WorkerHeartbeatRecord.worker_id).where(
-                    col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit
-                )
-            ).all()
+        counts["leases_expired"], counts["items_requeued"] = _expire_worker_leases(
+            db, stamp=stamp, reclaim_limit=reclaim_limit, liveness_limit=liveness_limit, max_attempts=max_attempts
         )
-        # Expired worker leases -> return their queue items to queued/failed.
-        for lease in db.exec(
-            select(WorkerLeaseRecord).where(
-                WorkerLeaseRecord.state == "active",
-                col(WorkerLeaseRecord.expires_at) <= reclaim_limit,
-            )
-        ).all():
-            if lease.worker_id in live_workers:
-                # Invariant: a lease is reclaimed only when it is past its TTL by
-                # more than the grace buffer and its worker shows no recent
-                # heartbeat.  A still-live worker keeps its lease mid-write.
-                continue
-            lease.state = "expired"
-            lease.released_at = stamp
-            db.add(lease)
-            counts["leases_expired"] += 1
-            record = db.get(QueueItemRecord, lease.queue_item_id)
-            if record is None or record.state != "leased" or record.lease_id != lease.id:
-                continue
-            if record.lease_expires_at is not None:
-                expires = record.lease_expires_at
-                if expires.tzinfo is None:
-                    expires = expires.replace(tzinfo=UTC)
-                if expires > stamp:
-                    continue
-            record.state = "queued" if record.attempts < max_attempts else "failed"
-            record.lease_id = None
-            record.leased_by = None
-            record.lease_expires_at = None
-            record.updated_at = stamp
-            db.add(record)
-            counts["items_requeued"] += 1
-
-        # Unreleased path locks past their TTL.
-        for lock in db.exec(
-            select(PathLockRecord).where(
-                col(PathLockRecord.released_at).is_(None),
-                col(PathLockRecord.expires_at) <= stamp,
-            )
-        ).all():
-            lock.released_at = stamp
-            db.add(lock)
-            counts["locks_expired"] += 1
-
-        # Long-stale sessions -> closed.
-        for session in db.exec(select(Session).where(Session.status == "stale")).all():
-            mark = session.ended_at or session.last_heartbeat_at or session.started_at
-            if mark is None:
-                continue
-            comparable = mark if mark.tzinfo is not None else mark.replace(tzinfo=UTC)
-            if comparable < cutoff:
-                session.status = "closed"
-                db.add(session)
-                counts["sessions_closed"] += 1
+        counts["locks_expired"] = _expire_path_locks(db, stamp=stamp)
+        counts["sessions_closed"] = _close_stale_sessions(db, cutoff=cutoff)
     return counts

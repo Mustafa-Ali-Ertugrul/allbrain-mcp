@@ -544,80 +544,115 @@ def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
 
 
 def _apply_trim_stage(pack: dict[str, Any], stage: int) -> list[str]:
-    changed: list[str] = []
     if stage == 0:
-        stripped = False
-        for ev in pack.get("recent_events", []):
-            if isinstance(ev, dict) and "payload_preview" in ev:
-                ev.pop("payload_preview", None)
-                stripped = True
-        if stripped:
-            changed.append("recent_events.payload_preview")
-        events = pack.get("recent_events", [])
-        pack["recent_events"] = events[:10]
-        if len(pack["recent_events"]) != len(events):
-            changed.append("recent_events")
+        changed = _trim_stage_0_recent_events(pack)
     elif stage == 1:
-        events = pack.get("recent_events", [])
-        pack["recent_events"] = events[:3]
-        if len(pack["recent_events"]) != len(events):
-            changed.append("recent_events")
-        if isinstance(pack.get("sessions"), dict):
-            details = pack["sessions"].get("details", [])
-            pack["sessions"]["details"] = details[:2]
-            if len(pack["sessions"]["details"]) != len(details):
-                changed.append("sessions.details")
+        changed = _trim_stage_1_events_and_session_details(pack)
     elif stage == 2:
-        kg = pack.get("knowledge_graph")
-        if isinstance(kg, dict):
-            relations = kg.get("relations", [])
-            kg["relations"] = relations[:5]
-            if len(kg["relations"]) != len(relations):
-                changed.append("knowledge_graph.relations")
-            conflicts = kg.get("conflicts", [])
-            kg["conflicts"] = conflicts[:3]
-            if len(kg["conflicts"]) != len(conflicts):
-                changed.append("knowledge_graph.conflicts")
-        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=2, max_content_chars=160))
-        file_history = pack.get("file_history", [])
-        pack["file_history"] = file_history[:4]
-        if len(pack["file_history"]) != len(file_history):
-            changed.append("file_history")
+        changed = _trim_stage_2_knowledge_graph_memory_file_history(pack)
     elif stage == 3:
-        if pack.get("recent_events"):
-            pack["recent_events"] = []
-            changed.append("recent_events")
-        if pack.get("file_history"):
-            pack["file_history"] = []
-            changed.append("file_history")
-        if isinstance(pack.get("sessions"), dict) and pack["sessions"].get("details"):
-            pack["sessions"]["details"] = []
-            changed.append("sessions.details")
-        kg = pack.get("knowledge_graph")
-        if isinstance(kg, dict):
-            if kg.get("relations"):
-                kg["relations"] = []
-                changed.append("knowledge_graph.relations")
-            if kg.get("conflicts"):
-                kg["conflicts"] = []
-                changed.append("knowledge_graph.conflicts")
-        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=1, max_content_chars=100))
-        pinned = pack.get("pinned_memories", [])
-        pack["pinned_memories"] = pinned[:3]
-        if len(pack["pinned_memories"]) != len(pinned):
-            changed.append("pinned_memories")
+        changed = _trim_stage_3_clear_events_and_shrink_memory(pack)
     elif stage == 4:
-        changed.extend(_shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80))
-        if pack.get("pinned_memories"):
-            pack["pinned_memories"] = []
-            changed.append("pinned_memories")
-        if pack.get("active_locks"):
-            pack["active_locks"] = []
-            changed.append("active_locks")
-        changed.extend(_shrink_project_lists(pack.get("project"), max_items=2))
+        changed = _trim_stage_4_shrink_lists(pack)
     else:
-        changed.extend(_shrink_project_lists(pack.get("project"), max_items=0))
+        changed = _trim_stage_5_truncate_project_lists(pack)
     _refresh_returned_page_freshness(pack)
+    return changed
+
+
+def _trim_stage_0_recent_events(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    stripped = False
+    for ev in pack.get("recent_events", []):
+        if isinstance(ev, dict) and "payload_preview" in ev:
+            ev.pop("payload_preview", None)
+            stripped = True
+    if stripped:
+        changed.append("recent_events.payload_preview")
+    events = pack.get("recent_events", [])
+    pack["recent_events"] = events[:10]
+    if len(pack["recent_events"]) != len(events):
+        changed.append("recent_events")
+    return changed
+
+
+def _trim_stage_1_events_and_session_details(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    events = pack.get("recent_events", [])
+    pack["recent_events"] = events[:3]
+    if len(pack["recent_events"]) != len(events):
+        changed.append("recent_events")
+    if isinstance(pack.get("sessions"), dict):
+        details = pack["sessions"].get("details", [])
+        pack["sessions"]["details"] = details[:2]
+        if len(pack["sessions"]["details"]) != len(details):
+            changed.append("sessions.details")
+    return changed
+
+
+def _trim_stage_2_knowledge_graph_memory_file_history(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    kg = pack.get("knowledge_graph")
+    if isinstance(kg, dict):
+        relations = kg.get("relations", [])
+        kg["relations"] = relations[:5]
+        if len(kg["relations"]) != len(relations):
+            changed.append("knowledge_graph.relations")
+        conflicts = kg.get("conflicts", [])
+        kg["conflicts"] = conflicts[:3]
+        if len(kg["conflicts"]) != len(conflicts):
+            changed.append("knowledge_graph.conflicts")
+    changed.extend(_shrink_memory_section(pack.get("memory"), max_items=2, max_content_chars=160))
+    file_history = pack.get("file_history", [])
+    pack["file_history"] = file_history[:4]
+    if len(pack["file_history"]) != len(file_history):
+        changed.append("file_history")
+    return changed
+
+
+def _trim_stage_3_clear_events_and_shrink_memory(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    if pack.get("recent_events"):
+        pack["recent_events"] = []
+        changed.append("recent_events")
+    if pack.get("file_history"):
+        pack["file_history"] = []
+        changed.append("file_history")
+    if isinstance(pack.get("sessions"), dict) and pack["sessions"].get("details"):
+        pack["sessions"]["details"] = []
+        changed.append("sessions.details")
+    kg = pack.get("knowledge_graph")
+    if isinstance(kg, dict):
+        if kg.get("relations"):
+            kg["relations"] = []
+            changed.append("knowledge_graph.relations")
+        if kg.get("conflicts"):
+            kg["conflicts"] = []
+            changed.append("knowledge_graph.conflicts")
+    changed.extend(_shrink_memory_section(pack.get("memory"), max_items=1, max_content_chars=100))
+    pinned = pack.get("pinned_memories", [])
+    pack["pinned_memories"] = pinned[:3]
+    if len(pack["pinned_memories"]) != len(pinned):
+        changed.append("pinned_memories")
+    return changed
+
+
+def _trim_stage_4_shrink_lists(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    changed.extend(_shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80))
+    if pack.get("pinned_memories"):
+        pack["pinned_memories"] = []
+        changed.append("pinned_memories")
+    if pack.get("active_locks"):
+        pack["active_locks"] = []
+        changed.append("active_locks")
+    changed.extend(_shrink_project_lists(pack.get("project"), max_items=2))
+    return changed
+
+
+def _trim_stage_5_truncate_project_lists(pack: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    changed.extend(_shrink_project_lists(pack.get("project"), max_items=0))
     return changed
 
 
@@ -675,6 +710,78 @@ def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int | None) -> dict[s
         pack["token_budget_exceeded"] = True
         pack["budget_exceeded_reason"] = "trimmable_sections_exhausted" if trimmed_sections else "no_trimmable_sections"
         _sync_token_count(pack)
+    return pack
+
+
+def _assemble_context_pack(
+    *,
+    data: GraphContextPackInput,
+    now: datetime,
+    cutoff: datetime,
+    window_fallback: bool,
+    query: str,
+    task: dict[str, Any] | None,
+    project: dict[str, Any] | None,
+    pinned_memories: Any,
+    active_locks: Any,
+    unread_messages_count: int,
+    pending_approvals_count: int,
+    staleness: dict[str, Any],
+    session_count: int,
+    session_agents: dict[str, int],
+    session_statuses: dict[str, int],
+    selected_details: list[dict[str, Any]],
+    detail_selection: dict[str, Any],
+    memory: ToolResult,
+    knowledge_graph: Any,
+    recent_events: list[dict[str, Any]],
+    resume: ToolResult,
+    file_events: list[Any],
+    events: list[Any],
+) -> dict[str, Any]:
+    """Assemble the context pack dict from already-loaded source data."""
+    pack: dict[str, Any] = {
+        "pack_version": 1,
+        "generated_at": now.isoformat(),
+        "window_hours": data.window_hours,
+        "window_fallback": window_fallback,
+        "query": query,
+        "task_id": data.task_id,
+        "task": {
+            "task_id": task.get("task_id") or data.task_id,
+            "goal": task.get("goal"),
+            "status": task.get("status"),
+            "owner": task.get("owner"),
+            "priority": task.get("priority"),
+        }
+        if task
+        else None,
+        "project": project,
+        "pinned_memories": pinned_memories,
+        "active_locks": active_locks,
+        "unread_messages_count": unread_messages_count,
+        "pending_approvals_count": pending_approvals_count,
+        "staleness": staleness,
+        "sessions": {
+            "session_count": session_count,
+            "agents": session_agents,
+            "statuses": session_statuses,
+            "details": selected_details,
+            "detail_selection": detail_selection,
+        },
+        "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
+        "knowledge_graph": knowledge_graph,
+        "recent_events": recent_events,
+        "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": True},
+    }
+    pack["file_history"] = _file_history(file_events)
+    pack["next_step_provenance"] = _next_step_provenance(
+        task_id=data.task_id,
+        task=task,
+        task_events=_task_matching_events(events, data.task_id),
+        project=project,
+    )
+    pack["verification"] = _verification_evidence(events=events, task_id=data.task_id)
     return pack
 
 
@@ -775,48 +882,31 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         window_fallback=window_fallback,
         now=now,
     )
-    pack: dict[str, Any] = {
-        "pack_version": 1,
-        "generated_at": now.isoformat(),
-        "window_hours": data.window_hours,
-        "window_fallback": window_fallback,
-        "query": query,
-        "task_id": data.task_id,
-        "task": {
-            "task_id": task.get("task_id") or data.task_id,
-            "goal": task.get("goal"),
-            "status": task.get("status"),
-            "owner": task.get("owner"),
-            "priority": task.get("priority"),
-        }
-        if task
-        else None,
-        "project": project,
-        "pinned_memories": pinned_memories,
-        "active_locks": active_locks,
-        "unread_messages_count": unread_messages_count,
-        "pending_approvals_count": pending_approvals_count,
-        "staleness": staleness,
-        "sessions": {
-            "session_count": session_count,
-            "agents": session_agents,
-            "statuses": session_statuses,
-            "details": selected_details,
-            "detail_selection": detail_selection,
-        },
-        "memory": memory.data if memory.ok else {"error": memory.error, "error_code": memory.error_code},
-        "knowledge_graph": knowledge_graph,
-        "recent_events": recent_events,
-        "sources": {"resume_ok": resume.ok, "memory_ok": memory.ok, "events_ok": True},
-    }
-    pack["file_history"] = _file_history(file_events)
-    pack["next_step_provenance"] = _next_step_provenance(
-        task_id=data.task_id,
+    pack = _assemble_context_pack(
+        data=data,
+        now=now,
+        cutoff=cutoff,
+        window_fallback=window_fallback,
+        query=query,
         task=task,
-        task_events=_task_matching_events(events, data.task_id),
         project=project,
+        pinned_memories=pinned_memories,
+        active_locks=active_locks,
+        unread_messages_count=unread_messages_count,
+        pending_approvals_count=pending_approvals_count,
+        staleness=staleness,
+        session_count=session_count,
+        session_agents=session_agents,
+        session_statuses=session_statuses,
+        selected_details=selected_details,
+        detail_selection=detail_selection,
+        memory=memory,
+        knowledge_graph=knowledge_graph,
+        recent_events=recent_events,
+        resume=resume,
+        file_events=file_events,
+        events=events,
     )
-    pack["verification"] = _verification_evidence(events=events, task_id=data.task_id)
     pack = _trim_pack_to_budget(pack, data.max_tokens)
     audit_tool_call(
         context, tool_name="get_context_pack", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
