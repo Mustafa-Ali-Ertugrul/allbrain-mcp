@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -8,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from allbrain.events import EventType
 from allbrain.events.schemas import normalize_event_type_name
 from allbrain.security.input_guard import sanitize_input_value
-from allbrain.security.redaction import sanitize_payload
+from allbrain.security.redaction import _get_max_sanitize_depth, sanitize_payload
 
 
 class UserInputError(ValueError):
@@ -140,6 +141,53 @@ def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
             _reject_int_overflow(item, _depth=_depth + 1)
 
 
+# Top-level payload keys owned by the server: a client-supplied value would be
+# silently dropped or rewritten by the storage layer (integrity hash chain,
+# quarantine metadata), so they are rejected up front instead.
+_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset({"integrity_hash", "_meta"})
+# The only server-injected _meta shape that reaches save_event validation:
+# events.py injects ``_meta.quarantined = True`` before validation.
+_QUARANTINE_META_KEYS: frozenset[str] = frozenset({"quarantined"})
+
+# Task kinds honoured by create_task (docstring + peer scoring table).
+_TASK_KINDS: frozenset[str] = frozenset(
+    {"architecture", "design", "implementation", "refactor", "research", "review", "reasoning", "testing"}
+)
+
+
+def _payload_depth(obj: Any, *, depth: int = 0) -> int:
+    """Return the nesting depth of the deepest leaf in *obj* (root is depth 0)."""
+    if not isinstance(obj, (dict, list)):
+        return depth
+    children = obj.values() if isinstance(obj, dict) else obj
+    return max((_payload_depth(item, depth=depth + 1) for item in children), default=depth)
+
+
+def _validate_payload_numbers(value: Any, *, path: str = "$") -> list[str]:
+    """Collect paths of numbers that storage cannot represent faithfully.
+
+    NaN / Infinity floats are silently coerced to null by JSON serialisation,
+    and integers outside the 64-bit range fail serialisation entirely.  Reject
+    them up front so the MCP layer answers with a structured validation_error.
+    """
+    problems: list[str] = []
+    if isinstance(value, bool):
+        return problems
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            problems.append(f"{path}: non-finite float ({value!r}) cannot be stored")
+    elif isinstance(value, int):
+        if value < _INT64_SIGNED_MIN or value > _INT64_UNSIGNED_MAX:
+            problems.append(f"{path}: integer {value} exceeds 64-bit range")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            problems.extend(_validate_payload_numbers(item, path=f"{path}.{key}"))
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for index, item in enumerate(value):
+            problems.extend(_validate_payload_numbers(item, path=f"{path}[{index}]"))
+    return problems
+
+
 class BaseInputModel(BaseModel):
     """Base for all input models with security validation.
 
@@ -225,11 +273,43 @@ class SaveEventInput(BaseInputModel):
     caused_by: str | None = Field(default=None, max_length=255)
     branch: str | None = Field(default=None, max_length=255)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_reserved_payload_keys(cls, data: Any) -> Any:
+        """Reject server-owned top-level payload keys and excessive nesting.
+
+        ``integrity_hash`` is dropped by the integrity hash chain and ``_meta``
+        is rewritten by it, so a client-supplied value can never be stored
+        faithfully. Nesting beyond the sanitize depth limit is silently masked,
+        so it is rejected instead of stored under false pretences.
+        """
+        if not isinstance(data, dict):
+            return data
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return data
+        if _payload_depth(payload) > _get_max_sanitize_depth():
+            raise ValueError(
+                f"payload nesting depth exceeds the sanitize limit of {_get_max_sanitize_depth()}; "
+                "deeper values would be silently masked"
+            )
+        for key in _RESERVED_PAYLOAD_KEYS:
+            if key not in payload:
+                continue
+            if key == "_meta":
+                meta = payload["_meta"]
+                if isinstance(meta, dict) and set(meta) <= _QUARANTINE_META_KEYS:
+                    continue  # server-injected quarantine mark only
+            raise ValueError(f"reserved top-level payload key {key!r} is managed by the server and cannot be supplied")
+        return data
+
     @field_validator("payload")
     @classmethod
     def validate_payload_size(cls, value: dict[str, Any]) -> dict[str, Any]:
         value = sanitize_payload(value)
-        _reject_int_overflow(value)
+        problems = _validate_payload_numbers(value)
+        if problems:
+            raise ValueError("payload cannot be stored faithfully: " + "; ".join(problems))
         import json
 
         raw = json.dumps(value)
@@ -412,13 +492,24 @@ class IntentInput(BaseInputModel):
 class CreateTaskInput(BaseInputModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    task_id: str | None = None
+    # 255 matches the neighbouring task id fields (claim_task/agent_id/memory ids)
+    # and is far below the 10,000-char ids that were silently accepted before.
+    task_id: str | None = Field(default=None, max_length=255)
     goal: str = Field(min_length=1, max_length=10000)
     kind: str = Field(default="implementation", min_length=1, max_length=50)
     related_files: list[str] = Field(default_factory=list, max_length=50)
     priority: int = Field(default=3, ge=1, le=5)
     agent_id: str | None = Field(default=None, max_length=255)
     enqueue: bool = False
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str) -> str:
+        if value not in _TASK_KINDS:
+            raise UserInputError(
+                f"invalid kind '{value}'; allowed: {', '.join(sorted(_TASK_KINDS))}"
+            )
+        return value
 
     @field_validator("related_files")
     @classmethod

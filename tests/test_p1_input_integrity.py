@@ -1,0 +1,163 @@
+"""Regression tests for Wave 1B P1 input integrity defects (D1, D2, D3).
+
+D1: save_event silently mutates payloads (depth masking, NaN/Infinity coercion,
+reserved key drops, secret redaction). Mutations are now explicit: unstoreable
+payloads are rejected with validation_error; secret redaction stays automatic
+and is visible in the stored payload.
+D2: create_task silently overwrites duplicate task_ids; task_id had no length
+bound and kind was unvalidated.
+D3: retrieve_memory(top_k=0) is silently coerced to 5.
+"""
+
+from __future__ import annotations
+
+from pydantic import ValidationError
+
+from allbrain.models.schemas import SaveEventInput
+from allbrain.server.tools.memory import retrieve_memory_impl
+from allbrain.server.tools.tasks import create_task_impl
+from tests._helpers import make_context
+
+# --------------------------------------------------------------------------- #
+# D1: save_event payload integrity
+# --------------------------------------------------------------------------- #
+
+
+def _depth_payload(levels: int) -> dict:
+    payload: dict | int = {"v": 1}
+    for _ in range(levels):
+        payload = {"next": payload}
+    return payload  # type: ignore[return-value]
+
+
+def test_save_event_rejects_non_finite_floats() -> None:
+    for bad in (float("nan"), float("inf"), -float("inf"), 1e999):
+        try:
+            SaveEventInput.model_validate({"type": "task_started", "payload": {"rate": bad}})
+        except ValidationError as exc:
+            text = str(exc)
+            assert "non-finite float" in text and "$.rate" in text, text
+        else:
+            raise AssertionError(f"{bad!r} was accepted")
+
+
+def test_save_event_rejects_out_of_range_integers() -> None:
+    try:
+        SaveEventInput.model_validate({"type": "task_started", "payload": {"n": 10**40}})
+    except ValidationError as exc:
+        assert "exceeds 64-bit range" in str(exc), str(exc)
+    else:
+        raise AssertionError("out of range integer was accepted")
+
+
+def test_save_event_rejects_reserved_top_level_keys() -> None:
+    for key, value in (("integrity_hash", "0" * 64), ("_meta", {"session": "s1"})):
+        try:
+            SaveEventInput.model_validate({"type": "task_started", "payload": {key: value}})
+        except ValidationError as exc:
+            assert f"reserved top-level payload key {key!r}" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"reserved key {key} was accepted")
+
+
+def test_save_event_allows_server_injected_quarantine_mark() -> None:
+    parsed = SaveEventInput.model_validate(
+        {"type": "tool_call", "payload": {"content": "hello", "_meta": {"quarantined": True}}}
+    )
+    assert parsed.payload["_meta"] == {"quarantined": True}
+
+
+def test_save_event_rejects_depth_above_sanitize_limit() -> None:
+    try:
+        SaveEventInput.model_validate({"type": "task_started", "payload": _depth_payload(40)})
+    except ValidationError as exc:
+        assert "nesting depth" in str(exc), str(exc)
+    else:
+        raise AssertionError("deep payload was accepted")
+
+
+def test_save_event_secret_redaction_is_visible_in_stored_payload() -> None:
+    parsed = SaveEventInput.model_validate(
+        {"type": "task_started", "payload": {"api_key": "sk-live-abcdefghijklmnopqrstuvwxyz0123456789AB"}}
+    )
+    assert parsed.payload["api_key"] == "********"
+
+
+# --------------------------------------------------------------------------- #
+# D2: create_task duplicate task_id, id length, kind enum
+# --------------------------------------------------------------------------- #
+
+
+def test_create_task_duplicate_task_id_is_rejected(tmp_path) -> None:
+    context = make_context(tmp_path)
+    first = create_task_impl(context, task_id="DUP-1", goal="first goal", kind="implementation")
+    assert first.ok
+    second = create_task_impl(context, task_id="DUP-1", goal="second goal", kind="implementation")
+    assert not second.ok
+    assert second.error_code == "user_input_error"
+    assert "already exists" in (second.error or "")
+    # No second TASK_CREATED event was stored.
+    events = context.repository.list_events(
+        project_path=context.project_path, type="task_created", limit=50
+    )
+    assert len(events) == 1
+    assert events[0].payload["goal"] == "first goal"
+
+
+def test_create_task_task_id_length_is_capped(tmp_path) -> None:
+    context = make_context(tmp_path)
+    result = create_task_impl(context, task_id="x" * 10000, goal="goal")
+    assert not result.ok
+    assert result.error_code == "validation_error"
+
+
+def test_create_task_invalid_kind_is_rejected(tmp_path) -> None:
+    context = make_context(tmp_path)
+    result = create_task_impl(context, task_id="K-1", goal="goal", kind="bogus")
+    assert not result.ok
+    assert result.error_code == "validation_error"
+    assert "invalid kind" in (result.error or "")
+
+
+def test_create_task_auto_id_and_valid_kinds_ok(tmp_path) -> None:
+    context = make_context(tmp_path)
+    for kind in ("implementation", "review", "testing", "refactor", "reasoning", "research", "design"):
+        result = create_task_impl(context, goal=f"{kind} task", kind=kind)
+        assert result.ok, result.error
+        assert "task_id" in result.data["payload"]
+
+
+# --------------------------------------------------------------------------- #
+# D3: retrieve_memory top_k bounds
+# --------------------------------------------------------------------------- #
+
+
+def test_retrieve_memory_top_k_zero_is_rejected(tmp_path) -> None:
+    context = make_context(tmp_path)
+    result = retrieve_memory_impl(context, query="test", top_k=0)
+    assert not result.ok
+    assert result.error_code == "user_input_error"
+    assert "top_k must be between 1 and 50" in (result.error or "")
+
+
+def test_retrieve_memory_top_k_outside_bounds_is_rejected(tmp_path) -> None:
+    context = make_context(tmp_path)
+    for top_k in (-1, 51):
+        result = retrieve_memory_impl(context, query="test", top_k=top_k)
+        assert not result.ok
+        assert result.error_code == "user_input_error", (top_k, result.error)
+        assert "top_k must be between 1 and 50" in (result.error or "")
+
+
+def test_retrieve_memory_top_k_boundaries_accepted(tmp_path) -> None:
+    context = make_context(tmp_path)
+    for top_k in (1, 50):
+        result = retrieve_memory_impl(context, query="test", top_k=top_k)
+        assert result.ok, (top_k, result.error)
+        assert result.data["search"]["requested_scope"] == "project"
+
+
+def test_retrieve_memory_default_top_k_accepted(tmp_path) -> None:
+    context = make_context(tmp_path)
+    result = retrieve_memory_impl(context, query="test")
+    assert result.ok, result.error
