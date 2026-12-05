@@ -46,7 +46,19 @@ class ExecutionFeedbackStep:
         )
         task_state = TaskStateReducer().build(events)
         task_id = state.decomposition["task_id"]
-        task = task_state["tasks"][task_id]
+        task = task_state["tasks"].get(task_id)
+        if task is None:
+            # Small replay limits may not include the TASK_CREATED event for
+            # this task, so the reconstructed task state can be missing it.
+            # Build a minimal task from the decomposition/objective so the
+            # scheduler can still assign an agent instead of crashing.
+            task = {
+                "task_id": task_id,
+                "goal": state.objective.get("goal") or task_id,
+                "kind": state.objective.get("kind", "implementation"),
+                "priority": int(state.objective.get("priority", 3) or 3),
+                "status": "created",
+            }
         metrics = AgentPerformanceReducer().reduce(events)
         assignment = DeterministicScheduler().choose_agent(
             task=task,

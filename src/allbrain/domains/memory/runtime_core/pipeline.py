@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+from sqlalchemy import delete as sqla_delete
 
 from allbrain.domains.memory.runtime_core.contracts import EconomicEvaluator, RuntimeContext, StrategicPlanner
 from allbrain.domains.memory.runtime_core.pipeline_models import PipelineRunOptions, PipelineRunState
@@ -14,6 +17,13 @@ from allbrain.domains.memory.runtime_core.pipeline_steps import (
 )
 from allbrain.domains.memory.runtime_core.state import RuntimeStatus
 from allbrain.events import EventType
+from allbrain.models.entities import Event
+from allbrain.storage.database import open_write_session
+
+# Hard cap on a single pipeline run.  The blocking primitives inside the steps
+# (git subprocesses, socket checks) are bounded on their own, but this timeout
+# guarantees a run can never hang the serving thread no matter what.
+_PIPELINE_TIMEOUT_S = 30.0
 
 
 class SystemDecisionPipeline:
@@ -97,13 +107,53 @@ class SystemDecisionPipeline:
         state = PipelineRunState.create(context, objective, options, self.services.uuid7_generator)
         state.publish(EventType.PIPELINE_RUN_STARTED.value, {"execute_mode": execute_mode})
         try:
-            for step in self.steps:
-                if not step.execute(state, self.services):
-                    break
+            self._run_steps(state)
             return state.result()
-        except Exception as exc:
+        except BaseException as exc:
+            # Roll back every event appended during this run so a failed run
+            # never leaves partial state behind, then record the failure.
+            self._rollback(state)
             self._record_failure(state, exc)
             raise
+
+    def _run_steps(self, state: PipelineRunState) -> None:
+        """Run the pipeline steps under a hard timeout.
+
+        The worker thread executes the steps; the main thread waits with a hard
+        deadline so a run can never hang the serving thread, even if a step's
+        blocking primitive (git subprocess, socket check) misbehaves.
+        """
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="allbrain-pipeline")
+        future = executor.submit(self._execute_steps, state)
+        try:
+            # Do not use the ``with`` context manager here: on timeout it would
+            # call ``shutdown(wait=True)`` and block on the still-running worker,
+            # re-introducing the very hang this guard is meant to prevent.
+            future.result(timeout=_PIPELINE_TIMEOUT_S)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _execute_steps(self, state: PipelineRunState) -> None:
+        for step in self.steps:
+            if not step.execute(state, self.services):
+                break
+
+    @staticmethod
+    def _rollback(state: PipelineRunState) -> None:
+        """Delete every event appended during this run so no partial state remains.
+
+        Clears ``last_event_id`` so ``_record_failure`` does not reference a
+        deleted event as ``caused_by`` (which would raise
+        ``caused_by event ... does not exist in project``).
+        """
+        ids = [event.id for event in state.emitted]
+        if ids:
+            engine = state.context.repository.engine
+            with open_write_session(engine) as db:
+                db.execute(sqla_delete(Event).where(Event.id.in_(ids)))
+                db.commit()
+        state.emitted.clear()
+        state.last_event_id = None
 
     @staticmethod
     def _record_failure(state: PipelineRunState, exc: Exception) -> None:

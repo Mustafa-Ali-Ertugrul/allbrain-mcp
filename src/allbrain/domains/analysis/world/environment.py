@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import subprocess
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -43,14 +45,40 @@ def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]
             "GIT_CONFIG_SYSTEM": os.devnull,
         }
     )
-    return subprocess.run(  # noqa: S603
-        ["git", *_GIT_CONFIG_OVERRIDES, *args],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=2,
-        check=False,
+    import tempfile
+
+    out_path = err_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w+", suffix=".out", delete=False) as out_f:
+            out_path = out_f.name
+        with tempfile.NamedTemporaryFile(mode="w+", suffix=".err", delete=False) as err_f:
+            err_path = err_f.name
+        with open(out_path, "r+") as out, open(err_path, "r+") as errf:
+            proc = subprocess.Popen(  # noqa: S603
+                ["git", *_GIT_CONFIG_OVERRIDES, *args],
+                cwd=str(cwd),
+                env=env,
+                stdout=out,
+                stderr=errf,
+                text=True,
+            )
+            # ``proc.wait(timeout=...)`` does not reliably interrupt on Windows,
+            # so a watchdog timer kills the process after the deadline.
+            watchdog = threading.Timer(2.0, proc.kill)
+            watchdog.start()
+            try:
+                return_code = proc.wait()
+            finally:
+                watchdog.cancel()
+        stdout = Path(out_path).read_text(encoding="utf-8", errors="replace")
+        stderr = Path(err_path).read_text(encoding="utf-8", errors="replace")
+    finally:
+        for path in (out_path, err_path):
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    Path(path).unlink()
+    return subprocess.CompletedProcess(
+        args=list(args), returncode=return_code, stdout=stdout or "", stderr=stderr or ""
     )
 
 

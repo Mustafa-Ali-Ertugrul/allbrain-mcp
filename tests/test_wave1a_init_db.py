@@ -1,0 +1,110 @@
+"""Regression test for Wave 1A defect 5: init_db startup race on a fresh DB.
+
+When several servers start simultaneously against a fresh (empty) SQLite DB,
+they all check whether ``alembic_version`` exists and then call
+``scalar_one()`` assuming the row is present; most died with
+``NoResultFound: No row was found when one was required``. Schema/row
+initialization must be race-safe so concurrent starts all succeed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+PY = r"C:\Users\Ali\OneDrive\Masaüstü\AllBrain MCP\.venv\Scripts\python.exe"
+SRC = r"C:\Users\Ali\AppData\Local\Temp\opencode\abmcp-merge\src"
+WRITERS = 4
+
+
+def _start_server_on_shared_db(tmp_path: Path, tag: int, shared_db: Path):
+    d = tmp_path / f"w{tag}"
+    d.mkdir(parents=True, exist_ok=True)
+    err_file = (d / "stderr.log").open("w", encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
+    p = subprocess.Popen(
+        [PY, "-m", "allbrain.cli.main", "start", "--project", str(d),
+         "--agent", f"race{tag}", "--db-path", str(shared_db), "--tool-profile", "core"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_file, env=env,
+        text=True, bufsize=1,
+    )
+    err_file.close()
+    q: queue.Queue[str | None] = queue.Queue()
+
+    def reader() -> None:
+        try:
+            for line in p.stdout:  # type: ignore[union-attr]
+                q.put(line)
+        except (ValueError, OSError):
+            pass
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def recv(timeout: float = 25):
+        try:
+            return q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    return p, recv, d / "stderr.log"
+
+
+def _handshake(p, recv, tag: int, timeout: float = 25) -> bool:
+    p.stdin.write(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": f"race{tag}", "version": "1"},
+                },
+            }
+        )
+        + "\n"
+    )
+    p.stdin.flush()
+    if recv(timeout) is None:
+        return False
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+    p.stdin.flush()
+    return True
+
+
+def test_concurrent_init_db_all_succeed(tmp_path: Path) -> None:
+    shared_db = tmp_path / "shared.db"
+    if shared_db.exists():
+        shared_db.unlink()
+
+    procs = []
+    for i in range(WRITERS):
+        procs.append(_start_server_on_shared_db(tmp_path, i, shared_db))
+
+    # Launch all servers, then handshake each. Overlapping startup maximizes
+    # the chance of hitting the init_db race on a fresh DB.
+    results = []
+    for i, (p, recv, stderr_path) in enumerate(procs):
+        ok = _handshake(p, recv, i)
+        results.append({"writer": i, "handshake_ok": ok, "exit_code": p.poll(), "stderr_path": stderr_path})
+
+    for r in results:
+        r["stderr_has_NoResultFound"] = "NoResultFound" in r["stderr_path"].read_text(
+            encoding="utf-8", errors="replace"
+        )
+    for p, _recv, _stderr_path in procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+    survivors = sum(1 for r in results if r["handshake_ok"])
+    assert survivors == WRITERS, results
+    assert all(not r["stderr_has_NoResultFound"] for r in results), results

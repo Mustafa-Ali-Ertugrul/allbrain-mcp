@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from contextlib import asynccontextmanager
 from io import TextIOWrapper
+from typing import Any
 
 import anyio
 
@@ -59,7 +61,26 @@ def patch_stdio_newlines_for_windows() -> None:
                         try:
                             message = types.JSONRPCMessage.model_validate_json(line)
                         except Exception as exc:
-                            await read_stream_writer.send(exc)
+                            request_id = _recover_jsonrpc_request_id(line)
+                            if request_id is not None:
+                                # pydantic-core/jiter rejects structurally valid but
+                                # adversarially deep JSON ("recursion limit exceeded").
+                                # The stdlib parser has no such depth limit, so recover
+                                # the request id and answer -32602 instead of dropping
+                                # the frame and leaving the client hanging.
+                                await _write_json_response(
+                                    stdout,
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": request_id,
+                                        "error": {
+                                            "code": -32602,
+                                            "message": "Invalid request parameters",
+                                        },
+                                    },
+                                )
+                            else:
+                                await read_stream_writer.send(exc)
                             continue
                         await read_stream_writer.send(SessionMessage(message))
             except anyio.ClosedResourceError:
@@ -69,8 +90,8 @@ def patch_stdio_newlines_for_windows() -> None:
             try:
                 async with write_stream_reader:
                     async for session_message in write_stream_reader:
-                        json = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
-                        await stdout.write(json + "\n")
+                        text = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
+                        await stdout.write(text + "\n")
                         await stdout.flush()
             except anyio.ClosedResourceError:
                 await anyio.lowlevel.checkpoint()
@@ -83,6 +104,29 @@ def patch_stdio_newlines_for_windows() -> None:
     lf_stdio_server.__allbrain_lf_only__ = True
     mcp_stdio.stdio_server = lf_stdio_server
     fastmcp_transport.stdio_server = lf_stdio_server
+
+
+def _recover_jsonrpc_request_id(line: str) -> Any:
+    """Recover a JSON-RPC request id from a line pydantic-core could not parse.
+
+    The stdlib parser has no recursion depth limit, so a deep-but-valid frame
+    still yields its id so the server can answer with -32602.
+    """
+    try:
+        parsed = json.loads(line)
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        return parsed.get("id")
+    return None
+
+
+async def _write_json_response(stdout: Any, obj: dict[str, Any]) -> None:
+    try:
+        await stdout.write(json.dumps(obj) + "\n")
+        await stdout.flush()
+    except Exception:  # pragma: no cover - best-effort error response
+        pass
 
 
 __all__ = ["patch_stdio_newlines_for_windows"]
