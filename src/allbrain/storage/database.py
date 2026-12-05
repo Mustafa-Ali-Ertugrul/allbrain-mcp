@@ -195,6 +195,74 @@ def _backup_legacy_sqlite(engine: Engine) -> None:
         backup_sqlite(path)
 
 
+LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
+"""Opt-in override that permits ``init_db`` to migrate a protected database."""
+
+_KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
+"""Absolute paths of real runtime databases that must never migrate implicitly."""
+
+
+class LiveDatabaseError(RuntimeError):
+    """Raised when ``init_db`` targets a live or developer database without opt-in."""
+
+
+def _normalize_db_path(path: str | Path) -> Path:
+    """Normalize a SQLite path for comparison (realpath + Windows case folding)."""
+    return Path(os.path.normcase(os.path.realpath(str(Path(path).expanduser()))))
+
+
+def _find_repo_root() -> Path:
+    """Locate the repository working tree from this file's location."""
+    here = Path(__file__).resolve()
+    candidate = here.parent
+    for _ in range(20):
+        if (candidate / ".git").exists():
+            return candidate
+        if candidate.parent == candidate:
+            break
+        candidate = candidate.parent
+    # .../src/allbrain/storage/database.py -> repository root
+    return here.parents[3]
+
+
+_REPO_ROOT = _find_repo_root()
+_REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT)
+_KNOWN_LIVE_NORMALIZED = frozenset(_normalize_db_path(p) for p in _KNOWN_LIVE_DB_PATHS)
+
+
+def _protected_db_reason(db_path: str | Path | None) -> str | None:
+    """Return a human-readable reason if *db_path* is protected, else ``None``."""
+    if db_path is None:
+        return None
+    db_str = str(db_path)
+    if not db_str or db_str == ":memory:" or db_str.startswith("file:"):
+        return None
+    try:
+        target = _normalize_db_path(db_str)
+    except (OSError, ValueError):
+        return None
+    if target in _KNOWN_LIVE_NORMALIZED:
+        return f"the live runtime database at {db_str}"
+    if Path(db_str).suffix.lower() == ".db" and target.is_relative_to(_REPO_ROOT_NORMALIZED):
+        return f"a developer database inside the repository working tree ({_REPO_ROOT})"
+    return None
+
+
+def _refuse_protected_db(engine: Engine) -> None:
+    """Refuse migration when the target is a live/developer DB without explicit opt-in."""
+    if engine.dialect.name != "sqlite":
+        return
+    db_path = engine.url.database
+    reason = _protected_db_reason(db_path)
+    if reason is None or os.environ.get(LIVE_MIGRATION_ENV_VAR):
+        return
+    raise LiveDatabaseError(
+        f"init_db refused to migrate SQLite database '{db_path}': it is {reason}. "
+        f"This path is protected from implicit migrations. "
+        f"Set {LIVE_MIGRATION_ENV_VAR}=1 to explicitly allow this migration."
+    )
+
+
 def init_db(engine: Engine) -> None:
     """Upgrade a new or existing database to the current Alembic revision.
 
@@ -203,7 +271,13 @@ def init_db(engine: Engine) -> None:
     exactly one process performs the migration while the others wait and then
     find a fully initialized DB. ``scalar_one_or_none`` tolerates an empty
     ``alembic_version`` table (row not yet inserted by a concurrent process).
+
+    Guard: refuses to migrate a known live runtime database (e.g.
+    ``C:\\ABMCP\\.allbrain.db``) or a ``*.db`` file inside the repository
+    working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an
+    accidental test/migration run can never implicitly migrate a real database.
     """
+    _refuse_protected_db(engine)
     config = _alembic_config(engine)
     is_sqlite = engine.dialect.name == "sqlite"
     db_path = engine.url.database if is_sqlite else None

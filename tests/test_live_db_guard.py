@@ -1,0 +1,165 @@
+"""Regression tests for the live/developer database guard in ``init_db``.
+
+Incident this prevents: a test/migration run implicitly applied alembic
+``0007 -> 0008 -> 0009`` against the real live database
+``C:\\ABMCP\\.allbrain.db``. ``allbrain.storage.database.init_db`` now refuses
+to migrate a known live runtime database path or a ``*.db`` file inside the
+repository working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, inspect
+
+import allbrain.storage.database as database_module
+from allbrain.storage.database import (
+    LiveDatabaseError,
+    _protected_db_reason,
+    _refuse_protected_db,
+)
+
+# The session-scoped autouse conftest fixture wraps init_db /
+# create_engine_for_path after test modules are imported. These are the
+# original, unwrapped functions, captured at import time so the guard tests
+# exercise the real code path directly.
+_ORIGINAL_INIT_DB = database_module.init_db
+_ORIGINAL_CREATE_ENGINE_FOR_PATH = database_module.create_engine_for_path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_LIVE_DB = r"C:\ABMCP\.allbrain.db"
+
+
+def test_protected_db_reason_detects_live_path_case_insensitively() -> None:
+    assert _protected_db_reason(_LIVE_DB) is not None
+    assert _protected_db_reason(_LIVE_DB.lower()) is not None
+    assert _protected_db_reason(_LIVE_DB.upper()) is not None
+    assert _protected_db_reason("c:\\abmcp\\.allbrain.db") is not None
+
+
+def test_protected_db_reason_detects_repo_db_but_not_temp_db(tmp_path: Path) -> None:
+    assert _protected_db_reason(str(_REPO_ROOT / ".allbrain.db")) is not None
+    assert _protected_db_reason(str(_REPO_ROOT / "allbrain.db")) is not None
+    assert _protected_db_reason(str(_REPO_ROOT / "notes.txt")) is None  # not a *.db file
+    assert _protected_db_reason(str(tmp_path / "allbrain.db")) is None  # outside repo root
+
+
+def test_protected_db_reason_skips_non_file_targets() -> None:
+    assert _protected_db_reason(None) is None
+    assert _protected_db_reason("") is None
+    assert _protected_db_reason(":memory:") is None
+    assert (
+        _protected_db_reason("file:memdb1?mode=memory&cache=shared&uri=true") is None
+    )
+
+
+def test_init_db_raises_live_database_error_on_repo_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+    protected = _REPO_ROOT / ".allbrain.db"
+    engine = create_engine(f"sqlite:///{protected.as_posix()}")
+    try:
+        with pytest.raises(LiveDatabaseError) as exc_info:
+            _ORIGINAL_INIT_DB(engine)
+        message = str(exc_info.value)
+        assert "repository working tree" in message
+        assert database_module.LIVE_MIGRATION_ENV_VAR in message
+    finally:
+        engine.dispose()
+        assert not protected.exists()  # guard refuses before touching any file
+
+
+def test_init_db_refuses_live_runtime_database_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # URL only: the engine never opens the file, and the guard raises before any
+    # connection or migration is attempted against C:\\ABMCP\\.allbrain.db.
+    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+    engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
+    try:
+        with pytest.raises(LiveDatabaseError) as exc_info:
+            _ORIGINAL_INIT_DB(engine)
+        message = str(exc_info.value)
+        assert ".allbrain.db" in message
+        assert "live runtime database" in message
+        assert database_module.LIVE_MIGRATION_ENV_VAR in message
+    finally:
+        engine.dispose()
+
+
+def test_allow_live_migration_env_var_bypasses_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
+    try:
+        monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+        with pytest.raises(LiveDatabaseError):
+            _refuse_protected_db(engine)
+
+        monkeypatch.setenv(database_module.LIVE_MIGRATION_ENV_VAR, "1")
+        _refuse_protected_db(engine)  # must not raise: override honored
+    finally:
+        engine.dispose()
+
+
+def test_allow_live_migration_env_var_bypasses_repo_db_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protected = _REPO_ROOT / ".allbrain.db"
+    engine = create_engine(f"sqlite:///{protected.as_posix()}")
+    try:
+        monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+        with pytest.raises(LiveDatabaseError):
+            _refuse_protected_db(engine)
+
+        monkeypatch.setenv(database_module.LIVE_MIGRATION_ENV_VAR, "1")
+        _refuse_protected_db(engine)  # must not raise: override honored
+    finally:
+        engine.dispose()
+
+
+def test_init_db_with_env_override_migrates_repo_lookalike_temp_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the override set, a throwaway *.db crafted under the repo root
+    (same shape as the repo's own database) migrates normally. It is a test
+    artifact created and deleted by this test -- never the live database."""
+    monkeypatch.setenv(database_module.LIVE_MIGRATION_ENV_VAR, "1")
+    protected = _REPO_ROOT / ".allbrain-guard-test.db"
+    if protected.exists():
+        protected.unlink()
+    engine = _ORIGINAL_CREATE_ENGINE_FOR_PATH(protected)
+    try:
+        _ORIGINAL_INIT_DB(engine)
+        assert "alembic_version" in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+        protected.unlink(missing_ok=True)
+
+
+def test_init_db_still_works_on_memory_and_temp_db(tmp_path: Path) -> None:
+    mem = create_engine("sqlite:///:memory:")
+    try:
+        _ORIGINAL_INIT_DB(mem)
+    finally:
+        mem.dispose()
+
+    engine = _ORIGINAL_CREATE_ENGINE_FOR_PATH(tmp_path / "session.db")
+    try:
+        _ORIGINAL_INIT_DB(engine)
+    finally:
+        engine.dispose()
+
+
+def test_default_db_path_redirected_to_session_temp() -> None:
+    from allbrain.config import default_db_path as real_default_db_path
+
+    redirected = database_module.default_db_path()
+    assert redirected.name == "allbrain.db"
+    assert redirected != real_default_db_path()
+    assert redirected.is_relative_to(Path(tempfile.gettempdir()))
+    assert not redirected.is_relative_to(_REPO_ROOT)
