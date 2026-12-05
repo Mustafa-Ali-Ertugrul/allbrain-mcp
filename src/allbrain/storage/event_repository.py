@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import func, or_, update
+from sqlalchemy import delete, func, or_, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
@@ -250,6 +250,15 @@ class EventRepository:
     def append_event_read(self, **kwargs: Any) -> EventRead:
         """Append an event and return its public read model."""
         return event_to_read(self.append_event(**kwargs))
+
+    def delete_events(self, *, event_ids: list[str]) -> int:
+        """Delete events by ID in a single write transaction. Returns deleted row count."""
+        if not event_ids:
+            return 0
+        with open_write_session(self.engine) as db:
+            result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
+            db.commit()
+            return result.rowcount or 0
 
     def _validate_relation_payload(
         self, db: DbSession, *, project_id: int | None, event_type: str, payload: dict[str, Any]

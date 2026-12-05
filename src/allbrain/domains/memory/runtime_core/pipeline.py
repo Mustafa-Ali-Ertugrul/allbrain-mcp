@@ -5,8 +5,6 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from sqlalchemy import delete as sqla_delete
-
 from allbrain.domains.memory.runtime_core.contracts import EconomicEvaluator, RuntimeContext, StrategicPlanner
 from allbrain.domains.memory.runtime_core.pipeline_models import PipelineRunOptions, PipelineRunState
 from allbrain.domains.memory.runtime_core.pipeline_services import PipelineServices
@@ -18,8 +16,6 @@ from allbrain.domains.memory.runtime_core.pipeline_steps import (
 )
 from allbrain.domains.memory.runtime_core.state import RuntimeStatus
 from allbrain.events import EventType
-from allbrain.models.entities import Event
-from allbrain.storage.database import open_write_session
 
 # Hard cap on a single pipeline run.  The blocking primitives inside the steps
 # (git subprocesses, socket checks) are bounded on their own, but this timeout
@@ -164,10 +160,7 @@ class SystemDecisionPipeline:
         """
         ids = [event.id for event in state.emitted]
         if ids:
-            engine = state.context.repository.engine
-            with open_write_session(engine) as db:
-                db.execute(sqla_delete(Event).where(Event.id.in_(ids)))
-                db.commit()
+            state.context.repository.events.delete_events(event_ids=ids)
         state.emitted.clear()
         state.last_event_id = None
 
