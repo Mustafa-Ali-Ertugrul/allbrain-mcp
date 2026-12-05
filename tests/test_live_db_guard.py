@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import create_engine, inspect
 
 import allbrain.storage.database as database_module
+from allbrain.config import APP_DIR_NAME, DB_FILE_NAME
 from allbrain.storage.database import (
     LiveDatabaseError,
     _protected_db_reason,
@@ -28,6 +29,7 @@ from allbrain.storage.database import (
 # exercise the real code path directly.
 _ORIGINAL_INIT_DB = database_module.init_db
 _ORIGINAL_CREATE_ENGINE_FOR_PATH = database_module.create_engine_for_path
+_ORIGINAL_DEFAULT_DB_PATH = database_module.default_db_path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _LIVE_DB = r"C:\ABMCP\.allbrain.db"
@@ -79,6 +81,8 @@ def test_init_db_refuses_live_runtime_database_path(
     # URL only: the engine never opens the file, and the guard raises before any
     # connection or migration is attempted against C:\\ABMCP\\.allbrain.db.
     monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+    live_db = Path(_LIVE_DB)
+    before_mtime = live_db.stat().st_mtime_ns if live_db.exists() else None
     engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
     try:
         with pytest.raises(LiveDatabaseError) as exc_info:
@@ -89,6 +93,10 @@ def test_init_db_refuses_live_runtime_database_path(
         assert database_module.LIVE_MIGRATION_ENV_VAR in message
     finally:
         engine.dispose()
+    if before_mtime is not None:
+        # The guard must raise before touching the live database: a connection
+        # or migration would change the file's mtime.
+        assert live_db.stat().st_mtime_ns == before_mtime
 
 
 def test_allow_live_migration_env_var_bypasses_guard(
@@ -155,11 +163,47 @@ def test_init_db_still_works_on_memory_and_temp_db(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def test_default_db_path_redirected_to_session_temp() -> None:
-    from allbrain.config import default_db_path as real_default_db_path
+def test_default_db_path_redirected_to_session_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove the session fixture redirects the *real* default database path.
 
+    ``real`` comes from the function object saved at import time, before the
+    autouse conftest fixture replaces the module attribute. If the fixture is
+    removed, ``database_module.default_db_path`` *is* that saved function, both
+    calls return the user's real home database, and every assertion below
+    fails -- so this comparison cannot pass against the un-redirected default.
+    """
+    real_home = Path.home()
+
+    # (a) The saved original resolves the real home database location.
+    real = _ORIGINAL_DEFAULT_DB_PATH()
+    assert real == real_home / APP_DIR_NAME / DB_FILE_NAME
+    assert real.is_absolute()
+    assert not real.is_relative_to(Path(tempfile.gettempdir()))
+
+    # The saved original is a live function, not a frozen constant: relocating
+    # the home directory relocates the path it computes.
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("HOME", str(fake_home))
+    followed = _ORIGINAL_DEFAULT_DB_PATH()
+    assert followed == fake_home / APP_DIR_NAME / DB_FILE_NAME
+    assert followed != real
+
+    # (b) The fixture replaced the module attribute, and the wrapped callable
+    # returns a throwaway file under the per-session temp directory.
+    assert database_module.default_db_path is not _ORIGINAL_DEFAULT_DB_PATH
     redirected = database_module.default_db_path()
-    assert redirected.name == "allbrain.db"
-    assert redirected != real_default_db_path()
+    assert redirected.name == DB_FILE_NAME
     assert redirected.is_relative_to(Path(tempfile.gettempdir()))
+    assert redirected.parent.name.startswith("allbrain-pytest-session-")
     assert not redirected.is_relative_to(_REPO_ROOT)
+    assert not redirected.is_relative_to(real.parent)
+
+    # (c) The redirected path is genuinely different from the real default.
+    assert redirected != real
+    print(f"real_default={real}")
+    print(f"redirected={redirected}")
