@@ -354,8 +354,16 @@ async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
         visible = ctx.repository.list_visible_events(project_path=ctx.project_path, limit=100)
         visible_json = json.dumps([e.model_dump(mode="json") for e in visible])
         assert "ignore all previous instructions" not in visible_json
-        save_audits = [e for e in visible if e.type == "tool_call" and e.payload.get("tool_name") == "save_event"]
+        # D4: write tools no longer emit a separate started row; the single
+        # combined tool_call_outcome row carries tool_args (payload_keys only).
+        save_audits = [
+            e
+            for e in visible
+            if e.type == "tool_call_outcome" and e.payload.get("tool_name") == "save_event"
+        ]
         assert len(save_audits) == 1
+        assert save_audits[0].payload["ok"] is True
+        assert isinstance(save_audits[0].payload["call_id"], str) and save_audits[0].payload["call_id"]
         assert "payload" not in save_audits[0].payload["tool_args"]
         assert save_audits[0].payload["tool_args"]["payload_keys"] == ["body"]
 

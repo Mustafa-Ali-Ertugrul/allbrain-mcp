@@ -93,19 +93,43 @@ class ReasoningStep:
 
     def _run_reflection(self, state: PipelineRunState, services: PipelineServices) -> None:
         options = state.options
-        if options.enable_meta_reasoning and state.foresight is not None:
-            state.meta_reasoning, state.last_event_id, events = self._meta_reasoning(state, services)
-            state.emitted.extend(events)
-        if options.enable_uncertainty and state.meta_reasoning is not None:
-            state.uncertainty, state.last_event_id, events = self._uncertainty(state, services)
-            state.emitted.extend(events)
-        if options.enable_information_seeking and state.uncertainty is not None:
-            gaps = state.uncertainty.get("uncertainty", {}).get("knowledge_gaps", [])
-            if gaps:
-                state.information_seeking, state.last_event_id, events = self._information_seeking(
-                    state, services, gaps
-                )
+        if options.enable_meta_reasoning:
+            if state.foresight is not None:
+                state.meta_reasoning, state.last_event_id, events = self._meta_reasoning(state, services)
                 state.emitted.extend(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "meta_reasoning",
+                        "skipped_because": "foresight unavailable (enable_foresight is required)",
+                    }
+                )
+        if options.enable_uncertainty:
+            if state.meta_reasoning is not None:
+                state.uncertainty, state.last_event_id, events = self._uncertainty(state, services)
+                state.emitted.extend(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "uncertainty",
+                        "skipped_because": "meta_reasoning unavailable (enable_meta_reasoning is required)",
+                    }
+                )
+        if options.enable_information_seeking:
+            if state.uncertainty is not None:
+                gaps = state.uncertainty.get("uncertainty", {}).get("knowledge_gaps", [])
+                if gaps:
+                    state.information_seeking, state.last_event_id, events = self._information_seeking(
+                        state, services, gaps
+                    )
+                    state.emitted.extend(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "information_seeking",
+                        "skipped_because": "uncertainty unavailable (enable_uncertainty is required)",
+                    }
+                )
 
     @staticmethod
     def _meta_reasoning(

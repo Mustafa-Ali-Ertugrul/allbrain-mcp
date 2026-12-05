@@ -98,6 +98,10 @@ class PipelineRunState:
     meta_reasoning: dict[str, Any] | None = None
     uncertainty: dict[str, Any] | None = None
     information_seeking: dict[str, Any] | None = None
+    # Requested stages that could not run because an unrequested prerequisite
+    # stage was missing (for example meta_reasoning without foresight). Kept
+    # out of the executed stages so the caller can tell "ran" from "skipped".
+    skipped_stages: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def create(
@@ -172,5 +176,6 @@ class PipelineRunState:
             "meta_reasoning": self.meta_reasoning,
             "uncertainty": self.uncertainty,
             "information_seeking": self.information_seeking,
+            "stages_skipped": [dict(entry) for entry in self.skipped_stages],
             "events": [event.model_dump(mode="json") for event in self.emitted],
         }

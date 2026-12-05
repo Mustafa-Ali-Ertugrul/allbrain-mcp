@@ -26,6 +26,7 @@ from allbrain.server.tools._shared import (
 from allbrain.server.tools._snapshot import snapshot_to_dict
 from allbrain.server.tools._tasks import semantic_event_count
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.events import _AUDIT_EVENT_TYPES
 from allbrain.server.tools.projections import (
     apply_canonical_task_view,
     slim_intent_view,
@@ -332,7 +333,12 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             project_path=context.project_path,
             event_cursor=latest.event_cursor,
         )
-        if semantic_event_count(delta_events) == 0:
+        # Audit rows (tool_call / tool_call_outcome, including this tool's own
+        # audit append and the middleware's) must not count as activity:
+        # otherwise every create_snapshot write poisons the next call's delta
+        # and ``reused: true`` becomes unreachable.
+        non_audit_delta = [event for event in delta_events if event.type not in _AUDIT_EVENT_TYPES]
+        if semantic_event_count(non_audit_delta) == 0:
             audit_tool_call(
                 context,
                 tool_name="create_snapshot",
