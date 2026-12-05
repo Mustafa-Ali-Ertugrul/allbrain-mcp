@@ -546,7 +546,13 @@ def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[
     if not isinstance(query, str) or not query:
         raise UserInputError("query is required")
     _, limit = observability_project_and_limit(context, kwargs)
-    top_k = int(kwargs.get("top_k", 5) or 5)
+    top_k_raw = kwargs.get("top_k", 5)
+    if top_k_raw is None:
+        top_k_raw = 5
+    try:
+        top_k = int(top_k_raw)
+    except (TypeError, ValueError) as exc:
+        raise UserInputError("top_k must be between 1 and 50") from exc
     if top_k < 1 or top_k > 50:
         raise UserInputError("top_k must be between 1 and 50")
     scope = str(kwargs.get("scope", "project") or "project")
