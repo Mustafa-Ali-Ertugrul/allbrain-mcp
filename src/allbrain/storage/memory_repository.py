@@ -14,6 +14,7 @@ from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
+from allbrain.domains.memory.memory.semantic_memory import filter_query_tokens
 from allbrain.models.entities import MemoryRecord, Project, utc_now
 from allbrain.models.schemas import UserInputError
 from allbrain.security.redaction import sanitize_text
@@ -844,7 +845,7 @@ class MemoryRepository:
         if kind is not None and kind not in VALID_MEMORY_KINDS:
             raise UserInputError(f"invalid memory kind '{kind}'")
 
-        unique_tokens = list(dict.fromkeys(tokenize_code_aware(query)))
+        unique_tokens = list(dict.fromkeys(filter_query_tokens(tokenize_code_aware(query))))
         file_filter = _normalize_rel_path(file_path) if file_path else None
         since_utc = _as_utc(since) if since is not None else None
         now = utc_now()
