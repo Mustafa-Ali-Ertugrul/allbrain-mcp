@@ -40,7 +40,11 @@ class ReasoningStep:
             options.limit,
         )
         state.world_payload = payload
-        state.emitted.extend(events)
+        track_events = getattr(state, "track_events", None)
+        if track_events is not None:
+            track_events(events)
+        else:
+            state.emitted.extend(events)
         if payload is None:
             return True
         state.world_simulation = payload["simulation"]
@@ -75,12 +79,12 @@ class ReasoningStep:
                 options.regret_threshold,
                 options.counterfactual_limit,
             )
-            state.emitted.extend(events)
+            state.track_events(events)
         if options.enable_scenarios:
             state.scenarios, state.last_event_id, events = services.simulation.scenario_step(
                 state.bus, action, state.last_event_id, options.scenarios_limit
             )
-            state.emitted.extend(events)
+            state.track_events(events)
         if options.enable_foresight:
             state.foresight, state.last_event_id, events = services.simulation.foresight_step(
                 state.bus,
@@ -89,14 +93,14 @@ class ReasoningStep:
                 options.foresight_limit,
                 options.max_horizon,
             )
-            state.emitted.extend(events)
+            state.track_events(events)
 
     def _run_reflection(self, state: PipelineRunState, services: PipelineServices) -> None:
         options = state.options
         if options.enable_meta_reasoning:
             if state.foresight is not None:
                 state.meta_reasoning, state.last_event_id, events = self._meta_reasoning(state, services)
-                state.emitted.extend(events)
+                state.track_events(events)
             else:
                 state.skipped_stages.append(
                     {
@@ -107,7 +111,7 @@ class ReasoningStep:
         if options.enable_uncertainty:
             if state.meta_reasoning is not None:
                 state.uncertainty, state.last_event_id, events = self._uncertainty(state, services)
-                state.emitted.extend(events)
+                state.track_events(events)
             else:
                 state.skipped_stages.append(
                     {
@@ -122,7 +126,7 @@ class ReasoningStep:
                     state.information_seeking, state.last_event_id, events = self._information_seeking(
                         state, services, gaps
                     )
-                    state.emitted.extend(events)
+                    state.track_events(events)
             else:
                 state.skipped_stages.append(
                     {

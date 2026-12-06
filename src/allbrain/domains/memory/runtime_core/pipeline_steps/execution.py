@@ -81,11 +81,8 @@ class ExecutionFeedbackStep:
             },
             caused_by=state.last_event_id,
         )
-        decision = state.context.repository.append_event_read(
-            project_path=state.bus.project_path,
-            session_id=state.bus.session_id,
+        decision = state.publish(
             type=EventType.SELECTION_DECISION.value,
-            source="runtime_core",
             payload={
                 "run_id": state.run_id,
                 "task_id": task_id,
@@ -97,13 +94,10 @@ class ExecutionFeedbackStep:
                 "fallback_mode": assignment.get("fallback_mode", False),
                 "selection_decision": assignment.get("selection_decision", {}),
             },
+            caused_by=assigned.id,
             agent_id=assignment["agent_id"],
             task_hint=task.get("goal"),
-            caused_by=assigned.id,
         )
-        # append_event_read carries agent_id/task_hint as top-level columns that
-        # state.publish cannot set, so register it explicitly for rollback.
-        state.track(decision)
         return {
             "summary": {"task_id": task_id, "assignment": assignment, "decision_event_id": decision.id},
             "assignment": assignment,

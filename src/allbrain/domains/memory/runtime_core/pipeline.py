@@ -111,10 +111,10 @@ class SystemDecisionPipeline:
             return state.result()
         except BaseException as exc:
             # Roll back every event appended during this run so a failed run
-            # never leaves partial state behind, then record the failure on the
-            # serving thread (the worker is already stopped by ``aborted``).
+            # never leaves partial state behind.  ``seal()`` is monotonic: the
+            # state is unrecoverable for the rest of its lifetime, even if some
+            # caller later calls ``aborted.clear()``.
             self._rollback(state)
-            state.aborted.clear()
             with contextlib.suppress(Exception):
                 self._record_failure(state, exc)
             raise
@@ -140,13 +140,16 @@ class SystemDecisionPipeline:
             state.aborted.set()
             with contextlib.suppress(TimeoutError):
                 future.result(timeout=_PIPELINE_GRACE_S)
-            # worker is stuck but its publishes no-op under ``aborted``
+            # worker is stuck but its publishes no-op under ``aborted`` and the
+            # monotonic seal in ``_rollback`` prevents resurrection.
             raise
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
     def _execute_steps(self, state: PipelineRunState) -> None:
         for step in self.steps:
+            if state.aborted.is_set():
+                break
             if not step.execute(state, self.services):
                 break
 
@@ -154,22 +157,39 @@ class SystemDecisionPipeline:
     def _rollback(state: PipelineRunState) -> None:
         """Delete every event appended during this run so no partial state remains.
 
+        Seals the state first (monotonic epoch) so no worker-side write can
+        land after rollback; ``aborted.clear()`` cannot resurrect it.
         Clears ``last_event_id`` so ``_record_failure`` does not reference a
         deleted event as ``caused_by`` (which would raise
         ``caused_by event ... does not exist in project``).
         """
-        ids = [event.id for event in state.emitted]
+        state.seal()
+        ids = [event.id for event in state.emitted if event.id]
         if ids:
             state.context.repository.events.delete_events(event_ids=ids)
         state.emitted.clear()
         state.last_event_id = None
 
-    @staticmethod
-    def _record_failure(state: PipelineRunState, exc: Exception) -> None:
-        if state.machine.status != RuntimeStatus.FAILED:
-            state.transition(RuntimeStatus.FAILED, "pipeline_execution_failed")
-        state.publish(
+    def _record_failure(self, state: PipelineRunState, exc: BaseException) -> None:
+        """Record the failure on a fresh state.
+
+        The rolled-back state must never be reused, so failure telemetry is
+        written on a new state that preserves the original run_id and machine
+        history.
+        """
+        failure_state = PipelineRunState.create(
+            state.context,
+            state.objective,
+            state.options,
+            self.services.uuid7_generator,
+        )
+        failure_state.run_id = state.run_id
+        failure_state.machine.status = state.machine.status
+        failure_state.machine.history = list(state.machine.history)
+        if failure_state.machine.status != RuntimeStatus.FAILED:
+            failure_state.transition(RuntimeStatus.FAILED, "pipeline_execution_failed")
+        failure_state.publish(
             EventType.PIPELINE_RUN_FAILED.value,
             {"error": "Pipeline execution failed", "error_type": type(exc).__name__},
-            caused_by=state.last_event_id,
+            caused_by=None,
         )
