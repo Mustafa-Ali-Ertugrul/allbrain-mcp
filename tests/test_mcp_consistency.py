@@ -472,6 +472,67 @@ def test_slim_resume_view_distinguishes_capped_lists_from_totals() -> None:
     assert short["completed_truncated"] is False
 
 
+def test_resume_project_exposes_task_ids_for_open_and_completed_tasks(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    try:
+        assert save_event_impl(
+            context,
+            type="task_started",
+            payload={"task_id": "alpha:fix-area", "goal": "alpha: fix area()"},
+            agent_id="codex",
+        ).ok
+        assert save_event_impl(
+            context,
+            type="task_started",
+            payload={"task_id": "alpha:readme", "goal": "alpha: update README"},
+            agent_id="codex",
+        ).ok
+        assert save_event_impl(
+            context,
+            type="task_updated",
+            payload={"task_id": "alpha:fix-area", "goal": "alpha: fix area() | next: edit the body"},
+            agent_id="codex",
+        ).ok
+        assert save_event_impl(
+            context,
+            type="task_started",
+            payload={"task_id": "alpha:done", "goal": "alpha: done task"},
+            agent_id="codex",
+        ).ok
+        assert save_event_impl(
+            context,
+            type="task_completed",
+            payload={"task_id": "alpha:done", "goal": "alpha: done task"},
+            agent_id="codex",
+        ).ok
+
+        for use_snapshot in (False, True):
+            if use_snapshot:
+                assert create_snapshot_impl(context, limit=200).ok
+            for detail in ("slim", "full"):
+                resumed = resume_project_impl(
+                    context, detail=detail, include_git=False, use_snapshot=use_snapshot, limit=200
+                )
+                assert resumed.ok is True, resumed.error
+                assert resumed.data["open_tasks"] == [
+                    "alpha: fix area() | next: edit the body",
+                    "alpha: update README",
+                ], (use_snapshot, detail)
+                assert resumed.data["open_task_items"] == [
+                    {
+                        "task_id": "alpha:fix-area",
+                        "goal": "alpha: fix area() | next: edit the body",
+                        "next": "edit the body",
+                    },
+                    {"task_id": "alpha:readme", "goal": "alpha: update README", "next": None},
+                ], (use_snapshot, detail)
+                assert resumed.data["completed_items"] == [
+                    {"task_id": "alpha:done", "goal": "alpha: done task"},
+                ], (use_snapshot, detail)
+    finally:
+        context.repository.close()
+
+
 def test_resume_project_next_step_matches_orchestrate_canonical_decision(tmp_path: Path) -> None:
     context = make_context(tmp_path, auto_snapshot_threshold=10_000)
     try:

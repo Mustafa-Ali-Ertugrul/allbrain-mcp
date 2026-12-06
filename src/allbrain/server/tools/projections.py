@@ -61,6 +61,30 @@ def canonical_task_labels(task_view: dict[str, Any], task_ids: list[str]) -> lis
     return labels
 
 
+def _next_from_goal(goal: str) -> str | None:
+    """Return the text after the last ``| next:`` marker in a task goal, if any."""
+    _, marker, tail = goal.rpartition("| next:")
+    tail = tail.strip()
+    return tail if marker and tail else None
+
+
+def canonical_task_items(
+    task_view: dict[str, Any], task_ids: list[str], *, with_next: bool = False
+) -> list[dict[str, Any]]:
+    """Return ``{"task_id", "goal"}`` (plus ``"next"`` when requested) per canonical task ID.
+
+    The ``goal`` is the same label ``canonical_task_labels`` puts in the string arrays,
+    so ``open_task_items[i]["goal"] == open_tasks[i]`` for open tasks.
+    """
+    items: list[dict[str, Any]] = []
+    for task_id, label in zip(task_ids, canonical_task_labels(task_view, task_ids), strict=True):
+        item: dict[str, Any] = {"task_id": task_id, "goal": label}
+        if with_next:
+            item["next"] = _next_from_goal(label)
+        items.append(item)
+    return items
+
+
 def has_actionable_goal(task: dict[str, Any]) -> bool:
     """Return True when a task carries a goal a worker can act on.
 
@@ -335,7 +359,14 @@ def apply_canonical_task_view(
     completed_ids = canonical_completed_task_ids(task_view)
     open_tasks = canonical_task_labels(task_view, open_ids)
     completed = canonical_task_labels(task_view, completed_ids)
-    updated = {**resume, **counts, "open_tasks": open_tasks, "completed": completed}
+    updated = {
+        **resume,
+        **counts,
+        "open_tasks": open_tasks,
+        "completed": completed,
+        "open_task_items": canonical_task_items(task_view, open_ids, with_next=True),
+        "completed_items": canonical_task_items(task_view, completed_ids),
+    }
     global_view = updated.get("global_view")
     if isinstance(global_view, dict):
         global_view = {
@@ -434,8 +465,10 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
         **counts,
         "open_tasks": open_tasks,
         "open_tasks_truncated": isinstance(open_tasks_source, list) and len(open_tasks_source) > len(open_tasks),
+        "open_task_items": _cap_list(data.get("open_task_items"), _SLIM_LIST_CAP),
         "completed": completed,
         "completed_truncated": isinstance(completed_source, list) and len(completed_source) > len(completed),
+        "completed_items": _cap_list(data.get("completed_items"), _SLIM_LIST_CAP),
         "blocked": _cap_list(data.get("blocked"), _SLIM_LIST_CAP),
         "failures": _cap_list(data.get("failures"), _SLIM_LIST_CAP),
         "working_files": working if isinstance(working, list) else [],
