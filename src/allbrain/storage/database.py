@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
 from alembic import command
@@ -248,6 +249,26 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
     return None
 
 
+def _sqlite_at_head(db_path: str) -> bool:
+    """Return True if the SQLite file exists and is already at the Alembic head.
+
+    Reads through a read-only stdlib connection so the check never creates,
+    migrates or writes the protected file.
+    """
+    if not Path(db_path).is_file():
+        return False
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    head = ScriptDirectory.from_config(config).get_current_head()
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    except sqlite3.Error:
+        return False
+    return [row[0] for row in rows] == [head]
+
+
 def _refuse_protected_db(engine: Engine) -> None:
     """Refuse migration when the target is a live/developer DB without explicit opt-in."""
     if engine.dialect.name != "sqlite":
@@ -255,6 +276,10 @@ def _refuse_protected_db(engine: Engine) -> None:
     db_path = engine.url.database
     reason = _protected_db_reason(db_path)
     if reason is None or os.environ.get(LIVE_MIGRATION_ENV_VAR):
+        return
+    if db_path and _sqlite_at_head(db_path):
+        # Nothing to migrate: opening an up-to-date protected DB is not an
+        # implicit migration, so the live server can still start.
         return
     raise LiveDatabaseError(
         f"init_db refused to migrate SQLite database '{db_path}': it is {reason}. "

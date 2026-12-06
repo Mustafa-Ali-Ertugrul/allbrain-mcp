@@ -9,7 +9,9 @@ repository working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set.
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -89,34 +91,68 @@ def test_init_db_raises_live_database_error_on_repo_db(
         assert not protected.exists()  # guard refused before creating/touching the file
 
 
-def test_init_db_refuses_live_runtime_database_path(
+def _mark_as_live(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    monkeypatch.setattr(
+        database_module,
+        "_KNOWN_LIVE_NORMALIZED",
+        frozenset({database_module._normalize_db_path(path)}),
+    )
+
+
+def test_init_db_refuses_stale_live_runtime_database(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    # URL only: the engine never opens the file, and the guard raises before any
-    # connection or migration is attempted against C:\\ABMCP\\.allbrain.db.
+    # A temp file stands in for the live DB, so the real C:\\ABMCP\\.allbrain.db
+    # is never opened. It is behind the Alembic head, so init_db would migrate it.
     monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
-    live_db = Path(_LIVE_DB)
-    before_mtime = live_db.stat().st_mtime_ns if live_db.exists() else None
-    engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
+    live_db = tmp_path / "live.allbrain.db"
+    with closing(sqlite3.connect(live_db)) as conn:
+        conn.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        conn.execute("INSERT INTO alembic_version VALUES ('0001_initial')")
+        conn.commit()
+    _mark_as_live(monkeypatch, live_db)
+    before_mtime = live_db.stat().st_mtime_ns
+    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
     try:
         with pytest.raises(LiveDatabaseError) as exc_info:
             _ORIGINAL_INIT_DB(engine)
         message = str(exc_info.value)
-        assert ".allbrain.db" in message
         assert "live runtime database" in message
         assert database_module.LIVE_MIGRATION_ENV_VAR in message
     finally:
         engine.dispose()
-    if before_mtime is not None:
-        # The guard must raise before touching the live database: a connection
-        # or migration would change the file's mtime.
-        assert live_db.stat().st_mtime_ns == before_mtime
+    assert live_db.stat().st_mtime_ns == before_mtime
+
+
+def test_init_db_opens_up_to_date_live_runtime_database(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # The live server must still start: a protected DB already at head needs no
+    # migration, so the guard lets init_db through without changing the file.
+    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+    live_db = tmp_path / "live.allbrain.db"
+    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
+    try:
+        _ORIGINAL_INIT_DB(engine)  # not protected yet: build an at-head DB
+    finally:
+        engine.dispose()
+    _mark_as_live(monkeypatch, live_db)
+    assert database_module._sqlite_at_head(str(live_db))
+    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
+    try:
+        _ORIGINAL_INIT_DB(engine)
+    finally:
+        engine.dispose()
 
 
 def test_allow_live_migration_env_var_bypasses_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
+    # Simulate a pending migration so the real file is never read.
+    monkeypatch.setattr(database_module, "_sqlite_at_head", lambda _path: False)
     try:
         monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
         with pytest.raises(LiveDatabaseError):
@@ -133,6 +169,8 @@ def test_allow_live_migration_env_var_bypasses_repo_db_guard(
 ) -> None:
     protected = _REPO_ROOT / ".allbrain.db"
     engine = create_engine(f"sqlite:///{protected.as_posix()}")
+    # Simulate a pending migration so the real file is never read.
+    monkeypatch.setattr(database_module, "_sqlite_at_head", lambda _path: False)
     try:
         monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
         with pytest.raises(LiveDatabaseError):
