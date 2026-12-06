@@ -25,6 +25,8 @@ class RuntimeEventBus:
         caused_by: str | None = None,
         importance: int | None = None,
         impact_score: float | None = None,
+        agent_id: str | None = None,
+        task_hint: str | None = None,
     ) -> EventRead:
         return self.context.repository.append_event_read(
             project_path=self.project_path,
@@ -35,4 +37,6 @@ class RuntimeEventBus:
             caused_by=caused_by,
             importance=importance,
             impact_score=impact_score,
+            agent_id=agent_id,
+            task_hint=task_hint,
         )
