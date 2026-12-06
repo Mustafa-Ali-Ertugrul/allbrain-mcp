@@ -332,6 +332,35 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
     )
 
 
+_TASK_KNOWN_EVENT_TYPES = ("task_created", "task_started", "task_updated")
+
+
+def _orphan_task_completed_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
+    """Warn when task_completed names a task that no earlier task event introduced.
+
+    The event is still stored; the warning only tells the caller. The lookup is
+    a type-indexed ``list_events`` narrowed by a payload text match, then
+    confirmed by exact ``task_id`` equality. A text match that exceeds the limit
+    can only produce a spurious warning, never hide a real orphan.
+    """
+    if data.type != "task_completed":
+        return []
+    task_id = data.payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return []
+    known = context.repository.list_events(
+        project_path=context.project_path,
+        types=_TASK_KNOWN_EVENT_TYPES,
+        text_query=task_id,
+        limit=1000,
+    )
+    if any(event.payload.get("task_id") == task_id for event in known):
+        return []
+    return [
+        f"task_id {task_id!r} has no prior task_created/task_started/task_updated event in this project; "
+        "the task_completed event was stored, but call save_event with task_started first"
+    ]
+
 
 @handle_tool_errors
 def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
@@ -372,6 +401,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
         KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
+    warnings = _orphan_task_completed_warnings(context, data)
 
     with open_write_session(context.repository.engine) as db:
         event = context.repository.append_event(
@@ -401,6 +431,8 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
         result_data = event_to_read(event).model_dump(mode="json")
+    if warnings:
+        result_data["warnings"] = warnings
     maybe_auto_snapshot(context, project_path=context.project_path)
     return ToolResult(ok=True, data=result_data)
 
@@ -645,7 +677,9 @@ def _register_save_event(mcp, context: BrainContext) -> None:
             branch: Optional branch name (for git-based project tracking).
 
         Returns:
-            The created event as a JSON-serializable dict.
+            The created event as a JSON-serializable dict. A task_completed
+            for a task_id with no prior task_created/task_started/task_updated
+            is still stored, and the dict then carries a "warnings" list.
         """
         result = save_event_impl(
             context,
