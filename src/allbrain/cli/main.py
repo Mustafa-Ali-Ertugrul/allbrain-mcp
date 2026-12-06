@@ -12,21 +12,27 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
 from allbrain import __version__
-from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
 from allbrain.config import canonicalize_project_path, default_db_path
-from allbrain.server import BrainContext, create_mcp_server
-from allbrain.server.lifecycle import reconcile_stale_sessions
+from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 from allbrain.storage.database import resolve_engine
-from allbrain.storage.history_repair import (
-    HistoryRepairer,
-    backup_sqlite,
-    export_project_jsonl,
-    import_project_jsonl,
-)
 
 app = typer.Typer(no_args_is_help=True)
 console = Console(stderr=True)
+
+
+# The MCP server stack (fastmcp, mcp) costs seconds to import; only `start` needs it. These thin
+# wrappers keep the names importable (and monkeypatchable in tests) without loading it eagerly.
+def create_mcp_server(*args: Any, **kwargs: Any) -> Any:
+    from allbrain.server.app import create_mcp_server as _create_mcp_server
+
+    return _create_mcp_server(*args, **kwargs)
+
+
+def reconcile_stale_sessions(*args: Any, **kwargs: Any) -> list[Any]:
+    from allbrain.server.lifecycle import reconcile_stale_sessions as _reconcile
+
+    return _reconcile(*args, **kwargs)
 
 
 def _resolve_db(db_path: Path | None) -> Path:
@@ -371,6 +377,8 @@ def run_mcp_server(
     database_url: str | None = None,
     sandbox: bool = False,
 ) -> None:
+    from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
+
     project_path = canonicalize_project_path(project)
 
     if sandbox:
@@ -400,7 +408,7 @@ def run_mcp_server(
                 console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
             console.log(f"AllBrain MCP started (sandbox) for {project_path}")
             server = create_mcp_server(context, tool_profile=tool_profile)
-            _patch_stdio_newlines_for_windows()
+            patch_stdio_newlines_for_windows()
             server.run(transport="stdio", show_banner=False)
         finally:
             cleanup_sandbox(engine, repository, sandbox_db)
@@ -421,7 +429,7 @@ def run_mcp_server(
         console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
     console.log(f"AllBrain MCP started for {project_path}")
     server = create_mcp_server(context, tool_profile=tool_profile)
-    _patch_stdio_newlines_for_windows()
+    patch_stdio_newlines_for_windows()
     try:
         server.run(transport="stdio", show_banner=False)
     finally:
@@ -491,6 +499,8 @@ def repair_history(
     ] = None,
     apply: Annotated[bool, typer.Option("--apply", help="Apply changes; default is dry-run.")] = False,
 ) -> None:
+    from allbrain.storage.history_repair import HistoryRepairer, backup_sqlite
+
     resolved_db = (db_path or default_db_path()).expanduser().resolve()
     project_path = canonicalize_project_path(project)
     sources = list(source_db or sorted(resolved_db.parent.glob(".allbrain-*.db")))
@@ -723,6 +733,8 @@ def backup(
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Backup output path.")] = None,
 ) -> None:
     """Create a timestamped backup of the AllBrain database."""
+    from allbrain.storage.history_repair import backup_sqlite
+
     resolved_db = _resolve_db(db_path)
     if not resolved_db.exists():
         console.print(f"[red]Database not found: {resolved_db}[/red]")
@@ -1162,6 +1174,8 @@ def export_cmd(
     ] = False,
 ) -> None:
     """Export a project's sessions, events, and optional memories to JSONL."""
+    from allbrain.storage.history_repair import export_project_jsonl
+
     project_path = canonicalize_project_path(project)
     engine = resolve_engine(db_path=db_path, database_url=database_url)
     try:
@@ -1183,6 +1197,8 @@ def import_cmd(
     ] = None,
 ) -> None:
     """Import sessions, events, and memories from a JSONL export into a project."""
+    from allbrain.storage.history_repair import import_project_jsonl
+
     if not input_path.exists():
         console.print(f"[red]Input file not found: {input_path}[/red]")
         raise typer.Exit(code=1)
@@ -1386,10 +1402,175 @@ def _hook_stop(repo: BrainRepository, project_path: str | Path, agent: str) -> d
     }
 
 
+_CLAUDE_FILE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_ALLBRAIN_SAVE_TOOL = "mcp__allbrain__save_event"
+_TASK_EVENT_TYPES = frozenset({"task_started", "task_updated", "task_completed"})
+_CLAUDE_TASK_CAP = 10
+_CLAUDE_LINE_CAP = 100
+_CLAUDE_RULES = (
+    "AllBrain task rules (record work as you go, do not rely on memory):\n"
+    '- New work: save_event type "task_started", payload {"task_id": "<repo>:<slug>", "goal": "<repo>: <goal>"}.\n'
+    '- After each step: save_event "task_updated" with goal "<repo>: <goal> | next: <step>" and "done".\n'
+    '- Finished: save_event "task_completed" (summary, root_cause, solution, verification, open_issues, files).\n'
+    '- On "devam et" or "continue": call resume_project detail "slim" and continue the same task_id.'
+)
+_CLAUDE_STOP_REASON = (
+    "You changed files in this turn but recorded no AllBrain task. Record it now: save_event task_started if this "
+    "was new work, then task_completed (summary, root_cause, solution, verification), or task_updated with "
+    "'| next: <step>' if unfinished. Then stop."
+)
+
+
+def _transcript_content(entry: dict[str, Any]) -> Any:
+    message = entry.get("message")
+    return message.get("content") if isinstance(message, dict) else None
+
+
+def _is_user_prompt(entry: dict[str, Any]) -> bool:
+    """A user entry with typed text (tool results are not prompts)."""
+    if entry.get("type") != "user":
+        return False
+    content = _transcript_content(entry)
+    if isinstance(content, str):
+        return True
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+
+
+def _assistant_tool_uses(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    content = _transcript_content(entry)
+    if entry.get("type") != "assistant" or not isinstance(content, list):
+        return []
+    return [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+
+
+def _is_task_record(block: dict[str, Any]) -> bool:
+    tool_input = block.get("input")
+    return (
+        block.get("name") == _ALLBRAIN_SAVE_TOOL
+        and isinstance(tool_input, dict)
+        and tool_input.get("type") in _TASK_EVENT_TYPES
+    )
+
+
+def _scan_transcript_turn(path: Path) -> tuple[bool, bool]:
+    """Return (file_changed, task_recorded) for the current turn of a Claude Code transcript."""
+    edited = recorded = False
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if _is_user_prompt(entry):
+                edited = recorded = False  # a new user prompt starts a new turn
+                continue
+            for block in _assistant_tool_uses(entry):
+                edited = edited or block.get("name") in _CLAUDE_FILE_TOOLS
+                recorded = recorded or _is_task_record(block)
+    return edited, recorded
+
+
+def _stop_block_reason(payload: dict[str, Any]) -> str | None:
+    """Return a reason to keep the model going, or None to allow the stop. Never raises."""
+    try:
+        if payload.get("stop_hook_active") is True:
+            return None
+        transcript = payload.get("transcript_path")
+        if not isinstance(transcript, str) or not transcript.strip():
+            return None
+        edited, recorded = _scan_transcript_turn(Path(transcript))
+        if edited and not recorded:
+            return _CLAUDE_STOP_REASON
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _open_task_lines(context: BrainContext) -> tuple[list[str], int]:
+    from allbrain.server.tools.snapshots import resume_project_impl
+
+    data = resume_project_impl(context, detail="full").data
+    if not isinstance(data, dict):
+        return [], 0
+    merged = data.get("merged_state")
+    refs = merged.get("open_task_refs") if isinstance(merged, dict) else None
+    if isinstance(refs, dict) and refs:
+        items = [(key[3:] if key.startswith("id:") else key, str(label)) for key, label in refs.items()]
+    else:
+        items = [("", str(label)) for label in data.get("open_tasks") or []]
+    lines = []
+    for task_id, label in items[:_CLAUDE_TASK_CAP]:
+        text = f"- {task_id} | {label}" if task_id else f"- {label}"
+        lines.append(text[:_CLAUDE_LINE_CAP])
+    return lines, len(items)
+
+
+def _claude_session_start(repo: BrainRepository, project_path: Path, agent: str) -> dict[str, Any]:
+    session = _get_or_create_hook_session(repo, project_path, agent)
+    context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
+    try:
+        lines, total = _open_task_lines(context)
+    except Exception:  # a memory read problem must not break the session
+        lines, total = [], -1
+    if total < 0:
+        status = "AllBrain: could not read open tasks for this project."
+    elif total == 0:
+        status = "AllBrain: no open tasks for this project."
+    else:
+        status = f"AllBrain: {total} open task(s) for {Path(str(project_path)).name}:"
+        status += "\n" + "\n".join(lines)
+        if total > len(lines):
+            status += f"\n(+{total - len(lines)} more; call resume_project for the full list)"
+    context = f"{status}\n{_CLAUDE_RULES}"
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+
+
+def _claude_stop(
+    repo: BrainRepository, project_path: str | Path, agent: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    reason = _stop_block_reason(payload)
+    if reason is not None:
+        return {"decision": "block", "reason": reason}
+    _hook_stop(repo, project_path, agent)
+    return {}
+
+
+def _run_claude_hook(
+    event: str,
+    project: Path,
+    agent: str,
+    payload: dict[str, Any],
+    db_path: Path | None,
+    database_url: str | None,
+) -> None:
+    """Claude Code command hook: JSON on stdout, always exit 0; any failure allows the stop."""
+    response: dict[str, Any] = {}
+    engine = None
+    try:
+        project_path = canonicalize_project_path(project)
+        engine = resolve_engine(db_path=db_path, database_url=database_url)
+        init_db(engine)
+        repo = BrainRepository(engine, owns_engine=False)
+        if event == "session-start":
+            response = _claude_session_start(repo, project_path, agent)
+        else:
+            response = _claude_stop(repo, project_path, agent, payload)
+    except Exception:  # hooks must never crash the user's session
+        response = {}
+    finally:
+        if engine is not None:
+            engine.dispose()
+    typer.echo(json.dumps(response))
+
+
 @app.command("hook")
 def hook(
     event: Annotated[str, typer.Argument(help="Hook event: session-start, pre-edit, post-tool, or stop.")],
-    project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
+    project: Annotated[
+        Path | None, typer.Option("--project", "-p", help="Project root (default: cwd, or payload cwd with --claude).")
+    ] = None,
     agent: Annotated[str, typer.Option("--agent", "-a", help="Agent name.")] = "claude-code",
     file: Annotated[str | None, typer.Option("--file", "-f", help="Target file path.")] = None,
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
@@ -1398,6 +1579,10 @@ def hook(
         typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
     ] = None,
     json_input: Annotated[str | None, typer.Option("--json-input", help="Hook JSON payload string.")] = None,
+    claude: Annotated[
+        bool,
+        typer.Option("--claude", help="Claude Code hook mode: read stdin JSON, emit Claude Code hook JSON."),
+    ] = False,
 ) -> None:
     """Handle IDE lifecycle hooks (session-start, pre-edit, post-tool, stop)."""
     normalized = event.strip().lower()
@@ -1406,6 +1591,12 @@ def hook(
         raise typer.Exit(code=2)
 
     payload = _parse_hook_payload(json_input)
+    if project is None:
+        cwd = payload.get("cwd") if claude else None
+        project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
+    if claude and normalized in {"session-start", "stop"}:
+        _run_claude_hook(normalized, project, agent, payload, db_path, database_url)
+        return
     target_file = _extract_hook_file(file, payload)
     project_path = canonicalize_project_path(project)
 
@@ -1428,9 +1619,6 @@ def hook(
     typer.echo(json.dumps(result, default=str))
     if exit_code:
         raise typer.Exit(code=exit_code)
-
-
-_patch_stdio_newlines_for_windows = patch_stdio_newlines_for_windows
 
 
 if __name__ == "__main__":
