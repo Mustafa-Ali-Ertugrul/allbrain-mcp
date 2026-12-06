@@ -308,6 +308,45 @@ def test_retrieve_memory_workflows_exclude_durable_hits_and_expose_core_fields(t
         assert isinstance(item["status"], str) and item["status"]
 
 
+def test_retrieve_memory_ignores_stopword_and_single_char_only_overlap(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    relevant = remember_impl(
+        context,
+        kind="fact",
+        title="calc.py add bug",
+        content="The add function in calc returns the wrong value.",
+    )
+    unrelated = remember_impl(
+        context,
+        kind="fact",
+        title="Deleted tasks remained claimable in queue",
+        content="Scheduler skips rows that are a deleted and is of no interest to the worker.",
+    )
+    assert relevant.ok, relevant.error
+    assert unrelated.ok, unrelated.error
+
+    res = retrieve_memory_impl(context, query="calc.py add bug a - b", top_k=5)
+    assert res.ok, res.error
+    ids = [item["id"] for item in res.data["memories"]]
+    assert ids[:1] == [relevant.data["id"]]
+    assert unrelated.data["id"] not in ids
+
+
+def test_retrieve_memory_stopword_only_query_keeps_lexical_match(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="fact",
+        title="Queue state note",
+        content="The queue is empty and it is to be drained.",
+    )
+    assert saved.ok, saved.error
+
+    res = retrieve_memory_impl(context, query="the is to", top_k=5)
+    assert res.ok, res.error
+    assert saved.data["id"] in [item["id"] for item in res.data["memories"]]
+
+
 def test_retrieve_memory_scope_all_includes_global_while_project_does_not(tmp_path: Path) -> None:
     context = make_context(tmp_path)
     project = remember_impl(
