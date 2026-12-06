@@ -54,9 +54,11 @@ def _make_head_db(db_path: Path) -> None:
 def _read_initialize_response(proc: subprocess.Popen, timeout: float) -> dict | None:
     """Return the initialize response (id 1 with result.serverInfo), or None on timeout/EOF."""
     lines: queue.Queue[str | None] = queue.Queue()
+    stdout = proc.stdout
+    assert stdout is not None
 
     def _pump() -> None:
-        for line in proc.stdout:
+        for line in stdout:
             lines.put(line)
         lines.put(None)
 
@@ -130,8 +132,10 @@ def test_server_start_answers_initialize_on_up_to_date_db(tmp_path: Path) -> Non
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=10)
-        proc.stdin.close()
-        proc.stdout.close()
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def test_start_init_path_accepts_protected_db_already_at_head(
