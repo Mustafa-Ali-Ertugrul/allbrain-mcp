@@ -24,7 +24,7 @@ from allbrain.models.schemas import (
     _coerce_bool,
     _coerce_iso_datetime,
 )
-from allbrain.security.quarantine import scan_prompt_injection
+from allbrain.security.quarantine import classify_memory_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -264,18 +264,12 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         "title": kwargs.get("title", ""),
         "rationale": kwargs.get("rationale"),
     }
-    injection_matches = scan_prompt_injection(raw_payload)
-    quarantined = bool(injection_matches)
-    if injection_matches:
-        logger.warning(
-            "security_event",
-            extra={
-                "event": "prompt_injection_detected",
-                "matched_patterns": injection_matches,
-                "tool": "remember",
-                "action": "quarantined",
-            },
-        )
+    quarantined = classify_memory_payload(
+        title=raw_payload["title"],
+        content=raw_payload["content"],
+        rationale=raw_payload["rationale"],
+        tool_name="remember",
+    )
     created = context.repository.memories.create_memory(
         context.project_path,
         kind=data.kind,
@@ -307,6 +301,11 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = SupersedeMemoryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
+    raw_payload = {
+        "content": kwargs.get("content", ""),
+        "title": kwargs.get("title", ""),
+        "rationale": kwargs.get("rationale"),
+    }
     created = context.repository.memories.supersede_memory(
         context.project_path,
         old_memory_id=data.old_memory_id,
@@ -318,7 +317,19 @@ def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         importance=data.importance,
         pinned=data.pinned,
         agent_id=context.agent_name,
+        raw_title=raw_payload["title"],
+        raw_content=raw_payload["content"],
+        raw_rationale=raw_payload["rationale"],
     )
+    if created["status"] == "quarantined":
+        event_id = _emit_memory_side_effects(
+            context,
+            record=created,
+            session_id=bound_session_id,
+            quarantined=True,
+        )
+        if event_id is not None:
+            created["event_id"] = event_id
     audit_tool_call(
         context,
         tool_name="supersede_memory",

@@ -16,6 +16,7 @@ from uuid6 import uuid7
 
 from allbrain.models.entities import MemoryRecord, Project, utc_now
 from allbrain.models.schemas import UserInputError
+from allbrain.security.quarantine import classify_memory_payload
 from allbrain.security.redaction import sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
@@ -649,6 +650,9 @@ class MemoryRepository:
         pinned: bool | None = None,
         agent_id: str | None = None,
         source_event_id: str | None = None,
+        raw_title: str | None = None,
+        raw_content: str | None = None,
+        raw_rationale: str | None = None,
     ) -> dict[str, Any]:
         with open_write_session(self.engine) as db:
             old = db.get(MemoryRecord, old_memory_id)
@@ -659,6 +663,12 @@ class MemoryRepository:
             if old.status == "quarantined":
                 raise UserInputError(f"memory {old_memory_id} is quarantined and cannot be superseded")
 
+            quarantined = classify_memory_payload(
+                title=raw_title if raw_title is not None else title,
+                content=raw_content if raw_content is not None else content,
+                rationale=raw_rationale if raw_rationale is not None else rationale,
+                tool_name="supersede_memory",
+            )
             effective_importance = old.importance if importance is None else importance
             clean_title, clean_content = _validate_memory_fields(
                 kind=old.kind,
@@ -674,10 +684,11 @@ class MemoryRepository:
 
             now = utc_now()
             new_id = str(uuid7())
-            old.status = "superseded"
-            old.superseded_by = new_id
-            old.updated_at = now
-            db.add(old)
+            if not quarantined:
+                old.status = "superseded"
+                old.superseded_by = new_id
+                old.updated_at = now
+                db.add(old)
 
             record = MemoryRecord(
                 id=new_id,
@@ -691,7 +702,7 @@ class MemoryRepository:
                 tags_json=_dumps_json(norm_tags),
                 importance=effective_importance,
                 pinned=effective_pinned,
-                status="active",
+                status="quarantined" if quarantined else "active",
                 source_event_id=source_event_id,
                 agent_id=agent_id or old.agent_id,
                 created_at=now,
