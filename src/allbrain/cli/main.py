@@ -1259,6 +1259,22 @@ def _candidate_lock_paths(target_file: str, project_path: str | Path) -> list[st
     return candidates
 
 
+def _lock_conflicts(
+    repo: BrainRepository, project_path: str | Path, agent: str, target_file: str
+) -> list[dict[str, Any]]:
+    """Active path locks on target_file held by another agent (shared by both pre-edit modes)."""
+    from allbrain.storage.collab_repository import _paths_overlap
+
+    candidates = _candidate_lock_paths(target_file, project_path)
+    locks = repo.collab.list_active_locks(project_path)
+    return [
+        lock
+        for lock in locks
+        if lock.get("owner_agent") != agent
+        and any(_paths_overlap(candidate, str(lock.get("path_pattern", ""))) for candidate in candidates)
+    ]
+
+
 def _get_or_create_hook_session(repo: BrainRepository, project_path: str | Path, agent: str) -> Any:
     active = [s for s in repo.list_sessions(project_path=project_path, status="active") if s.agent_name == agent]
     if active:
@@ -1309,8 +1325,6 @@ def _hook_pre_edit(
     agent: str,
     target_file: str | None,
 ) -> tuple[dict[str, Any], int]:
-    from allbrain.storage.collab_repository import _paths_overlap
-
     if not target_file:
         return {
             "event": "pre-edit",
@@ -1321,14 +1335,7 @@ def _hook_pre_edit(
             "conflicts": [],
         }, 0
 
-    candidates = _candidate_lock_paths(target_file, project_path)
-    locks = repo.collab.list_active_locks(project_path)
-    conflicts = [
-        lock
-        for lock in locks
-        if lock.get("owner_agent") != agent
-        and any(_paths_overlap(candidate, str(lock.get("path_pattern", ""))) for candidate in candidates)
-    ]
+    conflicts = _lock_conflicts(repo, project_path, agent, target_file)
     if conflicts:
         return {
             "event": "pre-edit",
@@ -1649,12 +1656,48 @@ def _claude_post_tool(
     return {}
 
 
-def _claude_pre_edit(repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None) -> dict[str, Any]:
-    """PreToolUse (edit tools): warn about files changed in the last 15 minutes by other active sessions."""
+def _safe_warning_path(path: str) -> str | None:
+    """Project-relative, single-line path fit for model context; None when it must not be shown."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return None  # control characters and newlines can forge context lines
+    if path.startswith(("/", "\\")) or (len(path) >= 2 and path[1] == ":"):
+        return None  # absolute or drive-letter paths
+    if ".." in path.replace("\\", "/").split("/"):
+        return None
+    return path[:200]
+
+
+def _claude_pre_edit(
+    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None, target_file: str
+) -> dict[str, Any]:
+    """PreToolUse (edit tools): deny on another agent's path lock; else warn about recent Claude-hook edits."""
     from allbrain.events import EventType
 
+    try:
+        conflicts = _lock_conflicts(repo, project_path, agent, target_file)
+    except Exception as exc:  # fail open: a lock-check crash must not block all editing
+        typer.echo(f"allbrain hook: lock check failed: {exc!r}", err=True)
+        return {}
+    if conflicts:
+        lock = conflicts[0]
+        reason = (
+            f"{target_file} is locked by {lock.get('owner_agent')} ({lock.get('path_pattern')}); "
+            "coordinate or wait before editing."
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
+
     own = _find_claude_hook_session(repo, project_path, agent, claude_sid) if claude_sid else None
-    active_ids = {sess.id for sess in repo.list_sessions(project_path=project_path, status="active", limit=1000)}
+    active_ids = {
+        sess.id
+        for sess in repo.list_sessions(project_path=project_path, status="active", limit=1000)
+        if sess.client_name == _CLAUDE_HOOK_CLIENT
+    }
     if own is not None:
         active_ids.discard(own.id)
     if not active_ids:
@@ -1668,15 +1711,18 @@ def _claude_pre_edit(repo: BrainRepository, project_path: Path, agent: str, clau
     )
     latest: dict[str, datetime] = {}
     for event in events:
-        if event.session_id not in active_ids or not event.file_path:
+        if event.source != "hook" or event.session_id not in active_ids or not event.file_path:
+            continue
+        path = _safe_warning_path(event.file_path)
+        if path is None:
             continue
         created = event.created_at if event.created_at.tzinfo else event.created_at.replace(tzinfo=UTC)
-        if created > latest.get(event.file_path, created - timedelta(days=1)):
-            latest[event.file_path] = created
+        if created > latest.get(path, created - timedelta(days=1)):
+            latest[path] = created
     if not latest:
         return {}
     ranked = sorted(latest.items(), key=lambda item: item[1], reverse=True)
-    lines = [f"- {path} ({int((now - when).total_seconds() // 60)} min ago)" for path, when in ranked]
+    lines = [f"- {json.dumps(path)} ({int((now - when).total_seconds() // 60)} min ago)" for path, when in ranked]
     shown = lines[:_CLAUDE_OVERLAP_FILE_CAP]
     if len(lines) > len(shown):
         shown.append(f"(+{len(lines) - len(shown)} more)")
@@ -1716,7 +1762,7 @@ def _run_claude_hook(
         if event == "session-start":
             response = _claude_session_start(repo, project_path, agent, claude_sid)
         elif event == "pre-edit":
-            response = _claude_pre_edit(repo, project_path, agent, claude_sid)
+            response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file))
         elif event == "post-tool":
             response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file))
         else:
