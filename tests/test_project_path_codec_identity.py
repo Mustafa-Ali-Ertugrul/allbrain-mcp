@@ -317,7 +317,7 @@ def test_0009_batch_receipt_collision_deduplicated_before_project_delete(tmp_pat
     command.upgrade(config, "head")
 
     with engine.connect() as conn:
-        _assert_head(conn)
+        _assert_head(conn, config)
         receipts = conn.execute(
             text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
         ).fetchall()
