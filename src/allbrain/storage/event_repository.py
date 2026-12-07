@@ -267,7 +267,8 @@ class EventRepository:
             db.commit()
         else:
             db.flush()
-        db.refresh(event)
+        if _status_column_available(db):
+            db.refresh(event)
         return event
 
     def append_event_read(self, **kwargs: Any) -> EventRead:
@@ -393,7 +394,21 @@ class EventRepository:
             integrity_hash=integrity_hash,
             meta_json=meta_json,
         )
-        db.add(event)
+        if _status_column_available(db):
+            db.add(event)
+        else:
+            # Pre-0010 schemas have no ``event.status`` column, so an ORM flush
+            # would fail on the mapped column's Python-side default. Insert only
+            # the columns that exist there; every legacy row reads as active,
+            # which matches the instance's default status.
+            columns = [column.name for column in Event.__table__.columns if column.name != "status"]
+            db.execute(
+                sa.text(
+                    "INSERT INTO event (" + ", ".join(columns) + ") "
+                    "VALUES (" + ", ".join(f":{name}" for name in columns) + ")"
+                ),
+                {name: getattr(event, name) for name in columns},
+            )
         return event
 
     def _latest_integrity_hash(self, db: DbSession, *, project_id: int) -> str | None:
@@ -402,8 +417,10 @@ class EventRepository:
         Missing / legacy payloads without the field yield ``None`` so the next
         event starts from the genesis base (backward compatible).
         """
+        # Select only the columns this helper reads: pre-0010 schemas have no
+        # ``event.status`` column, so a full-entity ``select(Event)`` would fail.
         statement = (
-            select(Event)
+            select(Event.integrity_hash, Event.payload_json)
             .where(Event.project_id == project_id)
             .order_by(col(Event.stream_position).desc(), col(Event.id).desc())
             .limit(1)
@@ -411,10 +428,11 @@ class EventRepository:
         previous = db.exec(statement).first()
         if previous is None:
             return None
-        if previous.integrity_hash:
-            return previous.integrity_hash
+        integrity_hash, payload_json = previous
+        if integrity_hash:
+            return integrity_hash
         try:
-            payload = _loads_json(previous.payload_json)
+            payload = _loads_json(payload_json)
         except Exception:
             return None
         return extract_integrity_hash(payload if isinstance(payload, dict) else None)
