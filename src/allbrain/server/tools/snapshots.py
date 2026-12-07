@@ -124,6 +124,7 @@ def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapsh
                 select(Event.id)
                 .where(
                     Event.project_id == project_id,
+                    Event.status == "active",
                     func.json_extract(col(Event.payload_json), "$._meta.quarantined").is_not(None),
                 )
                 .limit(1)
@@ -135,6 +136,7 @@ def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapsh
         summary_rows = db.exec(
             select(Event.session_id, Event.payload_json).where(
                 Event.project_id == project_id,
+                Event.status == "active",
                 func.lower(col(Event.type)) == "session_summary",
             )
         ).all()

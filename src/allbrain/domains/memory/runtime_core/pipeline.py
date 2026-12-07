@@ -155,18 +155,23 @@ class SystemDecisionPipeline:
 
     @staticmethod
     def _rollback(state: PipelineRunState) -> None:
-        """Delete every event appended during this run so no partial state remains.
+        """Abort this run's events without unlinking the hash chain.
 
         Seals the state first (monotonic epoch) so no worker-side write can
-        land after rollback; ``aborted.clear()`` cannot resurrect it.
-        Clears ``last_event_id`` so ``_record_failure`` does not reference a
-        deleted event as ``caused_by`` (which would raise
-        ``caused_by event ... does not exist in project``).
+        land after rollback; ``aborted.clear()`` cannot resurrect it. Only
+        persisted event ids are aborted. Aborted rows are excluded from active
+        reads but remain as chain links, so concurrent appends cannot leave
+        dangling ``prev_hash`` references. Clears ``emitted`` and
+        ``last_event_id`` afterwards; ``_record_failure`` writes on a fresh
+        state with ``caused_by=None``.
         """
         state.seal()
         ids = [event.id for event in state.emitted if event.id]
         if ids:
-            state.context.repository.events.delete_events(event_ids=ids)
+            state.context.repository.events.abort_events(
+                project_path=state.context.project_path,
+                event_ids=ids,
+            )
         state.emitted.clear()
         state.last_event_id = None
 
