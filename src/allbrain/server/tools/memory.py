@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+
+# ``get_file_history_impl`` ignores these self-generated tool audit events when
+# computing the graph watermark, so capturing and auditing one history call does
+# not invalidate the cache for the next identical call.
+_GRAPH_CACHE_WATERMARK_IGNORED_TYPES = frozenset({"tool_call", "tool_call_outcome"})
+_GRAPH_CACHE_LOCK = threading.RLock()
 
 
 class RememberInput(BaseInputModel):
@@ -349,6 +356,26 @@ def manage_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=updated)
 
 
+def _file_history_graph_watermark(context: BrainContext) -> tuple[str | None, str | None]:
+    latest = context.repository.list_events(
+        project_path=context.project_path,
+        exclude_types=_GRAPH_CACHE_WATERMARK_IGNORED_TYPES,
+        limit=1,
+    )
+    return (context.project_path, latest[0].id if latest else None)
+
+
+def _file_history_graph(context: BrainContext) -> dict[str, Any]:
+    key = _file_history_graph_watermark(context)
+    with _GRAPH_CACHE_LOCK:
+        cache = getattr(context, "_file_history_graph_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        graph = capture_knowledge_graph(context, limit=500, full_history=True)
+        context.__dict__["_file_history_graph_cache"] = (key, graph)
+        return graph
+
+
 @handle_tool_errors
 def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = FileHistoryInput.model_validate(kwargs)
@@ -372,7 +399,7 @@ def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         context.project_path,
         path_prefix=norm_path,
     )
-    graph = capture_knowledge_graph(context, limit=500, full_history=True)
+    graph = _file_history_graph(context)
     relations = [edge for edge in (graph.get("relations") or []) if _edge_mentions_path(edge, norm_path)]
     symbols = _extract_symbols_if_available(context, norm_path) if data.include_symbols else None
     audit_tool_call(

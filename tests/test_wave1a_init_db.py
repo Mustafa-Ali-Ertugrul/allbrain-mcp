@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from allbrain.storage.database import create_engine_for_path, init_db
 from tests.wave1a_support import PY, SRC
 
 WRITERS = 4
@@ -165,3 +166,22 @@ def test_init_db_file_uri_no_lock_file(tmp_path: Path) -> None:
     assert not Path(str(db_path) + ".init-lock").exists()
     assert not Path("memdb1.init-lock").exists()
     assert not Path(".init-lock").exists()
+
+
+def test_init_db_init_lock_file_is_retained_after_successful_init(tmp_path: Path) -> None:
+    db_path = tmp_path / "retained.db"
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+    finally:
+        engine.dispose()
+    lock_path = Path(str(db_path) + ".init-lock")
+    assert lock_path.exists(), "init lock file must remain after unlock to preserve the inode"
+    assert lock_path.stat().st_size == 0
+    # Re-initializing against the same lock file must not crash on a stale lock.
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+    finally:
+        engine.dispose()
+    assert lock_path.exists()

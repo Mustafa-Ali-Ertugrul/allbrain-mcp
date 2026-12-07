@@ -351,6 +351,58 @@ def test_project_dedup_migration_never_rewrites_live_directory(tmp_path: Path) -
             text("SELECT id, canonical_project_path FROM project ORDER BY id")
         ).fetchall()
         assert len(projects) == 2, f"live directory path was rewritten: {projects}"
-        assert projects[0][1] == str(moj_dir)
-        assert projects[1][1] == str(dec_dir)
+    assert projects[0][1] == str(moj_dir)
+    assert projects[1][1] == str(dec_dir)
+    engine.dispose()
+
+
+def test_0008_batch_receipt_collision_deduplicated_before_project_delete(tmp_path: Path) -> None:
+    engine = create_engine_for_path(tmp_path / "receipts-0008.db")
+    config = _alembic_config(engine)
+    command.upgrade(config, "0007_queue_project_scope")
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    path = str(project_root)
+    connection = engine.connect()
+    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_project_canonical_project_path")
+    connection.exec_driver_sql(
+        "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
+        "VALUES (1, :p, 'first', '2026-01-01', '2026-01-01', 10)",
+        {"p": path},
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
+        "VALUES (2, :p, 'second', '2026-01-01', '2026-01-01', 10)",
+        {"p": path.lower()},
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO session (id, project_id, agent_name, started_at, status) "
+        "VALUES (1, 1, 'codex', '2026-01-01', 'active')"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO session (id, project_id, agent_name, started_at, status) "
+        "VALUES (2, 2, 'codex', '2026-01-01', 'active')"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO batchreceiptrecord (id, project_id, agent_id, batch_key, request_hash, status, "
+        "created_at, updated_at) "
+        "VALUES ('receipt-01', 1, 'agent-a', 'k-1', 'hash-01', 'claimed', '2026-01-01', '2026-01-01')"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO batchreceiptrecord (id, project_id, agent_id, batch_key, request_hash, status, "
+        "created_at, updated_at) "
+        "VALUES ('receipt-02', 2, 'agent-a', 'k-1', 'hash-02', 'claimed', '2026-01-01', '2026-01-01')"
+    )
+    connection.commit()
+    connection.close()
+
+    command.upgrade(config, "0008_project_path_identity")
+
+    with engine.connect() as conn:
+        receipts = conn.execute(
+            text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
+        ).fetchall()
+        assert len(receipts) == 1, f"expected exactly one collapsed receipt, got {receipts}"
+        assert receipts[0][0] == "receipt-02", f"newest receipt must survive: {receipts}"
+        assert receipts[0][1] == 1, f"surviving receipt must repoint to survivor: {receipts}"
     engine.dispose()

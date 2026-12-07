@@ -18,6 +18,7 @@ rows can be restored.
 
 from __future__ import annotations
 
+import logging
 import os
 import unicodedata
 
@@ -42,6 +43,44 @@ _PROJECT_FK_TABLES = (
     "approvalcheckpointrecord",
     "batchreceiptrecord",
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _deduplicate_collapsed_batch_receipts(
+    connection: sa.Connection,
+    *,
+    survivor_id: int,
+    duplicate_id: int,
+) -> int:
+    """Delete all but the newest receipt per (agent_id, batch_key) across the
+    two projects being merged, keeping the merge inside the same transaction
+    as the project repoint so the unique key cannot collide."""
+    result = connection.execute(
+        sa.text(
+            """
+            WITH ranked AS (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY agent_id, batch_key
+                         ORDER BY created_at DESC, id DESC
+                       ) AS rn
+                FROM batchreceiptrecord
+                WHERE project_id IN (:survivor_id, :duplicate_id)
+            )
+            DELETE FROM batchreceiptrecord
+            WHERE id IN (SELECT id FROM ranked WHERE rn > 1)
+            """
+        ),
+        {"survivor_id": survivor_id, "duplicate_id": duplicate_id},
+    )
+    _LOGGER.info(
+        "batchreceipt dedupe suppressed=%d survivor=%d duplicate=%d",
+        result.rowcount,
+        survivor_id,
+        duplicate_id,
+    )
+    return int(result.rowcount or 0)
 
 # Classic UTF-8-decoded-as-windows-1252 mojibake markers (e.g. ü -> Ã¼).
 _MOJIBAKE_MARKERS = ("Ã", "Â", "ï¿½")
@@ -174,10 +213,19 @@ def upgrade() -> None:
                     continue
                 if table == "event":
                     continue
+                if table == "batchreceiptrecord":
+                    continue
                 connection.execute(
                     sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
                     {"survivor": survivor_id, "pid": pid},
                 )
+            _deduplicate_collapsed_batch_receipts(
+                connection, survivor_id=survivor_id, duplicate_id=pid
+            )
+            connection.execute(
+                sa.text("UPDATE batchreceiptrecord SET project_id = :survivor WHERE project_id = :pid"),
+                {"survivor": survivor_id, "pid": pid},
+            )
             connection.execute(sa.text("DELETE FROM project WHERE id = :pid"), {"pid": pid})
 
         max_stream = connection.execute(

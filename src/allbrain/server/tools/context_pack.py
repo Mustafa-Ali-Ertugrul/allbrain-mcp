@@ -253,14 +253,14 @@ def _load_recent_events(
     exclude_audit: bool,
 ) -> tuple[list[Any], bool]:
     exclude_types = set(_AUDIT_EVENT_TYPES) if exclude_audit else None
-    events = context.repository.list_visible_events(
+    chronological = context.repository.list_visible_events(
         project_path=context.project_path,
         since=cutoff,
         exclude_types=exclude_types,
         limit=event_limit,
     )
-    if any(getattr(event, "source", None) != "git_observer" for event in events):
-        return events, False
+    if any(getattr(event, "source", None) != "git_observer" for event in chronological):
+        return list(reversed(chronological)), False
     fallback_limit = min(max(event_limit * 5, 100), 500)
     fallback_pool = context.repository.list_visible_events(
         project_path=context.project_path,
@@ -269,10 +269,10 @@ def _load_recent_events(
     )
     meaningful = [event for event in fallback_pool if getattr(event, "source", None) != "git_observer"]
     if meaningful:
-        return meaningful[-event_limit:], True
+        return list(reversed(meaningful[-event_limit:])), True
     if fallback_pool:
-        return fallback_pool[-event_limit:], True
-    return events, False
+        return list(reversed(fallback_pool[-event_limit:])), True
+    return list(reversed(chronological)), False
 
 
 def _event_timestamp(value: Any) -> datetime | None:
@@ -405,7 +405,7 @@ def _file_history(
                 "file_path": path,
                 "event_count": len(entries),
                 "events": entries[:max_events_per_file],
-                "latest_event_id": entries[0]["id"] if entries else None,
+                "latest_event_id": max((entry["id"] for entry in entries), default=None),
             }
         )
     return history
@@ -439,7 +439,7 @@ def _next_step_provenance(
     """
     if task_id:
         if task is not None or task_events:
-            latest = task_events[-1] if task_events else None
+            latest = task_events[0] if task_events else None
             task_blocked = isinstance(task, dict) and task.get("status") == "blocked"
             event_blocked = latest is not None and getattr(latest, "type", None) == "task_blocked"
             return {
