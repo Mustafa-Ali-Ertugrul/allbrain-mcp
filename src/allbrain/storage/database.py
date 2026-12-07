@@ -88,8 +88,9 @@ def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
     finally:
         with suppress(OSError):
             os.close(fd)
-        with suppress(OSError):
-            lock_path.unlink()
+        # The zero-byte lock file is intentionally left in place: unlinking it
+        # after unlocking can hand a different inode to a later process while an
+        # older process still believes it holds the init lock (POSIX inode race).
 
 
 def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:

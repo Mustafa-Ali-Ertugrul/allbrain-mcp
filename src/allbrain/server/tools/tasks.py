@@ -183,14 +183,14 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     bound_session_id = bind_session_id(context, None)
     task_id = data.task_id or TaskStateReducer.new_task_id()
     project = context.repository.get_project_by_path(context.project_path)
-    if project is not None and project.id is not None:
-        task_state, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
-        existing = task_state.get("tasks", {}) if isinstance(task_state, dict) else {}
-        if task_id in existing:
-            raise UserInputError(
-                f"task_id {task_id!r} already exists: create_task does not silently overwrite existing tasks"
-            )
     with atomic_write(context) as db:
+        if project is not None and project.id is not None:
+            task_state, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
+            existing = task_state.get("tasks", {}) if isinstance(task_state, dict) else {}
+            if task_id in existing:
+                raise UserInputError(
+                    f"task_id {task_id!r} already exists: create_task does not silently overwrite existing tasks"
+                )
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,

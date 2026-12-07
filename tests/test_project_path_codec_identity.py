@@ -282,3 +282,44 @@ def test_0009_downgrade_is_explicitly_irreversible(tmp_path: Path) -> None:
     with engine.connect() as connection:
         _assert_head(connection)
     engine.dispose()
+
+
+def test_0009_batch_receipt_collision_deduplicated_before_project_delete(tmp_path: Path) -> None:
+    engine, config = _database_at_0008(tmp_path, "receipts-0009.db")
+    path = str(tmp_path / "missing" / "Project")
+    connection = engine.connect()
+    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_project_canonical_project_path_nocase")
+    connection.exec_driver_sql(
+        "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
+        "VALUES (1, :p, 'first', '2026-01-01', '2026-01-01', 10)",
+        {"p": path},
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
+        "VALUES (2, :p, 'second', '2026-01-01', '2026-01-01', 10)",
+        {"p": path.upper()},
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO batchreceiptrecord (id, project_id, agent_id, batch_key, request_hash, status, "
+        "created_at, updated_at) "
+        "VALUES ('receipt-01', 1, 'agent-a', 'k-1', 'hash-01', 'claimed', '2026-01-01', '2026-01-01')"
+    )
+    connection.exec_driver_sql(
+        "INSERT INTO batchreceiptrecord (id, project_id, agent_id, batch_key, request_hash, status, "
+        "created_at, updated_at) "
+        "VALUES ('receipt-02', 2, 'agent-a', 'k-1', 'hash-02', 'claimed', '2026-01-01', '2026-01-01')"
+    )
+    connection.commit()
+    connection.close()
+
+    command.upgrade(config, "head")
+
+    with engine.connect() as conn:
+        _assert_head(conn)
+        receipts = conn.execute(
+            text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
+        ).fetchall()
+        assert len(receipts) == 1, f"expected exactly one collapsed receipt, got {receipts}"
+        assert receipts[0][0] == "receipt-02", f"newest receipt must survive: {receipts}"
+        assert receipts[0][1] == 1, f"surviving receipt must repoint to survivor: {receipts}"
+    engine.dispose()

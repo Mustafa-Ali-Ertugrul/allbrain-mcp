@@ -647,6 +647,38 @@ def test_context_pack_excludes_audit_window_fallback_signals_and_max_tokens(tmp_
     assert len(json.dumps(trimmed, default=str)) < len(json.dumps(pack, default=str))
 
 
+def test_get_file_history_graph_cached_until_new_event(tmp_path: Path, monkeypatch) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context, type="file_modified", payload={"change_kind": "edit"}, file_path="src/service.py"
+    ).ok
+
+    calls = 0
+    real_capture = memory_tools.capture_knowledge_graph
+
+    def counting_capture(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(memory_tools, "capture_knowledge_graph", counting_capture)
+
+    first = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert first.ok, first.error
+    second = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert second.ok, second.error
+    assert calls == 1, calls
+    assert first.data["relations"] == second.data["relations"]
+
+    assert save_event_impl(
+        context, type="file_modified", payload={"change_kind": "edit"}, file_path="src/service.py"
+    ).ok
+
+    third = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert third.ok, third.error
+    assert calls == 2, calls
+
+
 # ---------------------------------------------------------------------------
 # Deliverable 4: get_event, rich list_events, concise error, middleware noise
 # ---------------------------------------------------------------------------
