@@ -1681,7 +1681,8 @@ def _claude_pre_edit(
     if conflicts:
         lock = conflicts[0]
         reason = (
-            f"{target_file} is locked by {lock.get('owner_agent')} ({lock.get('path_pattern')}); "
+            f"{json.dumps(str(target_file))} is locked by {json.dumps(str(lock.get('owner_agent')))} "
+            f"({json.dumps(str(lock.get('path_pattern')))}); "
             "coordinate or wait before editing."
         )
         return {

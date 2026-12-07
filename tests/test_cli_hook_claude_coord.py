@@ -187,7 +187,7 @@ def test_lock_held_by_other_agent_denies_edit(tmp_path: Path) -> None:
     assert hso["hookEventName"] == "PreToolUse"
     assert hso["permissionDecision"] == "deny"
     assert "parser.py" in hso["permissionDecisionReason"]
-    assert "locked by codex (parser.py)" in hso["permissionDecisionReason"]
+    assert 'locked by "codex" ("parser.py")' in hso["permissionDecisionReason"]
 
 
 def test_lock_held_by_same_agent_does_not_deny(tmp_path: Path) -> None:
