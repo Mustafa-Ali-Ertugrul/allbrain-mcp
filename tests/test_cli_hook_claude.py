@@ -198,3 +198,203 @@ def test_stop_only_counts_current_turn(tmp_path: Path) -> None:
     data = _stop(tmp_path, db_file, project, transcript)
 
     assert data["decision"] == "block"
+
+
+def _hook(event: str, payload: dict[str, Any], db_file: Path, *, extra: list[str] | None = None) -> Any:
+    args = ["hook", event, "--claude", "--db-path", str(db_file), *(extra or [])]
+    return runner.invoke(cli_main.app, args, input=json.dumps(payload))
+
+
+def _claude_payload(event: str, project: Path, sid: str, **extra: Any) -> dict[str, Any]:
+    return {"session_id": sid, "cwd": str(project), "hook_event_name": event, **extra}
+
+
+def _sessions(db_file: Path, project: Path) -> list[Any]:
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        return list(repo.list_sessions(project_path=project, limit=1000))
+    finally:
+        repo.close()
+
+
+def _create_mcp_session(db_file: Path, project: Path) -> int:
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        session = repo.create_session(project, "claude-code")
+        assert session.id is not None
+        return session.id
+    finally:
+        repo.close()
+
+
+def _hook_row(db_file: Path, project: Path, sid: str) -> Any:
+    rows = [s for s in _sessions(db_file, project) if s.client_name == "claude-code-hook" and s.client_version == sid]
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def _status_of(db_file: Path, project: Path, session_id: int) -> str:
+    return next(s.status for s in _sessions(db_file, project) if s.id == session_id)
+
+
+def test_each_claude_session_gets_its_own_hook_row(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    for sid in ("claude-a", "claude-b"):
+        result = _hook("session-start", _claude_payload("SessionStart", project, sid), db_file)
+        assert result.exit_code == 0, result.output
+
+    row_a = _hook_row(db_file, project, "claude-a")
+    row_b = _hook_row(db_file, project, "claude-b")
+    assert row_a.id != row_b.id
+
+    # The same Claude session reuses its own row, never another session's.
+    _hook("session-start", _claude_payload("SessionStart", project, "claude-a"), db_file)
+    assert _hook_row(db_file, project, "claude-a").id == row_a.id
+    assert len([s for s in _sessions(db_file, project) if s.client_name == "claude-code-hook"]) == 2
+
+
+def test_stop_never_closes_sessions(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    _hook("session-start", _claude_payload("SessionStart", project, "claude-a"), db_file)
+    mcp_id = _create_mcp_session(db_file, project)
+    transcript = _write_transcript(tmp_path / "t.jsonl", [_user_prompt("hi"), _tool_use("Read", {})])
+
+    result = _hook("stop", _claude_payload("Stop", project, "claude-a", transcript_path=str(transcript)), db_file)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {}
+    assert _status_of(db_file, project, mcp_id) == "active"
+    assert _hook_row(db_file, project, "claude-a").status == "active"
+
+
+def test_session_end_closes_only_its_own_row(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    _hook("session-start", _claude_payload("SessionStart", project, "claude-a"), db_file)
+    _hook("session-start", _claude_payload("SessionStart", project, "claude-b"), db_file)
+    mcp_id = _create_mcp_session(db_file, project)
+    row_a_id = _hook_row(db_file, project, "claude-a").id
+    row_b_id = _hook_row(db_file, project, "claude-b").id
+
+    result = _hook("session-end", _claude_payload("SessionEnd", project, "claude-a", reason="other"), db_file)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {}
+    assert _status_of(db_file, project, row_a_id) == "closed"
+    assert _status_of(db_file, project, row_b_id) == "active"
+    assert _status_of(db_file, project, mcp_id) == "active"
+    engine = create_engine_for_path(db_file)
+    repo = BrainRepository(engine)
+    try:
+        assert row_a_id in repo.latest_session_summaries([row_a_id])
+    finally:
+        repo.close()
+
+
+def test_session_end_unknown_session_is_noop(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    _hook("session-start", _claude_payload("SessionStart", project, "claude-a"), db_file)
+    row_id = _hook_row(db_file, project, "claude-a").id
+
+    result = _hook("session-end", _claude_payload("SessionEnd", project, "claude-unknown"), db_file)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {}
+    assert _status_of(db_file, project, row_id) == "active"
+
+
+def test_session_end_rejected_outside_claude_mode(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    result = runner.invoke(
+        cli_main.app,
+        ["hook", "session-end", "--project", str(project), "--db-path", str(db_file)],
+    )
+
+    assert result.exit_code == 2
+
+
+def _investigation(count: int, name: str = "Read") -> list[dict[str, Any]]:
+    return [_tool_use(name, {"file_path": f"f{i}.py"}) for i in range(count)]
+
+
+def test_stop_blocks_once_for_investigation_without_task_record(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_user_prompt("why does it fail"), *_investigation(2), _tool_use("Bash", {"command": "pytest"})],
+    )
+
+    data = _stop(tmp_path, db_file, project, transcript)
+
+    assert data["decision"] == "block"
+    assert "investigation/diagnosis" in data["reason"]
+    assert "task_updated" in data["reason"]
+
+
+def test_stop_allows_investigation_with_two_tool_uses(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(tmp_path / "t.jsonl", [_user_prompt("q"), *_investigation(2)])
+
+    assert _stop(tmp_path, db_file, project, transcript) == {}
+
+
+def test_stop_allows_investigation_when_task_updated_recorded(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [
+            _user_prompt("q"),
+            *_investigation(3),
+            _tool_use("mcp__allbrain__save_event", {"type": "task_updated", "payload": {}}),
+        ],
+    )
+
+    assert _stop(tmp_path, db_file, project, transcript) == {}
+
+
+def test_stop_investigation_block_respects_stop_hook_active(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(tmp_path / "t.jsonl", [_user_prompt("q"), *_investigation(3)])
+
+    assert _stop(tmp_path, db_file, project, transcript, active=True) == {}
+
+
+def test_toolsearch_and_allbrain_calls_are_not_counted(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [
+            _user_prompt("continue"),
+            _tool_use("ToolSearch", {"query": "select:x"}),
+            _tool_use("mcp__allbrain__resume_project", {"detail": "slim"}),
+            _tool_use("mcp__allbrain__retrieve_memory", {"query": "x"}),
+            _tool_use("Read", {"file_path": "a.py"}),
+        ],
+    )
+
+    assert _stop(tmp_path, db_file, project, transcript) == {}

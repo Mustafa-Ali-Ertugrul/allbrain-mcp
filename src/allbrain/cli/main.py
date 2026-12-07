@@ -1265,6 +1265,28 @@ def _get_or_create_hook_session(repo: BrainRepository, project_path: str | Path,
     return repo.create_session(project_path, agent)
 
 
+_CLAUDE_HOOK_CLIENT = "claude-code-hook"
+
+
+def _find_claude_hook_session(repo: BrainRepository, project_path: str | Path, agent: str, claude_sid: str) -> Any:
+    """Active hook session row of one Claude Code session (keyed by its session_id), or None."""
+    for sess in repo.list_sessions(project_path=project_path, status="active", limit=1000):
+        if sess.agent_name == agent and sess.client_name == _CLAUDE_HOOK_CLIENT and sess.client_version == claude_sid:
+            return sess
+    return None
+
+
+def _get_or_create_claude_hook_session(
+    repo: BrainRepository, project_path: str | Path, agent: str, claude_sid: str | None
+) -> Any:
+    """Reuse only this Claude session's row; a missing session_id always gets a fresh, unshared row."""
+    if claude_sid:
+        existing = _find_claude_hook_session(repo, project_path, agent, claude_sid)
+        if existing is not None:
+            return existing
+    return repo.create_session(project_path, agent, client_name=_CLAUDE_HOOK_CLIENT, client_version=claude_sid or None)
+
+
 def _hook_session_start(repo: BrainRepository, project_path: str | Path, agent: str) -> dict[str, Any]:
     session = _get_or_create_hook_session(repo, project_path, agent)
     locks = repo.collab.list_active_locks(project_path)
@@ -1361,37 +1383,47 @@ def _hook_post_tool(
     }
 
 
-def _hook_stop(repo: BrainRepository, project_path: str | Path, agent: str) -> dict[str, Any]:
+def _close_hook_session(
+    repo: BrainRepository,
+    project_path: str | Path,
+    agent: str,
+    sess: Any,
+    reason: str,
+    existing_summaries: dict[int, Any],
+) -> bool:
+    """Close one hook session, writing its session_summary first if missing. Returns True if a summary was written."""
     from allbrain.events import EventType
     from allbrain.models.session_summary import build_session_summary
 
+    sid = sess.id
+    wrote_summary = False
+    if sid not in existing_summaries:
+        summary = build_session_summary(sess, repo.list_session_events(sid), status="closed", reason=reason)
+        repo.append_event(
+            project_path=project_path,
+            session_id=sid,
+            type=EventType.SESSION_SUMMARY.value,
+            source="hook",
+            agent_id=agent,
+            payload=summary,
+        )
+        wrote_summary = True
+    repo.close_session(sid, status="closed", reason=reason)
+    return wrote_summary
+
+
+def _hook_stop(repo: BrainRepository, project_path: str | Path, agent: str) -> dict[str, Any]:
     active = [s for s in repo.list_sessions(project_path=project_path, status="active") if s.agent_name == agent]
     session_ids = [s.id for s in active if s.id is not None]
     existing_summaries = repo.latest_session_summaries(session_ids) if session_ids else {}
     closed_sessions: list[int] = []
     summaries_written: list[int] = []
     for sess in active:
-        sid = sess.id
-        if sid is None:
+        if sess.id is None:
             continue
-        if sid not in existing_summaries:
-            summary = build_session_summary(
-                sess,
-                repo.list_session_events(sid),
-                status="closed",
-                reason="hook_stop",
-            )
-            repo.append_event(
-                project_path=project_path,
-                session_id=sid,
-                type=EventType.SESSION_SUMMARY.value,
-                source="hook",
-                agent_id=agent,
-                payload=summary,
-            )
-            summaries_written.append(sid)
-        repo.close_session(sid, status="closed", reason="hook_stop")
-        closed_sessions.append(sid)
+        if _close_hook_session(repo, project_path, agent, sess, "hook_stop", existing_summaries):
+            summaries_written.append(sess.id)
+        closed_sessions.append(sess.id)
     return {
         "event": "stop",
         "ok": True,
@@ -1406,18 +1438,27 @@ _CLAUDE_FILE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _ALLBRAIN_SAVE_TOOL = "mcp__allbrain__save_event"
 _TASK_EVENT_TYPES = frozenset({"task_started", "task_updated", "task_completed"})
 _CLAUDE_TASK_CAP = 10
+_CLAUDE_INVESTIGATION_MIN_TOOLS = 3
+_CLAUDE_UNCOUNTED_TOOLS = frozenset({"ToolSearch"})
+_CLAUDE_UNCOUNTED_PREFIX = "mcp__allbrain__"
 _CLAUDE_LINE_CAP = 100
 _CLAUDE_RULES = (
     "AllBrain task rules (record work as you go, do not rely on memory):\n"
     '- New work: save_event type "task_started", payload {"task_id": "<repo>:<slug>", "goal": "<repo>: <goal>"}.\n'
     '- After each step: save_event "task_updated" with goal "<repo>: <goal> | next: <step>" and "done".\n'
     '- Finished: save_event "task_completed" (summary, root_cause, solution, verification, open_issues, files).\n'
-    '- On "devam et" or "continue": call resume_project detail "slim" and continue the same task_id.'
+    '- On "devam et" or "continue": call resume_project detail "slim" and continue the same task_id.\n'
+    "- Investigation/diagnosis is work: task_updated with '| next:' before stopping unfinished."
 )
 _CLAUDE_STOP_REASON = (
     "You changed files in this turn but recorded no AllBrain task. Record it now: save_event task_started if this "
     "was new work, then task_completed (summary, root_cause, solution, verification), or task_updated with "
     "'| next: <step>' if unfinished. Then stop."
+)
+_CLAUDE_INVESTIGATION_REASON = (
+    "You used tools in this turn but recorded nothing in AllBrain. If this was work (including "
+    "investigation/diagnosis) that someone may continue, record it now: task_started, then task_updated with goal "
+    "'<repo>: <goal> | next: <next step>' (or task_completed if finished). If it was only a quick question, just stop."
 )
 
 
@@ -1452,9 +1493,10 @@ def _is_task_record(block: dict[str, Any]) -> bool:
     )
 
 
-def _scan_transcript_turn(path: Path) -> tuple[bool, bool]:
-    """Return (file_changed, task_recorded) for the current turn of a Claude Code transcript."""
+def _scan_transcript_turn(path: Path) -> tuple[bool, bool, int]:
+    """Return (file_changed, task_recorded, other_tool_calls) for the current turn of a Claude Code transcript."""
     edited = recorded = False
+    other_calls = 0
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
@@ -1465,11 +1507,19 @@ def _scan_transcript_turn(path: Path) -> tuple[bool, bool]:
                 continue
             if _is_user_prompt(entry):
                 edited = recorded = False  # a new user prompt starts a new turn
+                other_calls = 0
                 continue
             for block in _assistant_tool_uses(entry):
-                edited = edited or block.get("name") in _CLAUDE_FILE_TOOLS
+                name = str(block.get("name") or "")
+                edited = edited or name in _CLAUDE_FILE_TOOLS
                 recorded = recorded or _is_task_record(block)
-    return edited, recorded
+                if name not in _CLAUDE_FILE_TOOLS and not _is_uncounted_tool(name):
+                    other_calls += 1
+    return edited, recorded, other_calls
+
+
+def _is_uncounted_tool(name: str) -> bool:
+    return name in _CLAUDE_UNCOUNTED_TOOLS or name.startswith(_CLAUDE_UNCOUNTED_PREFIX)
 
 
 def _stop_block_reason(payload: dict[str, Any]) -> str | None:
@@ -1480,9 +1530,13 @@ def _stop_block_reason(payload: dict[str, Any]) -> str | None:
         transcript = payload.get("transcript_path")
         if not isinstance(transcript, str) or not transcript.strip():
             return None
-        edited, recorded = _scan_transcript_turn(Path(transcript))
-        if edited and not recorded:
+        edited, recorded, other_calls = _scan_transcript_turn(Path(transcript))
+        if recorded:
+            return None
+        if edited:
             return _CLAUDE_STOP_REASON
+        if other_calls >= _CLAUDE_INVESTIGATION_MIN_TOOLS:
+            return _CLAUDE_INVESTIGATION_REASON
     except (OSError, ValueError):
         return None
     return None
@@ -1507,8 +1561,10 @@ def _open_task_lines(context: BrainContext) -> tuple[list[str], int]:
     return lines, len(items)
 
 
-def _claude_session_start(repo: BrainRepository, project_path: Path, agent: str) -> dict[str, Any]:
-    session = _get_or_create_hook_session(repo, project_path, agent)
+def _claude_session_start(
+    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None
+) -> dict[str, Any]:
+    session = _get_or_create_claude_hook_session(repo, project_path, agent, claude_sid)
     context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
     try:
         lines, total = _open_task_lines(context)
@@ -1527,13 +1583,23 @@ def _claude_session_start(repo: BrainRepository, project_path: Path, agent: str)
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
-def _claude_stop(
-    repo: BrainRepository, project_path: str | Path, agent: str, payload: dict[str, Any]
-) -> dict[str, Any]:
+def _claude_stop(payload: dict[str, Any]) -> dict[str, Any]:
+    """Stop hook: decision only. It never closes sessions; Stop fires after every turn, not at session end."""
     reason = _stop_block_reason(payload)
     if reason is not None:
         return {"decision": "block", "reason": reason}
-    _hook_stop(repo, project_path, agent)
+    return {}
+
+
+def _claude_session_end(
+    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None
+) -> dict[str, Any]:
+    """SessionEnd hook: close only this Claude session's own hook row, with its session_summary."""
+    sess = _find_claude_hook_session(repo, project_path, agent, claude_sid) if claude_sid else None
+    if sess is None or sess.id is None:
+        return {}
+    existing = repo.latest_session_summaries([sess.id])
+    _close_hook_session(repo, project_path, agent, sess, "hook_session_end", existing)
     return {}
 
 
@@ -1547,6 +1613,14 @@ def _run_claude_hook(
 ) -> None:
     """Claude Code command hook: JSON on stdout, always exit 0; any failure allows the stop."""
     response: dict[str, Any] = {}
+    if event == "stop":  # decision only: no database access
+        try:
+            response = _claude_stop(payload)
+        except Exception:  # hooks must never crash the user's session
+            response = {}
+        typer.echo(json.dumps(response))
+        return
+    claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     engine = None
     try:
         project_path = canonicalize_project_path(project)
@@ -1554,9 +1628,9 @@ def _run_claude_hook(
         init_db(engine)
         repo = BrainRepository(engine, owns_engine=False)
         if event == "session-start":
-            response = _claude_session_start(repo, project_path, agent)
+            response = _claude_session_start(repo, project_path, agent, claude_sid)
         else:
-            response = _claude_stop(repo, project_path, agent, payload)
+            response = _claude_session_end(repo, project_path, agent, claude_sid)
     except Exception:  # hooks must never crash the user's session
         response = {}
     finally:
@@ -1567,7 +1641,10 @@ def _run_claude_hook(
 
 @app.command("hook")
 def hook(
-    event: Annotated[str, typer.Argument(help="Hook event: session-start, pre-edit, post-tool, or stop.")],
+    event: Annotated[
+        str,
+        typer.Argument(help="Hook event: session-start, pre-edit, post-tool, stop, or session-end (--claude only)."),
+    ],
     project: Annotated[
         Path | None, typer.Option("--project", "-p", help="Project root (default: cwd, or payload cwd with --claude).")
     ] = None,
@@ -1584,9 +1661,11 @@ def hook(
         typer.Option("--claude", help="Claude Code hook mode: read stdin JSON, emit Claude Code hook JSON."),
     ] = False,
 ) -> None:
-    """Handle IDE lifecycle hooks (session-start, pre-edit, post-tool, stop)."""
+    """Handle IDE lifecycle hooks (session-start, pre-edit, post-tool, stop, session-end)."""
     normalized = event.strip().lower()
-    if normalized not in {"session-start", "pre-edit", "post-tool", "stop"}:
+    # session-end exists only for Claude Code (--claude); other clients keep the original event set.
+    known = normalized in {"session-start", "pre-edit", "post-tool", "stop"} or (claude and normalized == "session-end")
+    if not known:
         typer.echo(json.dumps({"ok": False, "error": f"unknown hook event: {event}"}))
         raise typer.Exit(code=2)
 
@@ -1594,7 +1673,7 @@ def hook(
     if project is None:
         cwd = payload.get("cwd") if claude else None
         project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
-    if claude and normalized in {"session-start", "stop"}:
+    if claude and normalized in {"session-start", "stop", "session-end"}:
         _run_claude_hook(normalized, project, agent, payload, db_path, database_url)
         return
     target_file = _extract_hook_file(file, payload)
