@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -1353,10 +1354,14 @@ def _hook_post_tool(
     agent: str,
     target_file: str | None,
     payload: dict[str, Any],
+    *,
+    session: Any = None,
+    event_type: str | None = None,
 ) -> dict[str, Any]:
     from allbrain.events import EventType
 
-    session = _get_or_create_hook_session(repo, project_path, agent)
+    if session is None:
+        session = _get_or_create_hook_session(repo, project_path, agent)
     tool_name = str(payload.get("tool_name") or payload.get("tool") or "hook")
     ok = bool(payload.get("ok", True))
     event_payload: dict[str, Any] = {"tool_name": tool_name, "ok": ok}
@@ -1367,7 +1372,7 @@ def _hook_post_tool(
     recorded = repo.append_event(
         project_path=project_path,
         session_id=session.id or 0,
-        type=EventType.TOOL_CALL_OUTCOME.value,
+        type=event_type or EventType.TOOL_CALL_OUTCOME.value,
         source="hook",
         file_path=target_file,
         agent_id=agent,
@@ -1603,6 +1608,83 @@ def _claude_session_end(
     return {}
 
 
+_CLAUDE_EDIT_WINDOW = timedelta(minutes=15)
+_CLAUDE_OVERLAP_FILE_CAP = 5
+_CLAUDE_OVERLAP_HINT = (
+    "Another agent session changed these files recently; re-read them before relying on their contents, "
+    "and mention the overlap in your task record."
+)
+
+
+def _claude_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _project_relative_path(target_file: str, project_path: str | Path) -> str:
+    root = Path(project_path)
+    raw = Path(target_file)
+    absolute = raw if raw.is_absolute() else root / raw
+    try:
+        return absolute.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return target_file
+
+
+def _claude_post_tool(
+    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None, payload: dict[str, Any], target: str
+) -> dict[str, Any]:
+    """PostToolUse: record a file_modified event on this Claude session's own hook row."""
+    from allbrain.events import EventType
+
+    session = _get_or_create_claude_hook_session(repo, project_path, agent, claude_sid)
+    _hook_post_tool(
+        repo,
+        project_path,
+        agent,
+        _project_relative_path(target, project_path),
+        payload,
+        session=session,
+        event_type=EventType.FILE_MODIFIED.value,
+    )
+    return {}
+
+
+def _claude_pre_edit(repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None) -> dict[str, Any]:
+    """PreToolUse (edit tools): warn about files changed in the last 15 minutes by other active sessions."""
+    from allbrain.events import EventType
+
+    own = _find_claude_hook_session(repo, project_path, agent, claude_sid) if claude_sid else None
+    active_ids = {sess.id for sess in repo.list_sessions(project_path=project_path, status="active", limit=1000)}
+    if own is not None:
+        active_ids.discard(own.id)
+    if not active_ids:
+        return {}
+    now = _claude_now()
+    events = repo.list_events(
+        project_path=project_path,
+        type=EventType.FILE_MODIFIED.value,
+        since=now - _CLAUDE_EDIT_WINDOW,
+        limit=500,
+    )
+    latest: dict[str, datetime] = {}
+    for event in events:
+        if event.session_id not in active_ids or not event.file_path:
+            continue
+        created = event.created_at if event.created_at.tzinfo else event.created_at.replace(tzinfo=UTC)
+        if created > latest.get(event.file_path, created - timedelta(days=1)):
+            latest[event.file_path] = created
+    if not latest:
+        return {}
+    ranked = sorted(latest.items(), key=lambda item: item[1], reverse=True)
+    lines = [f"- {path} ({int((now - when).total_seconds() // 60)} min ago)" for path, when in ranked]
+    shown = lines[:_CLAUDE_OVERLAP_FILE_CAP]
+    if len(lines) > len(shown):
+        shown.append(f"(+{len(lines) - len(shown)} more)")
+    warning = _CLAUDE_OVERLAP_HINT + "\n" + "\n".join(shown)
+    # Context only: no permissionDecision, so the normal permission flow is untouched.
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": warning}}
+
+
 def _run_claude_hook(
     event: str,
     project: Path,
@@ -1610,6 +1692,7 @@ def _run_claude_hook(
     payload: dict[str, Any],
     db_path: Path | None,
     database_url: str | None,
+    target_file: str | None,
 ) -> None:
     """Claude Code command hook: JSON on stdout, always exit 0; any failure allows the stop."""
     response: dict[str, Any] = {}
@@ -1620,6 +1703,9 @@ def _run_claude_hook(
             response = {}
         typer.echo(json.dumps(response))
         return
+    if event in {"pre-edit", "post-tool"} and (payload.get("tool_name") not in _CLAUDE_FILE_TOOLS or not target_file):
+        typer.echo("{}")  # only edit tools on a file are coordinated; no database access
+        return
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     engine = None
     try:
@@ -1629,6 +1715,10 @@ def _run_claude_hook(
         repo = BrainRepository(engine, owns_engine=False)
         if event == "session-start":
             response = _claude_session_start(repo, project_path, agent, claude_sid)
+        elif event == "pre-edit":
+            response = _claude_pre_edit(repo, project_path, agent, claude_sid)
+        elif event == "post-tool":
+            response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file))
         else:
             response = _claude_session_end(repo, project_path, agent, claude_sid)
     except Exception:  # hooks must never crash the user's session
@@ -1673,10 +1763,10 @@ def hook(
     if project is None:
         cwd = payload.get("cwd") if claude else None
         project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
-    if claude and normalized in {"session-start", "stop", "session-end"}:
-        _run_claude_hook(normalized, project, agent, payload, db_path, database_url)
-        return
     target_file = _extract_hook_file(file, payload)
+    if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
+        _run_claude_hook(normalized, project, agent, payload, db_path, database_url, target_file)
+        return
     project_path = canonicalize_project_path(project)
 
     engine = resolve_engine(db_path=db_path, database_url=database_url)
