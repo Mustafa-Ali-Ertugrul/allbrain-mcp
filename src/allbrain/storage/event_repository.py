@@ -61,7 +61,13 @@ def _escape_like(value: str) -> str:
 
 def _status_column_available(db: DbSession) -> bool:
     """The ``status`` column exists only after Alembic 0010; legacy schemas must read as all-active."""
-    return "status" in {column["name"] for column in inspect(db.connection()).get_columns("event")}
+    try:
+        columns = inspect(db.connection()).get_columns("event")
+    except Exception:
+        # Missing ``event`` table (empty/legacy database) or otherwise
+        # unavailable introspection: legacy schemas read as all-active.
+        return False
+    return "status" in {column["name"] for column in columns}
 
 
 def _active_clause(db: DbSession, model: type[Event] = Event) -> Any:
