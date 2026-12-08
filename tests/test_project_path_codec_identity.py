@@ -21,30 +21,20 @@ def _database_at_0008(tmp_path: Path, name: str):
     config = _alembic_config(engine)
     command.upgrade(config, "0008_project_path_identity")
     import importlib.util
-    import inspect
-    import os
-    import sys
 
-    spec = importlib.util.spec_from_file_location(
-        "_m0009_debug",
-        r"C:\Users\Ali\AppData\Local\Temp\opencode\abmcp-garble\src\allbrain\storage\migrations\versions\0009_project_path_codec_identity.py",
+    migration_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "allbrain"
+        / "storage"
+        / "migrations"
+        / "versions"
+        / "0009_project_path_codec_identity.py"
     )
+    spec = importlib.util.spec_from_file_location("m0009_project_path_codec_identity", migration_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    sys.stderr.write(
-        f"DEBUG m0009 file={module.__file__} mtime={os.path.getmtime(module.__file__):.0f} "
-        f"diag={'DIAG _upgrade_merge running' in inspect.getsource(module._upgrade_merge)}\n"
-    )
-    for mod_name, mod in list(sys.modules.items()):
-        obj = getattr(mod, "_upgrade_merge", None)
-        if obj is not None:
-            try:
-                sys.stderr.write(
-                    f"DEBUG loaded-upgrade module={mod_name} file={getattr(mod,'__file__',None)} "
-                    f"src={'MIGRATION-DEBUG' in inspect.getsource(obj)}\n"
-                )
-            except Exception:
-                pass
+    assert module.revision == "0009_project_path_codec_identity"
     return engine, config
 
 
