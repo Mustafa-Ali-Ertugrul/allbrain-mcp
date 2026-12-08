@@ -4,7 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import delete, func, or_, update
+import sqlalchemy as sa
+from sqlalchemy import func, inspect, or_, true, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
@@ -56,6 +57,28 @@ def _normalize_filter_path(file_path: str) -> str:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _status_column_available(db: DbSession) -> bool:
+    """The ``status`` column exists only after Alembic 0010; legacy schemas must read as all-active."""
+    try:
+        return "status" in {
+            column["name"] for column in inspect(db.get_bind()).get_columns("event")
+        }
+    except Exception:
+        return False
+
+
+def _active_clause(db: DbSession, model: type[Event] = Event) -> Any:
+    return col(model.status) == "active" if _status_column_available(db) else true()
+
+
+def _event_row_by_id(db: DbSession, event_id: str) -> Event | None:
+    if _status_column_available(db):
+        return db.get(Event, event_id)
+    row = db.execute(sa.text("SELECT * FROM event WHERE id = :id"), {"id": event_id}).first()
+    return Event(**row._mapping) if row is not None else None
+
 
 
 def _apply_path_and_text_filters(
@@ -244,20 +267,31 @@ class EventRepository:
             db.commit()
         else:
             db.flush()
-        db.refresh(event)
+        if _status_column_available(db):
+            db.refresh(event)
         return event
 
     def append_event_read(self, **kwargs: Any) -> EventRead:
         """Append an event and return its public read model."""
         return event_to_read(self.append_event(**kwargs))
 
-    def delete_events(self, *, event_ids: list[str]) -> int:
-        """Delete events by ID in a single write transaction. Returns deleted row count."""
+    def abort_events(self, *, project_path: str | Path | None, event_ids: list[str]) -> int:
+        """Mark this project's events aborted without unlinking chain rows."""
         if not event_ids:
             return 0
+        project = self.projects.get_project_by_path(project_path)
+        if project is None:
+            return 0
         with open_write_session(self.engine) as db:
-            result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
-            db.commit()
+            if not _status_column_available(db):
+                raise RuntimeError(
+                    "event table is not migrated for aborted status; cannot abort events"
+                )
+            result = db.execute(
+                update(Event)
+                .where(Event.project_id == project.id, Event.id.in_(event_ids), _active_clause(db))
+                .values(status="aborted")
+            )
             return result.rowcount or 0
 
     def _validate_relation_payload(
@@ -268,9 +302,10 @@ class EventRepository:
             return
         if event_type == EventType.KNOWLEDGE_RELATION_RETRACTED.value:
             retraction = KnowledgeRelationRetraction.model_validate(payload)
-            target = db.get(Event, retraction.source_event_id)
+            target = _event_row_by_id(db, retraction.source_event_id)
             if (
                 target is None
+                or (_status_column_available(db) and target.status != "active")
                 or target.project_id != project_id
                 or _canonical_event_type(target.type) != EventType.KNOWLEDGE_RELATION_ASSERTED.value
             ):
@@ -304,8 +339,12 @@ class EventRepository:
         if session.project_id != project.id:
             raise UserInputError("session_id does not belong to project_path")
         if caused_by is not None:
-            parent = db.get(Event, caused_by)
-            if parent is None or parent.project_id != project.id:
+            parent = _event_row_by_id(db, caused_by)
+            if (
+                parent is None
+                or (_status_column_available(db) and parent.status != "active")
+                or parent.project_id != project.id
+            ):
                 raise UserInputError(f"caused_by event {caused_by} does not exist in project")
 
         # Defense-in-depth: always redact secrets from payload at storage layer
@@ -355,7 +394,21 @@ class EventRepository:
             integrity_hash=integrity_hash,
             meta_json=meta_json,
         )
-        db.add(event)
+        if _status_column_available(db):
+            db.add(event)
+        else:
+            # Pre-0010 schemas have no ``event.status`` column, so an ORM flush
+            # would fail on the mapped column's Python-side default. Insert only
+            # the columns that exist there; every legacy row reads as active,
+            # which matches the instance's default status.
+            columns = [column.name for column in Event.__table__.columns if column.name != "status"]
+            db.execute(
+                sa.text(
+                    "INSERT INTO event (" + ", ".join(columns) + ") "
+                    "VALUES (" + ", ".join(f":{name}" for name in columns) + ")"
+                ),
+                {name: getattr(event, name) for name in columns},
+            )
         return event
 
     def _latest_integrity_hash(self, db: DbSession, *, project_id: int) -> str | None:
@@ -364,8 +417,10 @@ class EventRepository:
         Missing / legacy payloads without the field yield ``None`` so the next
         event starts from the genesis base (backward compatible).
         """
+        # Select only the columns this helper reads: pre-0010 schemas have no
+        # ``event.status`` column, so a full-entity ``select(Event)`` would fail.
         statement = (
-            select(Event)
+            select(Event.integrity_hash, Event.payload_json)
             .where(Event.project_id == project_id)
             .order_by(col(Event.stream_position).desc(), col(Event.id).desc())
             .limit(1)
@@ -373,10 +428,11 @@ class EventRepository:
         previous = db.exec(statement).first()
         if previous is None:
             return None
-        if previous.integrity_hash:
-            return previous.integrity_hash
+        integrity_hash, payload_json = previous
+        if integrity_hash:
+            return integrity_hash
         try:
-            payload = _loads_json(previous.payload_json)
+            payload = _loads_json(payload_json)
         except Exception:
             return None
         return extract_integrity_hash(payload if isinstance(payload, dict) else None)
@@ -402,7 +458,7 @@ class EventRepository:
             return []
         with open_session(self.engine) as db:
             statement = _apply_event_filters(
-                select(Event).where(Event.project_id == project.id),
+                select(Event).where(Event.project_id == project.id, _active_clause(db)),
                 session_id=session_id,
                 agent_id=agent_id,
                 type=type,
@@ -431,6 +487,8 @@ class EventRepository:
                 .join(target, col(Event.caused_by) == col(target.id))
                 .where(
                     Event.project_id == project.id,
+                    _active_clause(db),
+                    _active_clause(db, target),
                     target.project_id == project.id,
                     col(Event.type).in_((EventType.QUARANTINE_LIFTED.value, "QUARANTINE_LIFTED")),
                 )
@@ -492,7 +550,11 @@ class EventRepository:
             if valid_sessions:
                 statement = (
                     select(Event.id, Event.session_id, Event.payload_json)
-                    .where(Event.project_id == project_id, col(Event.session_id).in_(valid_sessions))
+                    .where(
+                        Event.project_id == project_id,
+                        _active_clause(db),
+                        col(Event.session_id).in_(valid_sessions),
+                    )
                     .execution_options(yield_per=500)
                 )
                 for event_id, session_id, payload_json in db.exec(statement):
@@ -532,7 +594,7 @@ class EventRepository:
         with open_session(self.engine) as db:
             while len(visible) < limit:
                 statement = _apply_event_filters(
-                    select(Event).where(Event.project_id == project.id),
+                    select(Event).where(Event.project_id == project.id, _active_clause(db)),
                     types=types,
                     exclude_types=exclude_types,
                     file_path=file_path,
@@ -584,11 +646,19 @@ class EventRepository:
             project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
             if project is None:
                 return [], 0
-            scanned = int(db.exec(select(func.count(col(Event.id))).where(Event.project_id == project.id)).one())
+            scanned = int(
+                db.exec(
+                    select(func.count(col(Event.id))).where(
+                        Event.project_id == project.id,
+                        _active_clause(db),
+                    )
+                ).one()
+            )
             position: int | None = None
             while True:
                 statement = select(Event).where(
                     Event.project_id == project.id,
+                    _active_clause(db),
                     col(Event.type).in_(GRAPH_EVENT_TYPES),
                 )
                 if position is not None:
@@ -641,7 +711,7 @@ class EventRepository:
             return [], False
         with open_session(self.engine) as db:
             statement = _apply_event_filters(
-                select(Event).where(Event.project_id == project.id),
+                select(Event).where(Event.project_id == project.id, _active_clause(db)),
                 session_id=session_id,
                 agent_id=agent_id,
                 type=type,
@@ -707,7 +777,7 @@ class EventRepository:
             return empty
 
         def _apply_filters(statement: Any) -> Any:
-            statement = statement.where(Event.project_id == project.id)
+            statement = statement.where(Event.project_id == project.id, _active_clause(db))
             if session_id is not None:
                 statement = statement.where(Event.session_id == session_id)
             if agent_id is not None:
@@ -723,20 +793,23 @@ class EventRepository:
             return statement
 
         with open_session(self.engine) as db:
-            type_rows = db.exec(_apply_filters(select(Event.type, func.count()).group_by(col(Event.type)))).all()
+            active = _active_clause(db)
+            type_rows = db.exec(
+                _apply_filters(select(Event.type, func.count())).where(active).group_by(col(Event.type))
+            ).all()
             by_type = {str(row[0]): int(row[1]) for row in type_rows}
 
             agent_rows = db.exec(
-                _apply_filters(select(Event.agent_id, func.count()).group_by(col(Event.agent_id)))
+                _apply_filters(select(Event.agent_id, func.count())).where(active).group_by(col(Event.agent_id))
             ).all()
             by_agent = {(row[0] if row[0] is not None else "unknown"): int(row[1]) for row in agent_rows}
 
             day_expr = func.date(col(Event.created_at))
-            date_rows = db.exec(_apply_filters(select(day_expr, func.count()).group_by(day_expr))).all()
+            date_rows = db.exec(_apply_filters(select(day_expr, func.count())).where(active).group_by(day_expr)).all()
             by_date = {str(row[0]): int(row[1]) for row in date_rows if row[0] is not None}
 
             bounds = db.exec(
-                _apply_filters(select(func.min(col(Event.created_at)), func.max(col(Event.created_at))))
+                _apply_filters(select(func.min(col(Event.created_at)), func.max(col(Event.created_at)))).where(active)
             ).first()
             first_at, last_at = (bounds[0], bounds[1]) if bounds is not None else (None, None)
 
@@ -762,7 +835,7 @@ class EventRepository:
         if project is None:
             return []
         with open_session(self.engine) as db:
-            statement = select(Event).where(Event.project_id == project.id)
+            statement = select(Event).where(Event.project_id == project.id, _active_clause(db))
             if event_cursor is not None:
                 cursor_position = self._cursor_stream_position(
                     db,
@@ -790,7 +863,10 @@ class EventRepository:
         if project is None:
             return 0
         with open_session(self.engine) as db:
-            statement = select(func.count(col(Event.id))).where(Event.project_id == project.id)
+            statement = select(func.count(col(Event.id))).where(
+                Event.project_id == project.id,
+                _active_clause(db),
+            )
             if event_cursor is not None:
                 cursor_position = self._cursor_stream_position(
                     db,
@@ -804,7 +880,10 @@ class EventRepository:
     def event_type_counts_after(self, *, project_id: int, event_cursor: str | None) -> dict[str, int]:
         """Count events after a cursor without materializing their payloads."""
         with open_session(self.engine) as db:
-            statement = select(Event.type, func.count()).where(Event.project_id == project_id)
+            statement = select(Event.type, func.count()).where(
+                Event.project_id == project_id,
+                _active_clause(db),
+            )
             if event_cursor is not None:
                 cursor_position = self._cursor_stream_position(
                     db,
@@ -824,7 +903,12 @@ class EventRepository:
         event_cursor: str,
         cursor_name: str,
     ) -> int:
-        row = db.exec(select(Event.project_id, Event.stream_position).where(Event.id == event_cursor)).first()
+        row = db.exec(
+            select(Event.project_id, Event.stream_position).where(
+                Event.id == event_cursor,
+                _active_clause(db),
+            )
+        ).first()
         if row is None:
             raise UserInputError(f"{cursor_name} {event_cursor} does not exist")
         cursor_project_id, stream_position = row
@@ -836,8 +920,8 @@ class EventRepository:
 
     def get_event(self, event_id: str) -> EventRead | None:
         with open_session(self.engine) as db:
-            event = db.get(Event, event_id)
-            if event is None:
+            event = _event_row_by_id(db, event_id)
+            if event is None or (_status_column_available(db) and event.status != "active"):
                 return None
             return event_to_read(event)
 
@@ -850,7 +934,13 @@ class EventRepository:
         if project is None or not event_ids:
             return []
         with open_session(self.engine) as db:
-            rows = db.exec(select(Event).where(Event.project_id == project.id, col(Event.id).in_(event_ids))).all()
+            rows = db.exec(
+                select(Event).where(
+                    Event.project_id == project.id,
+                    _active_clause(db),
+                    col(Event.id).in_(event_ids),
+                )
+            ).all()
         by_id = {row.id: row for row in rows}
         return [event_to_read(by_id[event_id]) for event_id in event_ids if event_id in by_id]
 
@@ -874,7 +964,7 @@ class EventRepository:
         with open_session(self.engine) as db:
             rows = db.exec(
                 select(Event.session_id, func.count())
-                .where(col(Event.session_id).in_(session_ids))
+                .where(col(Event.session_id).in_(session_ids), _active_clause(db))
                 .group_by(col(Event.session_id))
             ).all()
             return {int(session_id): int(count) for session_id, count in rows}
@@ -888,6 +978,7 @@ class EventRepository:
                 select(Event)
                 .where(
                     col(Event.session_id).in_(session_ids),
+                    _active_clause(db),
                     Event.type == EventType.SESSION_SUMMARY.value,
                 )
                 .order_by(col(Event.stream_position).desc(), col(Event.id).desc())

@@ -62,6 +62,7 @@ class Event(SQLModel, table=True):
     stream_position: int = Field(nullable=False)
     integrity_hash: str | None = Field(default=None, index=True)
     meta_json: str | None = Field(default=None)
+    status: str = Field(default="active", index=True)
 
 
 class SnapshotRecord(SQLModel, table=True):

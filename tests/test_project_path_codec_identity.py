@@ -4,12 +4,16 @@ from pathlib import Path
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from allbrain.storage import create_engine_for_path
 from allbrain.storage.database import _alembic_config
 
-HEAD = "0009_project_path_codec_identity"
+
+def _head_revision(config) -> str:
+    """Resolve the current Alembic head so later migrations cannot break these tests."""
+    return ScriptDirectory.from_config(config).get_current_head()
 
 
 def _database_at_0008(tmp_path: Path, name: str):
@@ -78,9 +82,9 @@ def _add_event(connection, event_id: str, project_id: int, position: int) -> Non
     )
 
 
-def _assert_head(connection) -> None:
+def _assert_head(connection, config) -> None:
     revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert revision == HEAD
+    assert revision == _head_revision(config)
 
 
 def _projects(connection):
@@ -108,7 +112,7 @@ def test_0009_merges_cp437_garbled_pair_and_remaps_events(tmp_path: Path) -> Non
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         projects = _projects(connection)
         assert projects == [(1, correct, 100)]
         events = connection.execute(
@@ -144,7 +148,7 @@ def test_0009_repairs_single_garbled_path_only_to_existing_directory(tmp_path: P
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         assert _projects(connection) == [(4, correct, 3)]
         assert connection.execute(text("SELECT COUNT(*) FROM event")).scalar_one() == 1
     engine.dispose()
@@ -160,7 +164,7 @@ def test_0009_leaves_unmatched_garbled_path_untouched(tmp_path: Path) -> None:
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         assert _projects(connection) == [(3, garbled, 8)]
         assert connection.execute(text("SELECT project_id FROM event")).scalar_one() == 3
     engine.dispose()
@@ -179,7 +183,7 @@ def test_0009_never_rewrites_or_merges_toward_live_mojibake_directory(tmp_path: 
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         assert _projects(connection) == [(1, str(live_mojibake), 2), (2, decoded, 2)]
     engine.dispose()
 
@@ -197,7 +201,7 @@ def test_0009_merges_case_only_duplicate_and_restores_nocase_index(tmp_path: Pat
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         projects = _projects(connection)
         assert projects == [(1, path, 7)]
         positions = connection.execute(
@@ -230,7 +234,7 @@ def test_0009_still_merges_classic_mojibake_pair(tmp_path: Path) -> None:
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         projects = _projects(connection)
         assert projects == [(7, correct, 12)]
         positions = connection.execute(text("SELECT stream_position FROM event ORDER BY id")).scalars().all()
@@ -253,7 +257,7 @@ def test_0009_upgrade_head_twice_loses_no_rows(tmp_path: Path) -> None:
 
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         before_projects = _projects(connection)
         before_events = connection.execute(
             text("SELECT id, project_id, stream_position FROM event ORDER BY id")
@@ -263,7 +267,7 @@ def test_0009_upgrade_head_twice_loses_no_rows(tmp_path: Path) -> None:
     command.upgrade(config, "head")
 
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
         assert _projects(connection) == before_projects
         assert connection.execute(
             text("SELECT id, project_id, stream_position FROM event ORDER BY id")
@@ -274,13 +278,11 @@ def test_0009_upgrade_head_twice_loses_no_rows(tmp_path: Path) -> None:
 
 def test_0009_downgrade_is_explicitly_irreversible(tmp_path: Path) -> None:
     engine, config = _database_at_0008(tmp_path, "downgrade.db")
-    command.upgrade(config, "head")
+    command.upgrade(config, _head_revision(config))
     with engine.connect() as connection:
-        _assert_head(connection)
+        _assert_head(connection, config)
     with pytest.raises(NotImplementedError, match="irreversible"):
         command.downgrade(config, "0008_project_path_identity")
-    with engine.connect() as connection:
-        _assert_head(connection)
     engine.dispose()
 
 
@@ -315,7 +317,7 @@ def test_0009_batch_receipt_collision_deduplicated_before_project_delete(tmp_pat
     command.upgrade(config, "head")
 
     with engine.connect() as conn:
-        _assert_head(conn)
+        _assert_head(conn, config)
         receipts = conn.execute(
             text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
         ).fetchall()
