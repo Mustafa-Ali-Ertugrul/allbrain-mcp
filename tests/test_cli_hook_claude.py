@@ -398,3 +398,121 @@ def test_toolsearch_and_allbrain_calls_are_not_counted(tmp_path: Path) -> None:
     )
 
     assert _stop(tmp_path, db_file, project, transcript) == {}
+
+
+def _completed(task_id: str) -> dict[str, Any]:
+    return _tool_use(
+        "mcp__allbrain__save_event",
+        {"type": "task_completed", "payload": {"task_id": task_id, "summary": "done"}},
+    )
+
+
+def _seed_second_open_task(db_file: Path, project: Path) -> None:
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        context = make_context_from_repo(repo, project, agent="claude-code")
+        started = save_event_impl(
+            context,
+            type="task_started",
+            payload={"task_id": "proj:other", "goal": "proj: other goal"},
+            source="agent",
+        )
+        assert started.ok, started.error
+    finally:
+        repo.close()
+
+
+def test_stop_blocks_when_turn_completes_two_tasks_and_prompt_names_one(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [
+            _user_prompt("devam et, README işinden devam et"),
+            _completed("gamma:readme-geo-section"),
+            _completed("gamma:fix-geo-area"),
+        ],
+    )
+
+    data = _stop(tmp_path, db_file, project, transcript)
+
+    assert data["decision"] == "block"
+    assert "gamma:readme-geo-section" in data["reason"]
+    assert "gamma:fix-geo-area" in data["reason"]
+    assert "devam et, README işinden devam et" in data["reason"]
+
+
+def test_stop_allows_when_turn_completes_only_the_named_task(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_user_prompt("devam et, README işinden devam et"), _completed("gamma:readme-geo-section")],
+    )
+
+    assert _stop(tmp_path, db_file, project, transcript) == {}
+
+
+def test_stop_blocks_two_completed_tasks_for_generic_prompt(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_user_prompt("devam et"), _completed("gamma:readme-geo-section"), _completed("gamma:fix-geo-area")],
+    )
+
+    data = _stop(tmp_path, db_file, project, transcript)
+
+    assert data["decision"] == "block"
+    assert "gamma:fix-geo-area" in data["reason"]
+
+
+def test_scope_block_respects_stop_hook_active(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_user_prompt("devam et"), _completed("gamma:readme-geo-section"), _completed("gamma:fix-geo-area")],
+    )
+
+    assert _stop(tmp_path, db_file, project, transcript, active=True) == {}
+
+
+def test_scope_only_counts_tasks_of_the_current_turn(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [
+            _user_prompt("first"),
+            _completed("gamma:fix-geo-area"),
+            _user_prompt("devam et, README işinden devam et"),
+            _completed("gamma:readme-geo-section"),
+        ],
+    )
+
+    assert _stop(tmp_path, db_file, project, transcript) == {}
+
+
+def test_session_start_adds_multi_task_rule_only_with_two_or_more_open_tasks(tmp_path: Path) -> None:
+    db_file = tmp_path / "hooks.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    _seed_open_task(db_file, project)
+    payload = {"session_id": "s1", "cwd": str(project), "hook_event_name": "SessionStart", "source": "startup"}
+    args = ["hook", "session-start", "--claude", "--db-path", str(db_file)]
+
+    one = json.loads(runner.invoke(cli_main.app, args, input=json.dumps(payload)).stdout)
+    assert "continue only that one" not in one["hookSpecificOutput"]["additionalContext"]
+
+    _seed_second_open_task(db_file, project)
+    two = json.loads(runner.invoke(cli_main.app, args, input=json.dumps(payload)).stdout)
+    assert "continue only that one" in two["hookSpecificOutput"]["additionalContext"]
+    assert len(two["hookSpecificOutput"]["additionalContext"]) < 1500

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -1463,6 +1464,10 @@ _CLAUDE_RULES = (
     '- On "devam et" or "continue": call resume_project detail "slim" and continue the same task_id.\n'
     "- Investigation/diagnosis is work: task_updated with '| next:' before stopping unfinished."
 )
+_CLAUDE_MULTI_TASK_RULE = (
+    "If the user names one task, continue only that one; do not complete or change other open tasks unless asked."
+)
+_CLAUDE_SCOPE_PROMPT_CHARS = 120
 _CLAUDE_STOP_REASON = (
     "You changed files in this turn but recorded no AllBrain task. Record it now: save_event task_started if this "
     "was new work, then task_completed (summary, root_cause, solution, verification), or task_updated with "
@@ -1490,6 +1495,14 @@ def _is_user_prompt(entry: dict[str, Any]) -> bool:
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in content)
 
 
+def _prompt_text(entry: dict[str, Any]) -> str:
+    content = _transcript_content(entry)
+    if isinstance(content, str):
+        return content
+    parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    return "\n".join(part for part in parts if isinstance(part, str))
+
+
 def _assistant_tool_uses(entry: dict[str, Any]) -> list[dict[str, Any]]:
     content = _transcript_content(entry)
     if entry.get("type") != "assistant" or not isinstance(content, list):
@@ -1506,10 +1519,29 @@ def _is_task_record(block: dict[str, Any]) -> bool:
     )
 
 
-def _scan_transcript_turn(path: Path) -> tuple[bool, bool, int]:
-    """Return (file_changed, task_recorded, other_tool_calls) for the current turn of a Claude Code transcript."""
-    edited = recorded = False
-    other_calls = 0
+@dataclass
+class _TurnScan:
+    edited: bool = False
+    recorded: bool = False
+    other_calls: int = 0
+    prompt: str = ""  # the last plain-text user prompt of the turn
+    completed: list[str] = field(default_factory=list)  # task_ids this turn saved as task_completed
+
+
+def _completed_task_id(block: dict[str, Any]) -> str | None:
+    tool_input = block.get("input")
+    if block.get("name") != _ALLBRAIN_SAVE_TOOL or not isinstance(tool_input, dict):
+        return None
+    payload = tool_input.get("payload")
+    task_id = payload.get("task_id") if isinstance(payload, dict) else None
+    if tool_input.get("type") != "task_completed" or not isinstance(task_id, str) or not task_id:
+        return None
+    return task_id
+
+
+def _scan_transcript_turn(path: Path) -> _TurnScan:
+    """Scan the current turn of a Claude Code transcript (edits, task records, prompt, completed tasks)."""
+    scan = _TurnScan()
     with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
@@ -1519,16 +1551,22 @@ def _scan_transcript_turn(path: Path) -> tuple[bool, bool, int]:
             if not isinstance(entry, dict):
                 continue
             if _is_user_prompt(entry):
-                edited = recorded = False  # a new user prompt starts a new turn
-                other_calls = 0
+                if not entry.get("isMeta"):
+                    scan.prompt = _prompt_text(entry)
+                scan.edited = scan.recorded = False  # a new user prompt starts a new turn
+                scan.other_calls = 0
+                scan.completed = []
                 continue
             for block in _assistant_tool_uses(entry):
                 name = str(block.get("name") or "")
-                edited = edited or name in _CLAUDE_FILE_TOOLS
-                recorded = recorded or _is_task_record(block)
+                scan.edited = scan.edited or name in _CLAUDE_FILE_TOOLS
+                scan.recorded = scan.recorded or _is_task_record(block)
+                task_id = _completed_task_id(block)
+                if task_id is not None and task_id not in scan.completed:
+                    scan.completed.append(task_id)
                 if name not in _CLAUDE_FILE_TOOLS and not _is_uncounted_tool(name):
-                    other_calls += 1
-    return edited, recorded, other_calls
+                    scan.other_calls += 1
+    return scan
 
 
 def _is_uncounted_tool(name: str) -> bool:
@@ -1543,16 +1581,29 @@ def _stop_block_reason(payload: dict[str, Any]) -> str | None:
         transcript = payload.get("transcript_path")
         if not isinstance(transcript, str) or not transcript.strip():
             return None
-        edited, recorded, other_calls = _scan_transcript_turn(Path(transcript))
-        if recorded:
+        scan = _scan_transcript_turn(Path(transcript))
+        if not scan.recorded:
+            if scan.edited:
+                return _CLAUDE_STOP_REASON
+            if scan.other_calls >= _CLAUDE_INVESTIGATION_MIN_TOOLS:
+                return _CLAUDE_INVESTIGATION_REASON
             return None
-        if edited:
-            return _CLAUDE_STOP_REASON
-        if other_calls >= _CLAUDE_INVESTIGATION_MIN_TOOLS:
-            return _CLAUDE_INVESTIGATION_REASON
+        return _scope_stop_reason(scan)
     except (OSError, ValueError):
         return None
     return None
+
+
+def _scope_stop_reason(scan: _TurnScan) -> str | None:
+    """Block once when one turn completed two or more tasks: the user may have asked for only one."""
+    if len(scan.completed) < 2:
+        return None
+    prompt = " ".join(scan.prompt.split())[:_CLAUDE_SCOPE_PROMPT_CHARS] or "(no text)"
+    return (
+        f"You completed {', '.join(scan.completed)} in this turn. The user asked: '{prompt}'. "
+        "If the user did not ask for all of these, reopen the extra ones with task_updated "
+        "(goal '<repo>: <goal> | next: <step>') and say so in your reply; if they did, just stop."
+    )
 
 
 def _open_task_lines(context: BrainContext) -> tuple[list[str], int]:
@@ -1630,6 +1681,8 @@ def _claude_session_start(
         if total > len(lines):
             status += f"\n(+{total - len(lines)} more; call resume_project for the full list)"
     context = f"{status}\n{_CLAUDE_RULES}"
+    if total >= 2:
+        context += f"\n{_CLAUDE_MULTI_TASK_RULE}"
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
