@@ -335,7 +335,6 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
 
 
 _TASK_KNOWN_EVENT_TYPES = ("task_created", "task_started", "task_updated")
-_TASK_COMPLETION_STATE_TYPES = frozenset(("task_started", "task_updated", "task_completed"))
 _ORPHAN_TASK_OPEN_HINT_LIMIT = 3
 
 
@@ -379,34 +378,21 @@ def _orphan_task_warning(event_type: str, task_id: str, open_ids: list[str]) -> 
     return f"{base}, but call save_event with task_started first"
 
 
-def _is_completed_now(task: dict[str, Any]) -> bool:
-    """True when the latest of started/updated/completed for this task is task_completed.
-
-    The reducer does not reopen a task on task_updated, so its status stays
-    "completed" after a reopen. The per-task history keeps the event order.
-    """
-    history = task.get("history")
-    if not isinstance(history, list):
-        return task.get("status") == "completed"
-    latest = None
-    for entry in history:
-        event_type = entry.get("type") if isinstance(entry, dict) else None
-        if event_type in _TASK_COMPLETION_STATE_TYPES:
-            latest = event_type
-    return latest == "task_completed"
-
-
 def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, Any]) -> str | None:
-    """Warn when a task that is already completed gets task_completed again or task_updated (reopen)."""
+    """Warn when a completed task gets task_completed again, or task_updated (which does not reopen it).
+
+    The reducer changes status only on task_started/task_completed, so projection
+    status "completed" means the task has been completed and not restarted.
+    """
     tasks = task_view.get("tasks")
     task = tasks.get(task_id) if isinstance(tasks, dict) else None
-    if not isinstance(task, dict) or not _is_completed_now(task):
+    if not isinstance(task, dict) or task.get("status") != "completed":
         return None
     if event_type == "task_completed":
         return f"task_id {task_id!r} was already completed; this task_completed is a duplicate."
     base = (
-        f"task_id {task_id!r} was already completed; this task_updated reopens it. "
-        "If this is new work, start a new task_id with task_started instead."
+        f"task_id {task_id!r} was already completed; this task_updated was stored but the task stays completed "
+        "(resume_project will not list it as open). If this is new work, start a new task_id with task_started instead."
     )
     open_ids = canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
     if open_ids:
