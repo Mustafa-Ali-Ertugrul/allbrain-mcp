@@ -48,6 +48,17 @@ def max_payload_bytes() -> int:
     return _get_max_payload_bytes()
 
 
+def payload_utf8_size(value: Any) -> int:
+    """Size in UTF-8 bytes of the compact JSON dump of *value*.
+
+    Non-ASCII text (e.g. Turkish letters, emoji) is counted as its real UTF-8
+    bytes, not as ``\\uXXXX`` escapes, so the cap reflects the stored size.
+    """
+    import json
+
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def _coerce_iso_datetime(value: Any) -> Any:
     """Coerce ISO 8601 strings into ``datetime`` for strict-mode models.
 
@@ -310,12 +321,10 @@ class SaveEventInput(BaseInputModel):
         problems = _validate_payload_numbers(value)
         if problems:
             raise ValueError("payload cannot be stored faithfully: " + "; ".join(problems))
-        import json
-
-        raw = json.dumps(value)
+        size = payload_utf8_size(value)
         max_bytes = max_payload_bytes()
-        if len(raw) > max_bytes:
-            raise ValueError(f"payload exceeds maximum size of {max_bytes // 1000}KB (got {len(raw) // 1000}KB)")
+        if size > max_bytes:
+            raise ValueError(f"payload exceeds maximum size of {max_bytes // 1000}KB (got {size // 1000}KB)")
         return value
 
     @field_validator("type")
