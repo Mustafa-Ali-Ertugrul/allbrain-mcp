@@ -85,3 +85,56 @@ def test_task_completed_without_task_id_unchanged(ctx) -> None:
     data = _save(context, "task_completed", {"goal": "no id", "summary": "x"})
     assert "warnings" not in data
     assert len(repo.list_events(project_path=proj_path, types=["task_completed"])) == 1
+
+
+def test_task_updated_unknown_id_names_open_task(ctx) -> None:
+    context, repo, proj_path = ctx
+    _save(context, "task_started", {"task_id": "alpha:calc-add-bug", "goal": "alpha: calc add bug"})
+    data = _save(context, "task_updated", {"task_id": "alpha:fix-calc-add", "goal": "alpha: fix calc add | next: x"})
+
+    warnings = data.get("warnings")
+    assert isinstance(warnings, list) and len(warnings) == 1
+    assert "alpha:fix-calc-add" in warnings[0]
+    assert "Open tasks in this project: alpha:calc-add-bug." in warnings[0]
+    assert "reuse its task_id" in warnings[0]
+    assert len(repo.list_events(project_path=proj_path, types=["task_updated"])) == 1
+
+
+def test_task_updated_after_task_started_has_no_warning(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "p:started-task", "goal": "p: started"})
+    data = _save(context, "task_updated", {"task_id": "p:started-task", "goal": "p: started | next: y"})
+    assert "warnings" not in data
+
+
+def test_task_updated_after_task_completed_has_no_warning(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "p:done-task", "goal": "p: done"})
+    _save(context, "task_completed", {"task_id": "p:done-task", "goal": "p: done", "summary": "ok"})
+    data = _save(context, "task_updated", {"task_id": "p:done-task", "goal": "p: done | next: z"})
+    assert "warnings" not in data
+
+
+def test_task_updated_unknown_id_without_open_tasks_has_short_warning(ctx) -> None:
+    context, repo, proj_path = ctx
+    data = _save(context, "task_updated", {"task_id": "beta:orphan-update", "goal": "beta: orphan"})
+
+    warnings = data.get("warnings")
+    assert isinstance(warnings, list) and len(warnings) == 1
+    assert "beta:orphan-update" in warnings[0]
+    assert "Open tasks" not in warnings[0]
+    assert "call save_event with task_started first" in warnings[0]
+    assert len(repo.list_events(project_path=proj_path, types=["task_updated"])) == 1
+
+
+def test_task_completed_orphan_with_open_tasks_names_them(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "gamma:open-one", "goal": "gamma: open one"})
+    _save(context, "task_started", {"task_id": "gamma:open-two", "goal": "gamma: open two"})
+    data = _save(context, "task_completed", {"task_id": "gamma:ghost", "goal": "gamma: ghost", "summary": "x"})
+
+    warnings = data.get("warnings")
+    assert isinstance(warnings, list) and len(warnings) == 1
+    assert "gamma:ghost" in warnings[0]
+    assert "task_started first" not in warnings[0]
+    assert "Open tasks in this project: gamma:open-one, gamma:open-two." in warnings[0]

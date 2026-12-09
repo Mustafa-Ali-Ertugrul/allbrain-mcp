@@ -29,12 +29,14 @@ from allbrain.security.quarantine import (
 from allbrain.security.rate_limit import check_tool_rate
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
+from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.projections import canonical_open_task_ids
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_write_session
 from allbrain.storage.repository import event_to_read
@@ -333,33 +335,69 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
 
 
 _TASK_KNOWN_EVENT_TYPES = ("task_created", "task_started", "task_updated")
+_TASK_UPDATE_KNOWN_EVENT_TYPES = (*_TASK_KNOWN_EVENT_TYPES, "task_completed")
+_ORPHAN_TASK_OPEN_HINT_LIMIT = 3
 
 
-def _orphan_task_completed_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
-    """Warn when task_completed names a task that no earlier task event introduced.
+def _has_prior_task_event(context: BrainContext, task_id: str, types: tuple[str, ...]) -> bool:
+    """Return True when an event of ``types`` already names ``task_id`` in this project.
 
-    The event is still stored; the warning only tells the caller. The lookup is
-    a type-indexed ``list_events`` narrowed by a payload text match, then
+    A type-indexed ``list_events`` narrowed by a payload text match, then
     confirmed by exact ``task_id`` equality. A text match that exceeds the limit
     can only produce a spurious warning, never hide a real orphan.
     """
-    if data.type != "task_completed":
+    known = context.repository.list_events(
+        project_path=context.project_path,
+        types=types,
+        text_query=task_id,
+        limit=1000,
+    )
+    return any(event.payload.get("task_id") == task_id for event in known)
+
+
+def _open_task_hint_ids(context: BrainContext) -> list[str]:
+    """Return up to a few open task IDs, from the same projection resume_project reads."""
+    project = context.repository.get_project_by_path(context.project_path)
+    if project is None or project.id is None:
+        return []
+    task_view, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
+    return canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+
+
+def _orphan_task_warning(event_type: str, task_id: str, open_ids: list[str]) -> str:
+    """Build the warning text for a task event whose task_id no earlier event introduced."""
+    known = (
+        "task_created/task_started/task_updated"
+        if event_type == "task_completed"
+        else "task_created/task_started/task_updated/task_completed"
+    )
+    base = f"task_id {task_id!r} has no prior {known} event in this project; the {event_type} event was stored"
+    if open_ids:
+        return (
+            f"{base}. Open tasks in this project: {', '.join(open_ids)}. "
+            "If you are continuing one of them, reuse its task_id instead."
+        )
+    return f"{base}, but call save_event with task_started first"
+
+
+def _orphan_task_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
+    """Warn when task_updated/task_completed names a task that no earlier task event introduced.
+
+    The event is still stored; the warning only tells the caller, and names the
+    project's open tasks so a continuing agent can reuse their task_id.
+    """
+    if data.type == "task_completed":
+        known_types = _TASK_KNOWN_EVENT_TYPES
+    elif data.type == "task_updated":
+        known_types = _TASK_UPDATE_KNOWN_EVENT_TYPES
+    else:
         return []
     task_id = data.payload.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         return []
-    known = context.repository.list_events(
-        project_path=context.project_path,
-        types=_TASK_KNOWN_EVENT_TYPES,
-        text_query=task_id,
-        limit=1000,
-    )
-    if any(event.payload.get("task_id") == task_id for event in known):
+    if _has_prior_task_event(context, task_id, known_types):
         return []
-    return [
-        f"task_id {task_id!r} has no prior task_created/task_started/task_updated event in this project; "
-        "the task_completed event was stored, but call save_event with task_started first"
-    ]
+    return [_orphan_task_warning(data.type, task_id, _open_task_hint_ids(context))]
 
 
 @handle_tool_errors
@@ -401,7 +439,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
         KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
-    warnings = _orphan_task_completed_warnings(context, data)
+    warnings = _orphan_task_warnings(context, data)
 
     with open_write_session(context.repository.engine) as db:
         event = context.repository.append_event(
@@ -677,9 +715,9 @@ def _register_save_event(mcp, context: BrainContext) -> None:
             branch: Optional branch name (for git-based project tracking).
 
         Returns:
-            The created event as a JSON-serializable dict. A task_completed
-            for a task_id with no prior task_created/task_started/task_updated
-            is still stored, and the dict then carries a "warnings" list.
+            The created event as a JSON-serializable dict. A task_updated or
+            task_completed for a task_id with no prior task event is still
+            stored, and the dict then carries a "warnings" list.
         """
         result = save_event_impl(
             context,
