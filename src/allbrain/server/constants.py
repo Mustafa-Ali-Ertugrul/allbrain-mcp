@@ -9,7 +9,17 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 """Interval for session heartbeat checks."""
 
 STALE_AFTER_SECONDS = 600
-"""Session marked as stale if no heartbeat for this duration."""
+"""Session marked as stale if no heartbeat for this duration.
+
+600 s is 20 heartbeat intervals: long enough to ride out GC pauses, host
+sleep and slow disks, short enough that a hard-killed MCP server row is closed
+on the next server start in its project.
+"""
+
+CLAUDE_HOOK_STALE_AFTER_SECONDS = 1800
+"""Claude hook rows are heartbeated by every Claude hook call (Stop, PreToolUse,
+PostToolUse, SessionStart). A row with no hook call for this long belongs to a
+dead or idle-for-good session; 30 min leaves room for one long tool call."""
 
 SESSION_CLEANUP_INTERVAL_SECONDS = int(os.environ.get("ALLBRAIN_SESSION_CLEANUP_INTERVAL_SECONDS", "1800"))
 """How often the background cleanup loop runs (default 30 minutes).

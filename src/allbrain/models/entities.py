@@ -19,6 +19,10 @@ class Project(SQLModel, table=True):
     next_event_position: int = Field(default=1)
 
 
+CLAUDE_HOOK_CLIENT_NAME = "claude-code-hook"
+"""client_name of the short-lived session row written by `allbrain hook --claude`."""
+
+
 class Session(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)
