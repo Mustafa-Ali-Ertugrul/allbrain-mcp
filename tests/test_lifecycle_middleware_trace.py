@@ -7,6 +7,7 @@ conveys no authority.
 
 from __future__ import annotations
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -270,8 +271,11 @@ async def test_forced_trace_failure_records_sanitized_error_type_and_error(mcp_c
     secret_id = "sk-" + "a" * 40
 
     async with Client(server) as client:
-        result = await client.call_tool("get_event", {"event_id": secret_id}, meta={"run_id": "run-fail"})
-        assert result.data["ok"] is False
+        result = await client.call_tool(
+            "get_event", {"event_id": secret_id}, meta={"run_id": "run-fail"}, raise_on_error=False
+        )
+        assert result.is_error is True
+        assert json.loads(result.content[0].text)["ok"] is False
 
     outcomes = _outcomes_for(ctx, "get_event")
     assert len(outcomes) == 1
@@ -322,6 +326,7 @@ async def test_failure_records_ok_false_with_trace_labels(mcp_context) -> None:
             "save_event",
             {"type": "mystery", "payload": {}},
             meta={"run_id": "run-fail"},
+            raise_on_error=False,
         )
         assert result.data is not None or result.is_error
 

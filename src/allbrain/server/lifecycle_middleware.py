@@ -147,7 +147,7 @@ def _rate_limit_response(context: MiddlewareContext[Any], exc: BaseException) ->
         error_code="rate_limited",
     ).model_dump(mode="json")
     if isinstance(context.fastmcp_context, FastMCPContext):
-        return FastMCPToolResult(structured_content=payload)
+        return FastMCPToolResult(structured_content=payload, is_error=True)
     return payload
 
 
@@ -264,6 +264,8 @@ class AllBrainMiddleware(Middleware):
             tool_args=tool_args,
         )
         _post_call_maintenance(self.brain, session, tool_name=tool_name)
+        if not ok:
+            _flag_mcp_error(result)
         # Auto-snapshot is owned by write-tool paths (maybe_auto_snapshot after
         # append_event), not middleware — avoids double checks on every call.
         return result
@@ -469,6 +471,17 @@ def _call_request_meta(context: MiddlewareContext[Any]) -> Any:
         if request_context is not None:
             return request_context.meta
     return None
+
+
+def _flag_mcp_error(result: Any) -> None:
+    """Mark an ``ok=false`` tool result as MCP ``isError`` without touching its content.
+
+    The JSON envelope stays in ``content`` byte-for-byte; only the
+    ``CallToolResult.isError`` flag changes, so clients that check only
+    ``isError`` see the rejection.
+    """
+    if isinstance(result, FastMCPToolResult):
+        result.is_error = True
 
 
 def _result_outcome(result: Any) -> tuple[bool, str | None]:
