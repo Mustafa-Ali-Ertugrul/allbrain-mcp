@@ -107,12 +107,68 @@ def test_task_updated_after_task_started_has_no_warning(ctx) -> None:
     assert "warnings" not in data
 
 
-def test_task_updated_after_task_completed_has_no_warning(ctx) -> None:
+def test_task_updated_after_task_completed_warns_reopen(ctx) -> None:
     context, _repo, _proj = ctx
     _save(context, "task_started", {"task_id": "p:done-task", "goal": "p: done"})
     _save(context, "task_completed", {"task_id": "p:done-task", "goal": "p: done", "summary": "ok"})
     data = _save(context, "task_updated", {"task_id": "p:done-task", "goal": "p: done | next: z"})
+
+    warnings = data.get("warnings")
+    assert warnings == [
+        "task_id 'p:done-task' was already completed; this task_updated reopens it. "
+        "If this is new work, start a new task_id with task_started instead."
+    ]
+
+
+def test_reopen_warning_names_open_tasks(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "q:still-open", "goal": "q: still open"})
+    _save(context, "task_started", {"task_id": "q:finished", "goal": "q: finished"})
+    _save(context, "task_completed", {"task_id": "q:finished", "goal": "q: finished", "summary": "ok"})
+    data = _save(context, "task_updated", {"task_id": "q:finished", "goal": "q: finished | next: x"})
+
+    warnings = data.get("warnings")
+    assert isinstance(warnings, list) and len(warnings) == 1
+    assert "this task_updated reopens it" in warnings[0]
+    assert "Open tasks in this project: q:still-open. " in warnings[0]
+    assert "reuse its task_id instead" in warnings[0]
+
+
+def test_second_task_updated_after_reopen_has_no_warning(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "p:reopen-task", "goal": "p: reopen"})
+    _save(context, "task_completed", {"task_id": "p:reopen-task", "goal": "p: reopen", "summary": "ok"})
+    _save(context, "task_updated", {"task_id": "p:reopen-task", "goal": "p: reopen | next: a"})
+    data = _save(context, "task_updated", {"task_id": "p:reopen-task", "goal": "p: reopen | next: b"})
     assert "warnings" not in data
+
+
+def test_task_completed_twice_warns_duplicate(ctx) -> None:
+    context, repo, proj_path = ctx
+    _save(context, "task_started", {"task_id": "p:twice-task", "goal": "p: twice"})
+    _save(context, "task_completed", {"task_id": "p:twice-task", "goal": "p: twice", "summary": "ok"})
+    data = _save(context, "task_completed", {"task_id": "p:twice-task", "goal": "p: twice", "summary": "again"})
+
+    assert data.get("warnings") == ["task_id 'p:twice-task' was already completed; this task_completed is a duplicate."]
+    assert len(repo.list_events(project_path=proj_path, types=["task_completed"])) == 2
+
+
+def test_task_completed_after_reopen_has_no_warning(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "p:cycle-task", "goal": "p: cycle"})
+    _save(context, "task_completed", {"task_id": "p:cycle-task", "goal": "p: cycle", "summary": "ok"})
+    _save(context, "task_started", {"task_id": "p:cycle-task", "goal": "p: cycle"})
+    data = _save(context, "task_completed", {"task_id": "p:cycle-task", "goal": "p: cycle", "summary": "again"})
+    assert "warnings" not in data
+
+
+def test_started_updated_completed_has_no_warnings(ctx) -> None:
+    context, _repo, _proj = ctx
+    _save(context, "task_started", {"task_id": "p:normal-task", "goal": "p: normal"})
+    update = _save(context, "task_updated", {"task_id": "p:normal-task", "goal": "p: normal | next: x"})
+    done = _save(context, "task_completed", {"task_id": "p:normal-task", "goal": "p: normal", "summary": "ok"})
+    assert "warnings" not in update
+    assert "warnings" not in done
 
 
 def test_task_updated_unknown_id_without_open_tasks_has_short_warning(ctx) -> None:
