@@ -335,7 +335,6 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
 
 
 _TASK_KNOWN_EVENT_TYPES = ("task_created", "task_started", "task_updated")
-_TASK_UPDATE_KNOWN_EVENT_TYPES = (*_TASK_KNOWN_EVENT_TYPES, "task_completed")
 _ORPHAN_TASK_OPEN_HINT_LIMIT = 3
 
 
@@ -355,49 +354,76 @@ def _has_prior_task_event(context: BrainContext, task_id: str, types: tuple[str,
     return any(event.payload.get("task_id") == task_id for event in known)
 
 
-def _open_task_hint_ids(context: BrainContext) -> list[str]:
-    """Return up to a few open task IDs, from the same projection resume_project reads."""
+def _load_task_view(context: BrainContext) -> dict[str, Any]:
+    """Return the task projection resume_project reads, or {} when the project is unknown."""
     project = context.repository.get_project_by_path(context.project_path)
     if project is None or project.id is None:
-        return []
+        return {}
     task_view, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
-    return canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+    return task_view
+
+
+def _open_task_hint(open_ids: list[str]) -> str:
+    return f"Open tasks in this project: {', '.join(open_ids)}. " if open_ids else ""
 
 
 def _orphan_task_warning(event_type: str, task_id: str, open_ids: list[str]) -> str:
     """Build the warning text for a task event whose task_id no earlier event introduced."""
-    known = (
-        "task_created/task_started/task_updated"
-        if event_type == "task_completed"
-        else "task_created/task_started/task_updated/task_completed"
+    base = (
+        f"task_id {task_id!r} has no prior task_created/task_started/task_updated event in this project; "
+        f"the {event_type} event was stored"
     )
-    base = f"task_id {task_id!r} has no prior {known} event in this project; the {event_type} event was stored"
     if open_ids:
-        return (
-            f"{base}. Open tasks in this project: {', '.join(open_ids)}. "
-            "If you are continuing one of them, reuse its task_id instead."
-        )
+        return f"{base}. {_open_task_hint(open_ids)}If you are continuing one of them, reuse its task_id instead."
     return f"{base}, but call save_event with task_started first"
 
 
-def _orphan_task_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
-    """Warn when task_updated/task_completed names a task that no earlier task event introduced.
+def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, Any]) -> str | None:
+    """Warn when a completed task gets task_completed again, or task_updated (which does not reopen it).
 
-    The event is still stored; the warning only tells the caller, and names the
-    project's open tasks so a continuing agent can reuse their task_id.
+    The reducer changes status only on task_started/task_completed, so projection
+    status "completed" means the task has been completed and not restarted.
     """
-    if data.type == "task_completed":
-        known_types = _TASK_KNOWN_EVENT_TYPES
-    elif data.type == "task_updated":
-        known_types = _TASK_UPDATE_KNOWN_EVENT_TYPES
-    else:
+    tasks = task_view.get("tasks")
+    task = tasks.get(task_id) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict) or task.get("status") != "completed":
+        return None
+    if event_type == "task_completed":
+        return f"task_id {task_id!r} was already completed; this task_completed is a duplicate."
+    base = (
+        f"task_id {task_id!r} was already completed; this task_updated was stored but the task stays completed "
+        "(resume_project will not list it as open). If this is new work, start a new task_id with task_started instead."
+    )
+    open_ids = canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+    if open_ids:
+        return f"{base} {_open_task_hint(open_ids)}If you are continuing one of them, reuse its task_id instead."
+    return base
+
+
+def _task_event_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
+    """Warn on task_updated/task_completed whose task_id is already completed or was never introduced.
+
+    The event is still stored; the warning only tells the caller. A task with a
+    prior task_completed is never an orphan, so the two checks are exclusive.
+    The projection is loaded only when such a prior completion exists.
+    """
+    if data.type not in ("task_completed", "task_updated"):
         return []
     task_id = data.payload.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         return []
-    if _has_prior_task_event(context, task_id, known_types):
+    if _has_prior_task_event(context, task_id, ("task_completed",)):
+        task_view = _load_task_view(context)
+        warning = _completed_task_warning(data.type, task_id, task_view)
+        return [warning] if warning else []
+    if _has_prior_task_event(context, task_id, _TASK_KNOWN_EVENT_TYPES):
         return []
     return [_orphan_task_warning(data.type, task_id, _open_task_hint_ids(context))]
+
+
+def _open_task_hint_ids(context: BrainContext) -> list[str]:
+    """Return up to a few open task IDs, from the same projection resume_project reads."""
+    return canonical_open_task_ids(_load_task_view(context))[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
 
 
 @handle_tool_errors
@@ -439,7 +465,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
         KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
-    warnings = _orphan_task_warnings(context, data)
+    warnings = _task_event_warnings(context, data)
 
     with open_write_session(context.repository.engine) as db:
         event = context.repository.append_event(
