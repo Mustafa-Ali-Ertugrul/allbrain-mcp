@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -1573,10 +1574,47 @@ def _open_task_lines(context: BrainContext) -> tuple[list[str], int]:
     return lines, len(items)
 
 
+def _touch_claude_hook_session(
+    repo: BrainRepository, project_path: str | Path, agent: str, claude_sid: str | None
+) -> None:
+    """Refresh this Claude session's hook-row heartbeat so a live session is never reconciled as dead."""
+    if not claude_sid:
+        return
+    sess = _find_claude_hook_session(repo, project_path, agent, claude_sid)
+    if sess is not None and sess.id is not None:
+        repo.touch_session(sess.id)
+
+
+def _reconcile_project_sessions(repo: BrainRepository, project_path: Path, agent: str) -> None:
+    """Close this project's expired sessions (MCP and hook rows); a failure must not break the hook."""
+    from allbrain.server.lifecycle_session import reconcile_stale_sessions as _reconcile_project
+
+    with suppress(Exception):  # hooks must never crash the user's session
+        _reconcile_project(BrainContext(repository=repo, project_path=str(project_path), agent_name=agent))
+
+
+def _heartbeat_claude_hook(
+    project: Path, agent: str, claude_sid: str | None, db_path: Path | None, database_url: str | None
+) -> None:
+    """Stop-hook heartbeat: open the DB, refresh the row, close the connection; errors are ignored."""
+    engine = None
+    try:
+        engine = resolve_engine(db_path=db_path, database_url=database_url)
+        init_db(engine)
+        repo = BrainRepository(engine, owns_engine=False)
+        _touch_claude_hook_session(repo, canonicalize_project_path(project), agent, claude_sid)
+    except Exception:  # a heartbeat failure must not affect the Stop decision
+        pass
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 def _claude_session_start(
     repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None
 ) -> dict[str, Any]:
     session = _get_or_create_claude_hook_session(repo, project_path, agent, claude_sid)
+    _reconcile_project_sessions(repo, project_path, agent)
     context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
     try:
         lines, total = _open_task_lines(context)
@@ -1743,23 +1781,26 @@ def _run_claude_hook(
 ) -> None:
     """Claude Code command hook: JSON on stdout, always exit 0; any failure allows the stop."""
     response: dict[str, Any] = {}
-    if event == "stop":  # decision only: no database access
+    claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
+    if event == "stop":  # decision first; the heartbeat refresh after it is best-effort and cannot change it
         try:
             response = _claude_stop(payload)
         except Exception:  # hooks must never crash the user's session
             response = {}
+        _heartbeat_claude_hook(project, agent, claude_sid, db_path, database_url)
         typer.echo(json.dumps(response))
         return
     if event in {"pre-edit", "post-tool"} and (payload.get("tool_name") not in _CLAUDE_FILE_TOOLS or not target_file):
         typer.echo("{}")  # only edit tools on a file are coordinated; no database access
         return
-    claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     engine = None
     try:
         project_path = canonicalize_project_path(project)
         engine = resolve_engine(db_path=db_path, database_url=database_url)
         init_db(engine)
         repo = BrainRepository(engine, owns_engine=False)
+        if event != "session-end":
+            _touch_claude_hook_session(repo, project_path, agent, claude_sid)
         if event == "session-start":
             response = _claude_session_start(repo, project_path, agent, claude_sid)
         elif event == "pre-edit":

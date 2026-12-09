@@ -132,8 +132,13 @@ class BrainRepository:
         *,
         project_path: str | Path | None,
         stale_before: datetime,
+        hook_stale_before: datetime | None = None,
     ) -> list[Session]:
-        return self.sessions.reconcile_stale_sessions(project_path=project_path, stale_before=stale_before)
+        return self.sessions.reconcile_stale_sessions(
+            project_path=project_path,
+            stale_before=stale_before,
+            hook_stale_before=hook_stale_before,
+        )
 
     def cleanup_empty_sessions(
         self,
