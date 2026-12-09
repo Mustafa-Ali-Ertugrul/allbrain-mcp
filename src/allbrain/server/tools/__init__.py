@@ -110,6 +110,38 @@ RESEARCH_TOOL_NAMES = REASONING_TOOL_NAMES | {
 }
 
 
+# Module that defines each core tool. The core profile imports only these
+# modules. A core tool missing from this map is not registered, and the
+# "profile is incomplete" check in register_all_tools fails startup.
+CORE_TOOL_MODULES: dict[str, str] = {
+    "save_event": "events",
+    "list_events": "events",
+    "retrieve_memory": "memory",
+    "git_info": "git",
+    "create_task": "tasks",
+    "get_task_graph": "tasks",
+    "orchestrate_project": "orchestrator",
+    "run_decision_pipeline": "orchestrator",
+    "create_snapshot": "snapshots",
+    "resume_project": "snapshots",
+    "get_context_pack": "context_pack",
+}
+
+
+def _tool_modules(tool_profile: ToolProfile) -> list[str]:
+    """Return the domain module names to import for a profile."""
+    names = [
+        module_name
+        for _, module_name, _ in pkgutil.iter_modules(allbrain.server.tools.__path__)
+        # Skip private helpers and decorators which don't register tools
+        if not module_name.startswith("_") and module_name != "decorators"
+    ]
+    if tool_profile == "core":
+        wanted = set(CORE_TOOL_MODULES.values())
+        return [name for name in names if name in wanted]
+    return names
+
+
 def _allowed_for_profile(profile: ToolProfile) -> frozenset[str] | None:
     mapping: dict[ToolProfile, frozenset[str]] = {
         "minimal": MINIMAL_TOOL_NAMES,
@@ -158,11 +190,8 @@ def register_all_tools(mcp: Any, context: Any, *, tool_profile: ToolProfile = "f
         allowed = _allowed_for_profile(tool_profile)
     registrar = _ProfiledToolRegistrar(mcp, allowed=allowed)
 
-    # Dynamically scan, import, and register all modules in the package
-    for _, module_name, _ in pkgutil.iter_modules(allbrain.server.tools.__path__):
-        # Skip private helpers and decorators which don't register tools
-        if module_name.startswith("_") or module_name == "decorators":
-            continue
+    # Import and register the domain modules for this profile
+    for module_name in _tool_modules(tool_profile):
         try:
             domain = importlib.import_module(f"allbrain.server.tools.{module_name}")
             if hasattr(domain, "register_tools"):
