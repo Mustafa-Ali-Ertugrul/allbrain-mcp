@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
 
 ### Changed
+- **Tool errors set `isError`:** tool results with `ok: false` now carry MCP `isError=true`; the JSON body is unchanged. fastmcp Python clients that call with the default `raise_on_error=True` now raise `ToolError` for these results. The bundled `allbrain-sdk` passes `raise_on_error=False` and still raises `AllBrainToolError`.
+- **Payload cap counts UTF-8 bytes:** the `save_event` payload size limit is measured on the compact UTF-8 JSON, so non-ASCII text (Turkish letters, emoji) counts at its real size instead of as `\uXXXX` escapes. The default, environment override, and clamp values are unchanged.
 - `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.
 - README documents the recall workflow (`get_context_pack` → targeted `retrieve_memory`), the outcome fields to record at task completion, and the `outcome_hints` response.
 
