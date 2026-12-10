@@ -1,4 +1,4 @@
-"""save_event warns when task_completed targets a task that was never started.
+"""save_event warns on task_completed/task_updated targeting a completed or never-started task.
 
 The event is still stored (no rejection: losing the record is worse), but the
 caller must be told via ``data["warnings"]``.
@@ -107,7 +107,7 @@ def test_task_updated_after_task_started_has_no_warning(ctx) -> None:
     assert "warnings" not in data
 
 
-def test_task_updated_after_task_completed_warns_stays_completed(ctx) -> None:
+def test_task_updated_after_task_completed_warns_reopens(ctx) -> None:
     context, _repo, _proj = ctx
     _save(context, "task_started", {"task_id": "p:done-task", "goal": "p: done"})
     _save(context, "task_completed", {"task_id": "p:done-task", "goal": "p: done", "summary": "ok"})
@@ -115,8 +115,8 @@ def test_task_updated_after_task_completed_warns_stays_completed(ctx) -> None:
 
     warnings = data.get("warnings")
     assert warnings == [
-        "task_id 'p:done-task' was already completed; this task_updated was stored but the task stays completed "
-        "(resume_project will not list it as open). If this is new work, start a new task_id with task_started instead."
+        "task_id 'p:done-task' was already completed; this task_updated reopens it. "
+        "If this is new work, start a new task_id with task_started instead."
     ]
 
 
@@ -129,29 +129,28 @@ def test_reopen_warning_names_open_tasks(ctx) -> None:
 
     warnings = data.get("warnings")
     assert isinstance(warnings, list) and len(warnings) == 1
-    assert "this task_updated was stored but the task stays completed" in warnings[0]
+    assert "this task_updated reopens it." in warnings[0]
     assert "Open tasks in this project: q:still-open. " in warnings[0]
     assert "reuse its task_id instead" in warnings[0]
 
 
-def test_second_task_updated_on_completed_task_also_warns(ctx) -> None:
+def test_second_task_updated_after_reopen_has_no_warning(ctx) -> None:
     context, _repo, _proj = ctx
     _save(context, "task_started", {"task_id": "p:reopen-task", "goal": "p: reopen"})
     _save(context, "task_completed", {"task_id": "p:reopen-task", "goal": "p: reopen", "summary": "ok"})
-    _save(context, "task_updated", {"task_id": "p:reopen-task", "goal": "p: reopen | next: a"})
+    first = _save(context, "task_updated", {"task_id": "p:reopen-task", "goal": "p: reopen | next: a"})
+    assert "reopens it" in first["warnings"][0]
     data = _save(context, "task_updated", {"task_id": "p:reopen-task", "goal": "p: reopen | next: b"})
-    warnings = data.get("warnings")
-    assert isinstance(warnings, list) and len(warnings) == 1
-    assert "stays completed" in warnings[0]
+    assert "warnings" not in data
 
 
-def test_task_completed_after_task_updated_on_completed_task_is_duplicate(ctx) -> None:
+def test_task_completed_after_update_reopen_is_not_duplicate(ctx) -> None:
     context, _repo, _proj = ctx
     _save(context, "task_started", {"task_id": "p:stays-done", "goal": "p: stays done"})
     _save(context, "task_completed", {"task_id": "p:stays-done", "goal": "p: stays done", "summary": "ok"})
     _save(context, "task_updated", {"task_id": "p:stays-done", "goal": "p: stays done | next: a"})
     data = _save(context, "task_completed", {"task_id": "p:stays-done", "goal": "p: stays done", "summary": "x"})
-    assert data.get("warnings") == ["task_id 'p:stays-done' was already completed; this task_completed is a duplicate."]
+    assert "warnings" not in data
 
 
 def test_task_completed_twice_warns_duplicate(ctx) -> None:
