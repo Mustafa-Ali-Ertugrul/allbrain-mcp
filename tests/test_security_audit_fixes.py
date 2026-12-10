@@ -374,16 +374,18 @@ async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
 
         first_dash = await client.call_tool("get_observability_dashboard", {"limit": 10})
         assert first_dash.data["ok"] is True
-        second_dash = await client.call_tool("get_observability_dashboard", {"limit": 10})
-        assert second_dash.data["ok"] is False
-        assert second_dash.data["error_code"] == "rate_limited"
+        second_dash = await client.call_tool("get_observability_dashboard", {"limit": 10}, raise_on_error=False)
+        assert second_dash.is_error is True
+        assert second_dash.structured_content["ok"] is False
+        assert second_dash.structured_content["error_code"] == "rate_limited"
 
         rate_limit.reset_rate_limits()
         first_task = await client.call_tool("create_task", {"goal": "one per sec allowed"})
         assert first_task.data["ok"] is True, "self-checked tool should not be double-counted"
-        second_task = await client.call_tool("create_task", {"goal": "second exceeds 1/sec"})
-        assert second_task.data["ok"] is False
-        assert second_task.data["error_code"] == "rate_limited"
+        second_task = await client.call_tool("create_task", {"goal": "second exceeds 1/sec"}, raise_on_error=False)
+        assert second_task.is_error is True
+        assert second_task.structured_content["ok"] is False
+        assert second_task.structured_content["error_code"] == "rate_limited"
     rate_limit.reset_rate_limits()
 
 
