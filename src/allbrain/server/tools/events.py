@@ -379,10 +379,11 @@ def _orphan_task_warning(event_type: str, task_id: str, open_ids: list[str]) -> 
 
 
 def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, Any]) -> str | None:
-    """Warn when a completed task gets task_completed again, or task_updated (which does not reopen it).
+    """Warn when a completed task gets task_completed again, or task_updated (which reopens it).
 
-    The reducer changes status only on task_started/task_completed, so projection
-    status "completed" means the task has been completed and not restarted.
+    Projection status "completed" is read before the new event is stored, so the
+    warning fires only on the update that reopens the task; later updates see
+    the reopened status and get no warning.
     """
     tasks = task_view.get("tasks")
     task = tasks.get(task_id) if isinstance(tasks, dict) else None
@@ -391,8 +392,8 @@ def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, 
     if event_type == "task_completed":
         return f"task_id {task_id!r} was already completed; this task_completed is a duplicate."
     base = (
-        f"task_id {task_id!r} was already completed; this task_updated was stored but the task stays completed "
-        "(resume_project will not list it as open). If this is new work, start a new task_id with task_started instead."
+        f"task_id {task_id!r} was already completed; this task_updated reopens it. "
+        "If this is new work, start a new task_id with task_started instead."
     )
     open_ids = canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
     if open_ids:
