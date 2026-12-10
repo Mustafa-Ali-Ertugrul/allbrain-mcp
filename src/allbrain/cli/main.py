@@ -1610,25 +1610,24 @@ def _is_uncounted_tool(name: str) -> bool:
     return name in _CLAUDE_UNCOUNTED_TOOLS or name.startswith(_CLAUDE_UNCOUNTED_PREFIX)
 
 
-def _stop_block_reason(payload: dict[str, Any]) -> str | None:
-    """Return a reason to keep the model going, or None to allow the stop. Never raises."""
-    try:
-        if payload.get("stop_hook_active") is True:
-            return None
-        transcript = payload.get("transcript_path")
-        if not isinstance(transcript, str) or not transcript.strip():
-            return None
-        scan = _scan_transcript_turn(Path(transcript))
-        if not scan.recorded:
-            if scan.edited:
-                return _CLAUDE_STOP_REASON
-            if scan.other_calls >= _CLAUDE_INVESTIGATION_MIN_TOOLS:
-                return _CLAUDE_INVESTIGATION_REASON
-            return None
-        return _scope_stop_reason(scan)
-    except (OSError, ValueError):
-        return None
-    return None
+def _turn_block_reasons(scan: _TurnScan) -> list[str]:
+    """Edit, no-edit and scope reasons for one scanned turn. Edit and no-edit are mutually exclusive."""
+    reasons: list[str] = []
+    if not scan.recorded and scan.edited:
+        reasons.append(_CLAUDE_STOP_REASON)
+    elif not scan.recorded and scan.other_calls >= _CLAUDE_INVESTIGATION_MIN_TOOLS:
+        reasons.append(_CLAUDE_INVESTIGATION_REASON)
+    scope = _scope_stop_reason(scan)  # only ever set when the turn recorded a task_completed
+    if scope is not None:
+        reasons.append(scope)
+    return reasons
+
+
+def _join_stop_reasons(reasons: list[str]) -> str:
+    """One block reason: a single reason unchanged, several numbered and separated by a blank line."""
+    if len(reasons) == 1:
+        return reasons[0]
+    return "\n\n".join(f"{number}) {reason}" for number, reason in enumerate(reasons, start=1))
 
 
 def _scope_stop_reason(scan: _TurnScan) -> str | None:
@@ -1726,11 +1725,13 @@ def _claude_session_start(
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
-def _claude_stop(payload: dict[str, Any]) -> dict[str, Any]:
+def _claude_stop(
+    payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
+) -> dict[str, Any]:
     """Stop hook: decision only. It never closes sessions; Stop fires after every turn, not at session end."""
-    reason = _stop_block_reason(payload)
-    if reason is not None:
-        return {"decision": "block", "reason": reason}
+    reasons = _stop_reasons(payload, project, db_path, database_url)
+    if reasons:
+        return {"decision": "block", "reason": _join_stop_reasons(reasons)}
     return {}
 
 
@@ -1919,25 +1920,19 @@ def _stale_read_files(repo: BrainRepository, project_path: Path, claude_sid: str
 
 
 def _stale_read_stop_reason(
-    payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
+    scan: _TurnScan, payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
 ) -> str | None:
     """Stop check: block once when a file read this turn changed in another session after the read. Never raises."""
-    if payload.get("stop_hook_active") is True:
-        return None
-    transcript = payload.get("transcript_path")
-    if not isinstance(transcript, str) or not transcript.strip():
+    if not scan.reads:  # no DB access unless the turn read a file
         return None
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     engine = None
     try:
-        scan = _scan_transcript_turn(Path(transcript))
-        if not scan.reads:
-            return None
         engine = resolve_engine(db_path=db_path, database_url=database_url)
         init_db(engine)
         repo = BrainRepository(engine, owns_engine=False)
         files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan)
-    except Exception:  # a DB or transcript problem must allow the stop
+    except Exception:  # a DB problem must not suppress the other Stop checks
         return None
     finally:
         if engine is not None:
@@ -1945,6 +1940,24 @@ def _stale_read_stop_reason(
     if not files:
         return None
     return _CLAUDE_STALE_READ_REASON.format(files=", ".join(json.dumps(path) for path in files))
+
+
+def _stop_reasons(payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None) -> list[str]:
+    """Every Stop reason that applies to this turn, in order: edit/no-edit/scope, then stale read. Never raises."""
+    if payload.get("stop_hook_active") is True:
+        return []
+    transcript = payload.get("transcript_path")
+    if not isinstance(transcript, str) or not transcript.strip():
+        return []
+    try:
+        scan = _scan_transcript_turn(Path(transcript))
+    except (OSError, ValueError):
+        return []
+    reasons = _turn_block_reasons(scan)
+    stale = _stale_read_stop_reason(scan, payload, project, db_path, database_url)
+    if stale is not None:
+        reasons.append(stale)
+    return reasons
 
 
 def _run_claude_hook(
@@ -1961,11 +1974,7 @@ def _run_claude_hook(
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     if event == "stop":  # decision first; the heartbeat refresh after it is best-effort and cannot change it
         try:
-            response = _claude_stop(payload)
-            if not response:
-                reason = _stale_read_stop_reason(payload, project, db_path, database_url)
-                if reason is not None:
-                    response = {"decision": "block", "reason": reason}
+            response = _claude_stop(payload, project, db_path, database_url)
         except Exception:  # hooks must never crash the user's session
             response = {}
         _heartbeat_claude_hook(project, agent, claude_sid, db_path, database_url)

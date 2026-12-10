@@ -243,3 +243,99 @@ def test_scope_block_kept_when_prompt_names_only_one_completed_task(tmp_path: Pa
 
     assert data["decision"] == "block"
     assert "epsilon:does-not-exist" in data["reason"]
+
+
+def _stale_text(files: str = '"parser.py"') -> str:
+    return cli_main._CLAUDE_STALE_READ_REASON.format(files=files)
+
+
+def _record_other_change(db_file: Path, project: Path, file_path: str = "parser.py") -> None:
+    _start_session(db_file, project, "claude-editor")
+    _record_change(
+        db_file, project, _hook_session_id(db_file, project, "claude-editor"), file_path, _T0 + timedelta(seconds=5)
+    )
+
+
+def test_stop_combines_edit_without_record_and_stale_read(tmp_path: Path) -> None:
+    db_file, project = _setup(tmp_path)
+    _record_other_change(db_file, project)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_prompt(), _read(_T0, "parser.py"), _edit(_T0 + timedelta(seconds=20))],
+    )
+
+    data = _stop(db_file, project, transcript)
+
+    assert data["decision"] == "block"
+    assert data["reason"] == f"1) {cli_main._CLAUDE_STOP_REASON}\n\n2) {_stale_text()}"
+
+
+def test_stop_stale_read_alone_is_the_only_reason(tmp_path: Path) -> None:
+    db_file, project = _setup(tmp_path)
+    _record_other_change(db_file, project)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_prompt(), _read(_T0, "parser.py"), _completed(_T0 + timedelta(seconds=30))],
+    )
+
+    data = _stop(db_file, project, transcript)
+
+    assert data == {"decision": "block", "reason": _stale_text()}
+
+
+def test_stop_edit_alone_is_the_only_reason(tmp_path: Path) -> None:
+    db_file, project = _setup(tmp_path)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_prompt(), _read(_T0, "parser.py"), _edit(_T0 + timedelta(seconds=20))],
+    )
+
+    data = _stop(db_file, project, transcript)
+
+    assert data == {"decision": "block", "reason": cli_main._CLAUDE_STOP_REASON}
+
+
+def test_stop_combines_scope_and_stale_read(tmp_path: Path) -> None:
+    db_file, project = _setup(tmp_path)
+    _record_other_change(db_file, project)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [
+            _prompt("fix it"),
+            _read(_T0, "parser.py"),
+            _completed(_T0 + timedelta(seconds=20), "alpha:one"),
+            _completed(_T0 + timedelta(seconds=30), "beta:two"),
+        ],
+    )
+
+    data = _stop(db_file, project, transcript)
+
+    assert data["decision"] == "block"
+    assert data["reason"].startswith("1) You completed alpha:one, beta:two in this turn.")
+    assert data["reason"].endswith(f"\n\n2) {_stale_text()}")
+
+
+def test_stop_active_allows_combined_edit_and_stale_read(tmp_path: Path) -> None:
+    db_file, project = _setup(tmp_path)
+    _record_other_change(db_file, project)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_prompt(), _read(_T0, "parser.py"), _edit(_T0 + timedelta(seconds=20))],
+    )
+
+    assert _stop(db_file, project, transcript, active=True) == {}
+
+
+def test_stop_edit_kept_when_stale_read_db_fails(tmp_path: Path, monkeypatch: Any) -> None:
+    db_file, project = _setup(tmp_path)
+    transcript = _write_transcript(
+        tmp_path / "t.jsonl",
+        [_prompt(), _read(_T0, "parser.py"), _edit(_T0 + timedelta(seconds=20))],
+    )
+
+    def broken_engine(**_kwargs: Any) -> None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(cli_main, "resolve_engine", broken_engine)
+
+    assert _stop(db_file, project, transcript) == {"decision": "block", "reason": cli_main._CLAUDE_STOP_REASON}
