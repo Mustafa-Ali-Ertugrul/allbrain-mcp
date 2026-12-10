@@ -1449,6 +1449,7 @@ def _hook_stop(repo: BrainRepository, project_path: str | Path, agent: str) -> d
 
 
 _CLAUDE_FILE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_CLAUDE_READ_TOOLS = frozenset({"Read", "NotebookRead"})
 _ALLBRAIN_SAVE_TOOL = "mcp__allbrain__save_event"
 _TASK_EVENT_TYPES = frozenset({"task_started", "task_updated", "task_completed"})
 _CLAUDE_TASK_CAP = 10
@@ -1526,6 +1527,30 @@ class _TurnScan:
     other_calls: int = 0
     prompt: str = ""  # the last plain-text user prompt of the turn
     completed: list[str] = field(default_factory=list)  # task_ids this turn saved as task_completed
+    reads: list[tuple[str, datetime]] = field(default_factory=list)  # (file path, time) of each Read this turn
+    edits: list[tuple[str, datetime]] = field(default_factory=list)  # (file path, time) of each file edit this turn
+
+
+def _entry_time(entry: dict[str, Any]) -> datetime | None:
+    raw = entry.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _tool_file_path(block: dict[str, Any]) -> str | None:
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("file_path", "notebook_path"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
 
 def _completed_task_id(block: dict[str, Any]) -> str | None:
@@ -1556,17 +1581,29 @@ def _scan_transcript_turn(path: Path) -> _TurnScan:
                 scan.edited = scan.recorded = False  # a new user prompt starts a new turn
                 scan.other_calls = 0
                 scan.completed = []
+                scan.reads = []
+                scan.edits = []
                 continue
+            when = _entry_time(entry)
             for block in _assistant_tool_uses(entry):
-                name = str(block.get("name") or "")
-                scan.edited = scan.edited or name in _CLAUDE_FILE_TOOLS
-                scan.recorded = scan.recorded or _is_task_record(block)
-                task_id = _completed_task_id(block)
-                if task_id is not None and task_id not in scan.completed:
-                    scan.completed.append(task_id)
-                if name not in _CLAUDE_FILE_TOOLS and not _is_uncounted_tool(name):
-                    scan.other_calls += 1
+                _scan_tool_use(scan, block, when)
     return scan
+
+
+def _scan_tool_use(scan: _TurnScan, block: dict[str, Any], when: datetime | None) -> None:
+    name = str(block.get("name") or "")
+    scan.edited = scan.edited or name in _CLAUDE_FILE_TOOLS
+    scan.recorded = scan.recorded or _is_task_record(block)
+    task_id = _completed_task_id(block)
+    if task_id is not None and task_id not in scan.completed:
+        scan.completed.append(task_id)
+    if name not in _CLAUDE_FILE_TOOLS and not _is_uncounted_tool(name):
+        scan.other_calls += 1
+    file_path = _tool_file_path(block) if when is not None else None
+    if file_path is not None and when is not None and name in _CLAUDE_READ_TOOLS:
+        scan.reads.append((file_path, when))
+    elif file_path is not None and when is not None and name in _CLAUDE_FILE_TOOLS:
+        scan.edits.append((file_path, when))
 
 
 def _is_uncounted_tool(name: str) -> bool:
@@ -1598,6 +1635,9 @@ def _scope_stop_reason(scan: _TurnScan) -> str | None:
     """Block once when one turn completed two or more tasks: the user may have asked for only one."""
     if len(scan.completed) < 2:
         return None
+    named = scan.prompt.lower()
+    if all(task_id.lower() in named for task_id in scan.completed):
+        return None  # the user explicitly asked for every one of these tasks
     prompt = " ".join(scan.prompt.split())[:_CLAUDE_SCOPE_PROMPT_CHARS] or "(no text)"
     return (
         f"You completed {', '.join(scan.completed)} in this turn. The user asked: '{prompt}'. "
@@ -1823,6 +1863,90 @@ def _claude_pre_edit(
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": warning}}
 
 
+_CLAUDE_STALE_FILE_CAP = 5
+_CLAUDE_STALE_READ_REASON = (
+    "These files were changed by another agent session after you read them in this turn: {files}. "
+    "Re-read them and check that your work and your AllBrain task record still match the current contents; "
+    "if they do, just stop."
+)
+
+
+def _latest_by_path(project_path: Path, items: list[tuple[str, datetime]]) -> dict[str, datetime]:
+    """Latest timestamp per safe project-relative path."""
+    latest: dict[str, datetime] = {}
+    for raw, when in items:
+        path = _safe_warning_path(_project_relative_path(raw, project_path))
+        if path is not None:
+            latest[path] = max(when, latest.get(path, when))
+    return latest
+
+
+def _stale_read_files(repo: BrainRepository, project_path: Path, claude_sid: str | None, scan: _TurnScan) -> list[str]:
+    """Files this turn read and then changed by another Claude hook session (not by this one) before now."""
+    from allbrain.events import EventType
+
+    reads = _latest_by_path(project_path, scan.reads)
+    own_edits = _latest_by_path(project_path, scan.edits)
+    # A file this session edited after reading it is its own change, not a stale read.
+    watched = {path: when for path, when in reads.items() if path not in own_edits or own_edits[path] <= when}
+    if not watched:
+        return []
+    other_ids = {
+        sess.id
+        for sess in repo.list_sessions(project_path=project_path, limit=1000)
+        if sess.client_name == _CLAUDE_HOOK_CLIENT and sess.client_version != claude_sid
+    }
+    if not other_ids:
+        return []
+    now = _claude_now()
+    events = repo.list_events(
+        project_path=project_path,
+        type=EventType.FILE_MODIFIED.value,
+        since=min(watched.values()),
+        limit=500,
+    )
+    changed: set[str] = set()
+    for event in events:
+        if event.source != "hook" or event.session_id not in other_ids or not event.file_path:
+            continue
+        path = _safe_warning_path(event.file_path)
+        if path is None or path not in watched:
+            continue
+        created = event.created_at if event.created_at.tzinfo else event.created_at.replace(tzinfo=UTC)
+        if watched[path] < created <= now:
+            changed.add(path)
+    return sorted(changed)[:_CLAUDE_STALE_FILE_CAP]
+
+
+def _stale_read_stop_reason(
+    payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
+) -> str | None:
+    """Stop check: block once when a file read this turn changed in another session after the read. Never raises."""
+    if payload.get("stop_hook_active") is True:
+        return None
+    transcript = payload.get("transcript_path")
+    if not isinstance(transcript, str) or not transcript.strip():
+        return None
+    claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
+    engine = None
+    try:
+        scan = _scan_transcript_turn(Path(transcript))
+        if not scan.reads:
+            return None
+        engine = resolve_engine(db_path=db_path, database_url=database_url)
+        init_db(engine)
+        repo = BrainRepository(engine, owns_engine=False)
+        files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan)
+    except Exception:  # a DB or transcript problem must allow the stop
+        return None
+    finally:
+        if engine is not None:
+            engine.dispose()
+    if not files:
+        return None
+    return _CLAUDE_STALE_READ_REASON.format(files=", ".join(json.dumps(path) for path in files))
+
+
 def _run_claude_hook(
     event: str,
     project: Path,
@@ -1838,6 +1962,10 @@ def _run_claude_hook(
     if event == "stop":  # decision first; the heartbeat refresh after it is best-effort and cannot change it
         try:
             response = _claude_stop(payload)
+            if not response:
+                reason = _stale_read_stop_reason(payload, project, db_path, database_url)
+                if reason is not None:
+                    response = {"decision": "block", "reason": reason}
         except Exception:  # hooks must never crash the user's session
             response = {}
         _heartbeat_claude_hook(project, agent, claude_sid, db_path, database_url)
