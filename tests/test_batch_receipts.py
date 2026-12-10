@@ -688,9 +688,12 @@ async def test_keyed_batch_mcp_round_trip_idempotent(tmp_path: Path):
         assert second.data["ok"]
         assert [e["id"] for e in second.data["data"]["events"]] == ids
 
-        conflict = await client.call_tool("save_events", {"events": [item("other")], "batch_key": "mcp-key-1"})
-        assert not conflict.data["ok"]
-        assert conflict.data["error_code"] == "user_input_error"
+        conflict = await client.call_tool(
+            "save_events", {"events": [item("other")], "batch_key": "mcp-key-1"}, raise_on_error=False
+        )
+        assert conflict.is_error is True
+        assert not conflict.structured_content["ok"]
+        assert conflict.structured_content["error_code"] == "user_input_error"
 
     stored = context.repository.list_events(project_path=context.project_path, limit=100)
     assert len([e for e in stored if e.type == "task_started"]) == 2
@@ -704,9 +707,10 @@ async def test_keyed_batch_mcp_empty_key_rejected(tmp_path: Path):
 
     context = make_context(tmp_path)
     async with Client(create_mcp_server(context)) as client:
-        result = await client.call_tool("save_events", {"events": [item()], "batch_key": ""})
-    assert not result.data["ok"]
-    assert result.data["error_code"] == "validation_error"
+        result = await client.call_tool("save_events", {"events": [item()], "batch_key": ""}, raise_on_error=False)
+    assert result.is_error is True
+    assert not result.structured_content["ok"]
+    assert result.structured_content["error_code"] == "validation_error"
 
 
 def _keyed_batch_worker(db_path: str, project_path: str, key: str, result_queue, barrier=None) -> None:
