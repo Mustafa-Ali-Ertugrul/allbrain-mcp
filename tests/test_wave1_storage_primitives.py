@@ -578,6 +578,35 @@ def test_collab_path_locks_overlap_refresh_expiry_and_release(tmp_path: Path) ->
         repo.close()
 
 
+def _receipt_rows(repo: BrainRepository, message_id: str) -> list[dict[str, object]]:
+    with repo.engine.connect() as connection:
+        rows = (
+            connection.execute(
+                text(
+                    "SELECT id, project_id, message_id, agent_id, read_at, acked_at, created_at "
+                    "FROM agentmessagereceiptrecord WHERE message_id = :message_id ORDER BY agent_id"
+                ),
+                {"message_id": message_id},
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(row) for row in rows]
+
+
+def _shared_message_state(repo: BrainRepository, message_id: str) -> dict[str, object]:
+    with repo.engine.connect() as connection:
+        row = (
+            connection.execute(
+                text("SELECT read_at, acked_at FROM agentmessagerecord WHERE id = :message_id"),
+                {"message_id": message_id},
+            )
+            .mappings()
+            .one()
+        )
+    return dict(row)
+
+
 def test_collab_messages_inbox_and_approvals(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     project = tmp_path / "proj"
@@ -606,26 +635,36 @@ def test_collab_messages_inbox_and_approvals(tmp_path: Path) -> None:
         assert [m["id"] for m in inbox] == [m_direct["id"], m_bcast["id"]]
         direct_row = next(m for m in inbox if m["id"] == m_direct["id"])
         broadcast_row = next(m for m in inbox if m["id"] == m_bcast["id"])
-        # Direct messages are stamped read; broadcasts are not, so one agent's read
-        # does not consume the announcement for everybody else.
+        # Direct messages are stamped read on the shared row. A broadcast surfaces this
+        # agent's own receipt, so the reader sees it as read without the shared
+        # announcement being consumed for everyone else.
         assert direct_row["read_at"] is not None
-        assert broadcast_row["read_at"] is None
+        assert broadcast_row["read_at"] is not None
+        assert _shared_message_state(repo, m_bcast["id"]) == {"read_at": None, "acked_at": None}
 
-        # The direct message is now read for reviewer; the broadcast stays unread.
-        assert [m["id"] for m in repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True)] == [
-            m_bcast["id"]
-        ]
-
-        # Another agent still sees the broadcast in its unread inbox.
+        # Reviewer no longer sees either message unread; another agent still sees the
+        # broadcast because read state is tracked per agent.
+        assert repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True) == []
         assert [m["id"] for m in repo.collab.read_inbox(project, agent_id="observer", unread_only=True)] == [
             m_bcast["id"]
         ]
 
-        # Acking a broadcast stamps neither read_at nor acked_at.
+        # Re-reading is idempotent: reviewer keeps a single receipt row.
+        repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True, mark_read=True)
+        assert len(_receipt_rows(repo, m_bcast["id"])) == 1
+
+        # Acks are per-agent: observer acks the broadcast independently, recording only
+        # its own receipt while the shared broadcast row stays unread and un-acked.
         bcast_acked = repo.collab.ack_message(project, message_id=m_bcast["id"], agent_id="observer")
         assert bcast_acked is not None
-        assert bcast_acked["read_at"] is None
-        assert bcast_acked["acked_at"] is None
+        assert bcast_acked["read_at"] is not None
+        assert bcast_acked["acked_at"] is not None
+        assert _shared_message_state(repo, m_bcast["id"]) == {"read_at": None, "acked_at": None}
+        assert {row["agent_id"] for row in _receipt_rows(repo, m_bcast["id"])} == {"reviewer", "observer"}
+
+        # Re-acking is idempotent: no duplicate receipt rows.
+        repo.collab.ack_message(project, message_id=m_bcast["id"], agent_id="observer")
+        assert len(_receipt_rows(repo, m_bcast["id"])) == 2
 
         # Wrong recipient cannot ack direct message
         assert repo.collab.ack_message(project, message_id=m_direct["id"], agent_id="other") is None

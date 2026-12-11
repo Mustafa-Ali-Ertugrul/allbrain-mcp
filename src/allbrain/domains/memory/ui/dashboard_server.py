@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -387,6 +388,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
         supplied = self.headers.get("Authorization", "")
         return supplied.startswith("Bearer ") and _constant_time_eq(supplied[len("Bearer ") :], token)
 
+    def _dashboard_identity(self) -> str:
+        fingerprint = hashlib.sha256((self.auth_token or "").encode("utf-8")).hexdigest()[:16]
+        return f"dashboard:{fingerprint}"
+
+    def _is_legacy_dashboard_approval(self, project_path: str, approval_id: str) -> bool:
+        from sqlmodel import select
+
+        from allbrain.models.entities import ApprovalCheckpointRecord
+
+        if self.repo is None:
+            return False
+        project = self.repo.get_project_by_path(project_path)
+        if project is None:
+            return False
+        with self.repo.engine.connect() as conn:
+            requested_by = conn.execute(
+                select(ApprovalCheckpointRecord.requested_by).where(
+                    ApprovalCheckpointRecord.id == approval_id,
+                    ApprovalCheckpointRecord.project_id == project.id,
+                )
+            ).scalar_one_or_none()
+        return requested_by == "dashboard"
+
     def _query_params(self) -> dict[str, list[str]]:
         return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
 
@@ -691,18 +715,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
         comment = body.get("comment")
         if comment is not None and not isinstance(comment, str):
             return self._send_json({"error": "comment must be a string"}, 400)
-        decided_by_raw = body.get("decided_by")
-        decided_by = (
-            decided_by_raw.strip() if isinstance(decided_by_raw, str) and decided_by_raw.strip() else "dashboard"
-        )
+        decided_by = self._dashboard_identity()
         explicit_project = body.get("project") if isinstance(body.get("project"), str) else None
         project_path = self._selected_project_path(explicit_project)
         if project_path is None:
             return self._send_json({"error": "project not found"}, 404)
+        clean_approval_id = approval_id.strip()
+        from sqlalchemy.exc import SQLAlchemyError
+
+        try:
+            legacy_dashboard_approval = self._is_legacy_dashboard_approval(project_path, clean_approval_id)
+        except SQLAlchemyError:
+            return self._send_json({"error": "approval requester lookup failed"}, 500)
+        if legacy_dashboard_approval:
+            return self._send_json(
+                {
+                    "error": "approval requested by the legacy dashboard identity "
+                    "must be decided by an agent, not by the dashboard"
+                },
+                409,
+            )
         try:
             resolved = self.repo.collab.resolve_approval(
                 project_path,
-                approval_id=approval_id.strip(),
+                approval_id=clean_approval_id,
                 decision=decision,
                 decided_by=decided_by,
                 comment=comment,

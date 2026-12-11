@@ -167,6 +167,20 @@ class AgentMessageRecord(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utc_now, index=True)
 
 
+class AgentMessageReceiptRecord(SQLModel, table=True):
+    __table_args__ = (
+        UniqueConstraint("message_id", "agent_id", name="uq_agentmessagereceipt_message_agent"),
+    )
+
+    id: str = Field(primary_key=True)
+    project_id: int = Field(foreign_key="project.id", index=True)
+    message_id: str = Field(foreign_key="agentmessagerecord.id", index=True)
+    agent_id: str = Field(index=True)
+    read_at: datetime | None = None
+    acked_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now, index=True)
+
+
 class ApprovalCheckpointRecord(SQLModel, table=True):
     id: str = Field(primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)

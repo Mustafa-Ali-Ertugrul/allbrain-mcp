@@ -9,13 +9,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
 from allbrain.models.entities import (
+    AgentMessageReceiptRecord,
     AgentMessageRecord,
     ApprovalCheckpointRecord,
     Event,
@@ -90,7 +92,12 @@ def _lock_to_dict(lock: PathLockRecord) -> dict[str, Any]:
     }
 
 
-def _message_to_dict(msg: AgentMessageRecord) -> dict[str, Any]:
+def _message_to_dict(
+    msg: AgentMessageRecord,
+    receipt: AgentMessageReceiptRecord | None = None,
+) -> dict[str, Any]:
+    read_at = receipt.read_at if msg.to_agent == "*" and receipt is not None else msg.read_at
+    acked_at = receipt.acked_at if msg.to_agent == "*" and receipt is not None else msg.acked_at
     return {
         "id": msg.id,
         "project_id": msg.project_id,
@@ -102,10 +109,58 @@ def _message_to_dict(msg: AgentMessageRecord) -> dict[str, Any]:
         "subject": msg.subject,
         "body": msg.body,
         "requires_ack": bool(msg.requires_ack),
-        "read_at": _iso_or_none(msg.read_at),
-        "acked_at": _iso_or_none(msg.acked_at),
+        "read_at": _iso_or_none(read_at),
+        "acked_at": _iso_or_none(acked_at),
         "created_at": _iso_or_none(msg.created_at),
     }
+
+
+def _clean_message_agent_id(agent_id: str) -> str:
+    clean_agent = sanitize_text(agent_id).strip()
+    if not clean_agent:
+        raise UserInputError("agent_id must be non-empty")
+    if len(clean_agent) > 255:
+        raise UserInputError("agent_id must be at most 255 characters")
+    return clean_agent
+
+
+def _find_message_receipt(
+    db: DbSession,
+    *,
+    project_id: int,
+    message_id: str,
+    agent_id: str,
+) -> AgentMessageReceiptRecord | None:
+    return db.exec(
+        select(AgentMessageReceiptRecord).where(
+            AgentMessageReceiptRecord.project_id == project_id,
+            AgentMessageReceiptRecord.message_id == message_id,
+            AgentMessageReceiptRecord.agent_id == agent_id,
+        )
+    ).one_or_none()
+
+
+def _insert_message_receipt(
+    db: DbSession,
+    receipt: AgentMessageReceiptRecord,
+) -> AgentMessageReceiptRecord:
+    try:
+        with db.begin_nested():
+            db.add(receipt)
+            db.flush()
+    except IntegrityError:
+        if receipt in db:
+            db.expunge(receipt)
+        existing = _find_message_receipt(
+            db,
+            project_id=receipt.project_id,
+            message_id=receipt.message_id,
+            agent_id=receipt.agent_id,
+        )
+        if existing is None:
+            raise
+        return existing
+    return receipt
 
 
 def _approval_to_dict(record: ApprovalCheckpointRecord) -> dict[str, Any]:
@@ -417,13 +472,44 @@ class CollabRepository:
         channel: str | None,
         thread_id: str | None,
         limit: int,
-    ) -> list[AgentMessageRecord]:
-        statement = select(AgentMessageRecord).where(
-            AgentMessageRecord.project_id == project_id,
-            col(AgentMessageRecord.to_agent).in_([agent_id, "*"]),
+    ) -> list[tuple[AgentMessageRecord, AgentMessageReceiptRecord | None]]:
+        statement = (
+            select(AgentMessageRecord, AgentMessageReceiptRecord)
+            .outerjoin(
+                AgentMessageReceiptRecord,
+                and_(
+                    AgentMessageReceiptRecord.message_id == AgentMessageRecord.id,
+                    AgentMessageReceiptRecord.project_id == AgentMessageRecord.project_id,
+                    AgentMessageReceiptRecord.agent_id == agent_id,
+                ),
+            )
+            .where(
+                AgentMessageRecord.project_id == project_id,
+                col(AgentMessageRecord.to_agent).in_([agent_id, "*"]),
+            )
         )
         if unread_only:
-            statement = statement.where(col(AgentMessageRecord.read_at).is_(None))
+            statement = statement.where(
+                or_(
+                    and_(
+                        AgentMessageRecord.to_agent == "*",
+                        or_(
+                            and_(
+                                col(AgentMessageReceiptRecord.id).is_(None),
+                                col(AgentMessageRecord.read_at).is_(None),
+                            ),
+                            and_(
+                                col(AgentMessageReceiptRecord.id).is_not(None),
+                                col(AgentMessageReceiptRecord.read_at).is_(None),
+                            ),
+                        ),
+                    ),
+                    and_(
+                        AgentMessageRecord.to_agent != "*",
+                        col(AgentMessageRecord.read_at).is_(None),
+                    ),
+                )
+            )
         if channel is not None:
             statement = statement.where(AgentMessageRecord.channel == channel)
         if thread_id is not None:
@@ -445,33 +531,12 @@ class CollabRepository:
         limit: int = 50,
         mark_read: bool = False,
     ) -> list[dict[str, Any]]:
-        clean_agent = agent_id.strip()
-        if not clean_agent:
-            raise UserInputError("agent_id must be non-empty")
+        clean_agent = _clean_message_agent_id(agent_id)
         if limit < 1:
             raise UserInputError("limit must be positive")
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return []
-
-        if mark_read:
-            with open_write_session(self.engine) as db:
-                rows = self._query_inbox_rows(
-                    db,
-                    project_id=project.id or 0,
-                    agent_id=clean_agent,
-                    unread_only=unread_only,
-                    channel=channel,
-                    thread_id=thread_id,
-                    limit=limit,
-                )
-                now = utc_now()
-                for row in rows:
-                    if row.read_at is None and row.to_agent != "*":
-                        row.read_at = now
-                        db.add(row)
-                db.flush()
-                return [_message_to_dict(row) for row in rows]
 
         with open_session(self.engine) as db:
             rows = self._query_inbox_rows(
@@ -483,7 +548,49 @@ class CollabRepository:
                 thread_id=thread_id,
                 limit=limit,
             )
-            return [_message_to_dict(row) for row in rows]
+            needs_marking = any(
+                (row.to_agent == "*" and (receipt is None or receipt.read_at is None))
+                or (row.to_agent != "*" and row.read_at is None)
+                for row, receipt in rows
+            )
+            if not mark_read or not needs_marking:
+                return [_message_to_dict(row, receipt) for row, receipt in rows]
+
+        with open_write_session(self.engine) as db:
+            rows = self._query_inbox_rows(
+                db,
+                project_id=project.id or 0,
+                agent_id=clean_agent,
+                unread_only=unread_only,
+                channel=channel,
+                thread_id=thread_id,
+                limit=limit,
+            )
+            now = utc_now()
+            result: list[dict[str, Any]] = []
+            for row, receipt in rows:
+                if row.to_agent == "*":
+                    if receipt is None:
+                        receipt = _insert_message_receipt(
+                            db,
+                            AgentMessageReceiptRecord(
+                                id=str(uuid7()),
+                                project_id=row.project_id,
+                                message_id=row.id,
+                                agent_id=clean_agent,
+                                read_at=now,
+                                created_at=now,
+                            ),
+                        )
+                    if receipt.read_at is None:
+                        receipt.read_at = now
+                        db.add(receipt)
+                elif row.read_at is None:
+                    row.read_at = now
+                    db.add(row)
+                result.append(_message_to_dict(row, receipt))
+            db.flush()
+            return result
 
     def ack_message(
         self,
@@ -492,9 +599,7 @@ class CollabRepository:
         message_id: str,
         agent_id: str,
     ) -> dict[str, Any] | None:
-        clean_agent = agent_id.strip()
-        if not clean_agent:
-            raise UserInputError("agent_id must be non-empty")
+        clean_agent = _clean_message_agent_id(agent_id)
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return None
@@ -504,12 +609,37 @@ class CollabRepository:
                 return None
             if msg.to_agent not in {clean_agent, "*"}:
                 return None
-            if msg.to_agent != "*":
-                now = utc_now()
-                if msg.read_at is None:
-                    msg.read_at = now
-                msg.acked_at = now
-                db.add(msg)
+            now = utc_now()
+            if msg.to_agent == "*":
+                receipt = _find_message_receipt(
+                    db,
+                    project_id=msg.project_id,
+                    message_id=message_id,
+                    agent_id=clean_agent,
+                )
+                if receipt is None:
+                    receipt = _insert_message_receipt(
+                        db,
+                        AgentMessageReceiptRecord(
+                            id=str(uuid7()),
+                            project_id=msg.project_id,
+                            message_id=msg.id,
+                            agent_id=clean_agent,
+                            read_at=now,
+                            acked_at=now,
+                            created_at=now,
+                        ),
+                    )
+                if receipt.read_at is None:
+                    receipt.read_at = now
+                receipt.acked_at = now
+                db.add(receipt)
+                db.flush()
+                return _message_to_dict(msg, receipt)
+            if msg.read_at is None:
+                msg.read_at = now
+            msg.acked_at = now
+            db.add(msg)
             db.flush()
             return _message_to_dict(msg)
 
@@ -598,7 +728,9 @@ class CollabRepository:
                 return None
             if record.status != "pending":
                 raise UserInputError(f"approval {approval_id} is already {record.status}")
-            if record.requested_by == clean_decider:
+            if record.requested_by == clean_decider or (
+                record.requested_by.startswith("dashboard") and clean_decider.startswith("dashboard")
+            ):
                 raise UserInputError(f"agent '{clean_decider}' cannot resolve their own approval request")
             record.status = decision
             record.decided_by = clean_decider
