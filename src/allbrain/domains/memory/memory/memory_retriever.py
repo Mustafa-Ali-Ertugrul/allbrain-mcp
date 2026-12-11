@@ -315,6 +315,3 @@ class MemoryRetriever:
         if why_matched is not None:
             data["why_matched"] = why_matched
         return data
-
-
-_KIND_PRIORITY = {"workflow": 2, "goal": 1, "session": 0}

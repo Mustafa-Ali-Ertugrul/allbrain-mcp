@@ -27,7 +27,8 @@ from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.event_repository import EventRepository
+from allbrain.storage.event_read import event_to_read
+from allbrain.storage.event_repository import EventRepository, _active_clause, _canonical_event_type
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
 
@@ -466,7 +467,7 @@ class CollabRepository:
                 )
                 now = utc_now()
                 for row in rows:
-                    if row.read_at is None:
+                    if row.read_at is None and row.to_agent != "*":
                         row.read_at = now
                         db.add(row)
                 db.flush()
@@ -503,11 +504,12 @@ class CollabRepository:
                 return None
             if msg.to_agent not in {clean_agent, "*"}:
                 return None
-            now = utc_now()
-            if msg.read_at is None:
-                msg.read_at = now
-            msg.acked_at = now
-            db.add(msg)
+            if msg.to_agent != "*":
+                now = utc_now()
+                if msg.read_at is None:
+                    msg.read_at = now
+                msg.acked_at = now
+                db.add(msg)
             db.flush()
             return _message_to_dict(msg)
 
@@ -596,6 +598,8 @@ class CollabRepository:
                 return None
             if record.status != "pending":
                 raise UserInputError(f"approval {approval_id} is already {record.status}")
+            if record.requested_by == clean_decider:
+                raise UserInputError(f"agent '{clean_decider}' cannot resolve their own approval request")
             record.status = decision
             record.decided_by = clean_decider
             record.decided_at = utc_now()
@@ -614,6 +618,31 @@ class CollabRepository:
             latest = db.exec(select(func.max(col(Event.stream_position))).where(Event.project_id == project.id)).one()
             return int(latest) if latest is not None else 0
 
+    def _fetch_events_ascending(
+        self,
+        project_path: str | Path | None,
+        since_position: int,
+        *,
+        types: list[str] | set[str] | None,
+        limit: int,
+    ) -> list[EventRead]:
+        project = self.projects.get_project_by_path(project_path)
+        if project is None:
+            return []
+        with open_session(self.engine) as db:
+            statement = select(Event).where(
+                Event.project_id == project.id,
+                _active_clause(db),
+                col(Event.stream_position) > since_position,
+            )
+            if types:
+                canonical_types = sorted({_canonical_event_type(item) for item in types if item})
+                if canonical_types:
+                    statement = statement.where(col(Event.type).in_(canonical_types))
+            statement = statement.order_by(col(Event.stream_position), col(Event.id)).limit(limit)
+            rows = db.exec(statement).all()
+            return [event_to_read(row) for row in rows]
+
     def wait_for_events(
         self,
         project_path: str | Path | None,
@@ -628,17 +657,11 @@ class CollabRepository:
         clamped_interval = min(max(float(poll_interval), 0.01), 1.0)
         cursor_pos = since_position if since_position is not None else self._current_stream_position(project_path)
         deadline = time.monotonic() + clamped_timeout
-        event_repo = self._event_repo()
+        batch_size = 100
 
         while True:
-            visible = event_repo.list_visible_events(
-                project_path=project_path,
-                since_position=cursor_pos,
-                types=types,
-                limit=100,
-            )
-            if task_id is not None:
-                visible = [evt for evt in visible if _event_matches_task(evt, task_id)]
+            batch = self._fetch_events_ascending(project_path, cursor_pos, types=types, limit=batch_size)
+            visible = [evt for evt in batch if task_id is None or _event_matches_task(evt, task_id)]
             if visible:
                 positions = [evt.stream_position for evt in visible if evt.stream_position is not None]
                 last_pos = max(positions) if positions else cursor_pos
@@ -647,6 +670,9 @@ class CollabRepository:
                     "last_position": last_pos,
                     "timed_out": False,
                 }
+            if batch:
+                positions = [evt.stream_position for evt in batch if evt.stream_position is not None]
+                cursor_pos = max(positions) if positions else cursor_pos
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {

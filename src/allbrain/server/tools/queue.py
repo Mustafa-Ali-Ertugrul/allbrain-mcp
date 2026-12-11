@@ -66,17 +66,9 @@ def _run(context: BrainContext, operation, **kwargs: Any) -> ToolResult:
 
 
 @handle_tool_errors
-
-
 @handle_tool_errors
-
-
 @handle_tool_errors
-
-
 @handle_tool_errors
-
-
 @handle_tool_errors
 def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Claim a task from the distributed queue with validation and rate limiting."""
@@ -107,15 +99,23 @@ def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         }
         if isinstance(goal, str) and goal:
             started_payload["goal"] = goal
-        context.repository.append_event(
-            project_path=context.project_path,
-            session_id=session_id,
-            type=EventType.TASK_STARTED.value,
-            source="queue",
-            agent_id=context.agent_name,
-            task_hint=goal if isinstance(goal, str) and goal else claimed["task_id"],
-            payload=started_payload,
-        )
+        try:
+            context.repository.append_event(
+                project_path=context.project_path,
+                session_id=session_id,
+                type=EventType.TASK_STARTED.value,
+                source="queue",
+                agent_id=context.agent_name,
+                task_hint=goal if isinstance(goal, str) and goal else claimed["task_id"],
+                payload=started_payload,
+            )
+        except Exception:
+            coordinator.release(
+                queue_item_id=claimed["queue_item_id"],
+                lease_id=claimed["lease_id"],
+                server_instance_id=context.server_instance_id,
+            )
+            raise
     return result
 
 

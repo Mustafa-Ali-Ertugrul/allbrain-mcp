@@ -604,15 +604,50 @@ def test_collab_messages_inbox_and_approvals(tmp_path: Path) -> None:
 
         inbox = repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True, mark_read=True)
         assert [m["id"] for m in inbox] == [m_direct["id"], m_bcast["id"]]
-        assert all(m["read_at"] is not None for m in inbox)
+        direct_row = next(m for m in inbox if m["id"] == m_direct["id"])
+        broadcast_row = next(m for m in inbox if m["id"] == m_bcast["id"])
+        # Direct messages are stamped read; broadcasts are not, so one agent's read
+        # does not consume the announcement for everybody else.
+        assert direct_row["read_at"] is not None
+        assert broadcast_row["read_at"] is None
 
-        # Now unread_only returns empty
-        assert repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True) == []
+        # The direct message is now read for reviewer; the broadcast stays unread.
+        assert [m["id"] for m in repo.collab.read_inbox(project, agent_id="reviewer", unread_only=True)] == [
+            m_bcast["id"]
+        ]
+
+        # Another agent still sees the broadcast in its unread inbox.
+        assert [m["id"] for m in repo.collab.read_inbox(project, agent_id="observer", unread_only=True)] == [
+            m_bcast["id"]
+        ]
+
+        # Acking a broadcast stamps neither read_at nor acked_at.
+        bcast_acked = repo.collab.ack_message(project, message_id=m_bcast["id"], agent_id="observer")
+        assert bcast_acked is not None
+        assert bcast_acked["read_at"] is None
+        assert bcast_acked["acked_at"] is None
 
         # Wrong recipient cannot ack direct message
         assert repo.collab.ack_message(project, message_id=m_direct["id"], agent_id="other") is None
         acked = repo.collab.ack_message(project, message_id=m_direct["id"], agent_id="reviewer")
         assert acked is not None and acked["acked_at"] is not None
+
+        # A second agent can still read and ack its own direct message normally.
+        m_direct_2 = repo.collab.send_message(
+            project,
+            from_agent="worker-2",
+            to_agent="other",
+            subject="Second review",
+            body="Please check the migration",
+            channel="review",
+            requires_ack=True,
+        )
+        other_inbox = repo.collab.read_inbox(project, agent_id="other", unread_only=True, mark_read=True)
+        assert [m["id"] for m in other_inbox] == [m_bcast["id"], m_direct_2["id"]]
+        other_direct = next(m for m in other_inbox if m["id"] == m_direct_2["id"])
+        assert other_direct["read_at"] is not None
+        other_acked = repo.collab.ack_message(project, message_id=m_direct_2["id"], agent_id="other")
+        assert other_acked is not None and other_acked["acked_at"] is not None
 
         # Human approvals
         ap = repo.collab.create_approval(

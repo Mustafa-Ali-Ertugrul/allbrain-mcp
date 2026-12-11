@@ -657,11 +657,7 @@ def status(
 
 
 @app.command()
-
-
 @app.command()
-
-
 @app.command()
 def events(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
@@ -1101,19 +1097,30 @@ def _select_uninstall_clients(clients: list[str] | None, all_clients: bool, flag
 
 def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
     db = _resolve_db(db_path)
-    if db.exists():
-        if dry_run:
-            console.print(f"  Would delete database: {db}")
-        else:
-            db.unlink()
-            console.print(f"  Deleted database: {db}")
-    data_dir = db.parent
-    if data_dir.exists() and not list(data_dir.iterdir()):
-        if dry_run:
-            console.print(f"  Would remove empty directory: {data_dir}")
-        else:
-            data_dir.rmdir()
-            console.print(f"  Removed empty directory: {data_dir}")
+    paths = [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+    try:
+        for path in paths:
+            if not path.exists():
+                continue
+            label = "database" if path == db else "database sidecar"
+            if dry_run:
+                console.print(f"  Would delete {label}: {path}")
+            else:
+                path.unlink()
+                console.print(f"  Deleted {label}: {path}")
+        data_dir = db.parent
+        if data_dir.exists() and not list(data_dir.iterdir()):
+            if dry_run:
+                console.print(f"  Would remove empty directory: {data_dir}")
+            else:
+                data_dir.rmdir()
+                console.print(f"  Removed empty directory: {data_dir}")
+    except OSError as exc:
+        console.print(
+            f"[red]Could not delete database files: {exc}. Close running AllBrain processes "
+            "(allbrain processes --kill) and retry.[/red]"
+        )
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -1135,6 +1142,7 @@ def uninstall(
     db_path: Annotated[Path | None, typer.Option("--db-path", help="Database to delete with --delete-data.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show changes without writing")] = False,
     delete_data: Annotated[bool, typer.Option("--delete-data", help="Also delete the database")] = False,
+    yes: Annotated[bool, typer.Option("--yes", help="Skip deletion confirmation")] = False,
 ) -> None:
     """Remove AllBrain from MCP client configs.
 
@@ -1145,6 +1153,19 @@ def uninstall(
         codex, claude, claude_desktop, opencode, gemini, antigravity, vscode, cursor, windsurf, zed, kiro
     )
     selected = _select_uninstall_clients(clients, all_clients, flags_map)
+
+    if delete_data and not dry_run:
+        resolved_db = _resolve_db(db_path)
+        console.print(f"  Database to delete: {resolved_db}")
+        if not yes:
+            try:
+                confirmed = typer.confirm("Delete this database?", default=False)
+            except typer.Abort:
+                console.print("Deletion cancelled; nothing was changed.")
+                raise typer.Exit(code=1) from None
+            if not confirmed:
+                console.print("Deletion cancelled; nothing was changed.")
+                return
 
     console.print("Uninstalling AllBrain from MCP clients:")
     for name in selected:
@@ -1198,20 +1219,68 @@ def import_cmd(
         str | None,
         typer.Option("--database-url", envvar="ALLBRAIN_DATABASE_URL", help="SQLAlchemy database URL."),
     ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Validate and report without writing")] = False,
 ) -> None:
     """Import sessions, events, and memories from a JSONL export into a project."""
-    from allbrain.storage.history_repair import import_project_jsonl
+    from allbrain.storage.history_repair import backup_sqlite, import_project_jsonl
 
     if not input_path.exists():
         console.print(f"[red]Input file not found: {input_path}[/red]")
         raise typer.Exit(code=1)
+
+    if dry_run:
+        from allbrain.storage.history_repair import _load_jsonl_records
+
+        records = _load_jsonl_records(input_path)
+        counts = {"sessions": 0, "events": 0, "memories": 0, "ignored_records": 0}
+        for row in records:
+            record_type = str(row.get("record_type") or "event")
+            if record_type == "session":
+                counts["sessions"] += 1
+            elif record_type == "memory":
+                counts["memories"] += 1
+            elif record_type == "event":
+                counts["events"] += 1
+            else:
+                counts["ignored_records"] += 1
+        console.print_json(
+            data={
+                "mode": "dry-run",
+                "input": str(input_path),
+                "target_project_path": canonicalize_project_path(project),
+                "would_import_sessions": counts["sessions"],
+                "would_import_events": counts["events"],
+                "would_import_memories": counts["memories"],
+                "ignored_records": counts["ignored_records"],
+                "note": (
+                    "Records already present in the target are skipped during the real import "
+                    "and are not reflected in these counts."
+                ),
+            }
+        )
+        return
+
+    database_url = _effective_database_url(database_url)
     project_path = canonicalize_project_path(project)
     engine = resolve_engine(db_path=db_path, database_url=database_url)
+    backup_path: Path | None = None
     try:
+        if engine.dialect.name == "sqlite":
+            database = engine.url.database
+            if database:
+                target_db_path = Path(database).expanduser().resolve()
+                if target_db_path.is_file():
+                    try:
+                        backup_path = backup_sqlite(target_db_path)
+                    except Exception as exc:
+                        console.print(f"[red]Backup failed; import aborted: {exc}[/red]")
+                        raise typer.Exit(code=1) from exc
         init_db(engine)
         result = import_project_jsonl(engine, input_path, project_path)
     finally:
         engine.dispose()
+    if backup_path:
+        result = {"backup": str(backup_path), **result}
     console.print_json(data=result)
 
 

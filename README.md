@@ -36,7 +36,7 @@ AllBrain gives every agent a shared workbench. Each tool call is recorded in an 
 - **Conflict detection** — automatic surface of conflicting state updates
 - **Decision pipelines** — counterfactual reasoning, scenario planning, foresight
 - **Deterministic replay** — rebuild project state from raw events
-- **55 tools** in full profile (start with 3, enable more as needed)
+- **74 tools** in full profile (start with 3, enable more as needed)
 
 ## Why AllBrain (differentiators)
 
@@ -47,7 +47,7 @@ AllBrain emphasizes an event-sourced, local-first workbench for coding agents:
 | **Event-sourced architecture** | Append-only events with database-authoritative stream positions | Rebuild derived state and inspect its source history |
 | **Conflict detection between agents** | Detect conflicting recorded updates | Surface disagreements for review; does not prevent external file overwrites |
 | **Decision pipelines** | Counterfactual, scenario, foresight, meta-reasoning tools | Structured analysis helpers, not a guarantee of decision quality |
-| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 55 (`full`) | Expose only the tools needed for a workflow |
+| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 74 (`full`) | Expose only the tools needed for a workflow |
 | **No external database required** | Default storage is a local SQLite file | No separate vector DB, graph DB, or hosted account needed |
 
 **Local-first by design.** Default operation needs no hosted service, account, or API keys. Your data stays in `~/.allbrain/allbrain.db` (or a project-local `.allbrain.db`). Python package dependencies are required; "no external database" does not mean "zero dependencies".
@@ -156,11 +156,13 @@ Start with `--tool-profile minimal` (3 tools) and expand when needed:
 | Profile | Tools | Use when |
 |---|---|---|
 | `minimal` | save_event, list_events, resume_project | Getting started |
-| `memory` | minimal + retrieve_memory, get_context_pack, query_knowledge_graph | Need recall and source-linked relations |
-| `collaboration` | memory + task/conflict/resolution tools | Multi-agent handoff |
+| `memory` | minimal + retrieve_memory, get_context_pack, query_knowledge_graph, list_quarantined_memories, promote_memory | Need recall and source-linked relations |
+| `collaboration` | memory + create_task, get_task_graph, orchestrate_project, detect_conflicts, resolve_conflicts | Multi-agent handoff |
 | `reasoning` | memory + decision pipeline tools | Planning and analysis |
+| `coding` | get_context_pack, remember, supersede_memory, manage_memory, retrieve_memory, get_file_history, get_event, list_events, save_event, save_events, query_knowledge_graph, upsert_relation, git_info, create_task, update_task, claim_task, complete_task, handoff_task, get_task_graph, claim_paths, release_paths, list_locks, preview_claimable_tasks, renew_task_lease, fail_task, send_message, read_inbox | Coding work with file history, path locks and task handoff |
+| `research` | reasoning + observe_world, simulate_action, rank_alternatives, explain_decision, estimate_confidence, detect_knowledge_gaps, recommend_policy | Exploration, simulation and policy analysis |
 | `core` | save_event, list_events, retrieve_memory, git_info, create_task, get_task_graph, orchestrate_project, run_decision_pipeline, create_snapshot, resume_project, get_context_pack | Essential workflow + context pack |
-| `full` | 55 tools | Complete tool surface |
+| `full` | 74 tools | Complete tool surface |
 
 ```shell
 uv run allbrain start --project . --agent my-agent --tool-profile memory
@@ -273,7 +275,7 @@ source filtering was added.
 
 > **Note:** Glama evaluates the balanced 11-tool `core` profile. The full profile remains available for local development.
 
-- 55 tools in the full MCP profile (`src/allbrain/server/tools/`)
+- 74 tools in the full MCP profile (`src/allbrain/server/tools/`)
 - Default profile (`full`) registers all tools
 - `minimal` profile: 3 tools (`save_event`, `list_events`, `resume_project`)
 - `core` profile: 11 tools (essential workflow + reasoning + context pack)
@@ -290,9 +292,9 @@ source filtering was added.
 * **Event hash-chain (§A2):** Lightweight tamper-evidence via chained payload hashes.
 
 ### Runtime changes
-* Full tool surface: **55 tools**, including `query_knowledge_graph` and `save_events`
+* Full tool surface: **74 tools**, including `query_knowledge_graph` and `save_events`
 * `list_events` default limit raised to **1000**
-* CI matrix: **Python 3.12 & 3.13**, coverage gate **85%**
+* CI matrix: **Python 3.12 & 3.13**, coverage gate **84%**
 
 ## What's New in v1.0.0
 
@@ -341,8 +343,8 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 ## Status
 
 - Latest complete local suite: 3,592 passed, 5 skipped; 81 warnings
-- 55 tools in full profile
+- 74 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)
-- Coverage: 86.54% (enforced threshold 85%)
+- Coverage: 86.54% (enforced threshold 84%)
 - Released under [MIT](LICENSE) · all releases are reproducible from the tagged source

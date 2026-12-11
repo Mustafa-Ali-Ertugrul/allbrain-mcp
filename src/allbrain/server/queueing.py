@@ -685,6 +685,36 @@ class QueueProcessor:
             db.commit()
             return _record_data(record)
 
+    def release(
+        self,
+        *,
+        queue_item_id: str,
+        lease_id: str,
+        server_instance_id: str,
+    ) -> dict[str, Any]:
+        """Release a lease without writing events so the item is claimable again.
+
+        Compensates for a claim whose follow-up write failed: the row returns to
+        ``queued`` (or ``failed`` at max attempts) and the lease record is closed
+        in one write session, so no event write can leave the lease dangling.
+        """
+        with open_write_session(self.context.repository.engine) as db:
+            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id)
+            now = utc_now()
+            record.state = "queued" if record.attempts < self.max_attempts else "failed"
+            record.lease_id = None
+            record.leased_by = None
+            record.lease_expires_at = None
+            record.updated_at = now
+            db.add(record)
+            lease = db.get(WorkerLeaseRecord, lease_id)
+            if lease is not None:
+                lease.state = "released"
+                lease.released_at = now
+                db.add(lease)
+            db.commit()
+            return _record_data(record)
+
     def _recover_expired(self, db, *, project_id: int | None = None, task_id: str | None = None) -> None:
         """Requeue rows whose lease expired, restricted to one project.
 
@@ -812,6 +842,9 @@ class QueueCoordinator:
 
     def fail(self, **kwargs: Any) -> dict[str, Any]:
         return self.processor.fail(**kwargs)
+
+    def release(self, **kwargs: Any) -> dict[str, Any]:
+        return self.processor.release(**kwargs)
 
 
 # ── module-level helpers (shared by QueueManager + QueueProcessor) ──

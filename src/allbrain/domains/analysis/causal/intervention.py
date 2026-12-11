@@ -40,7 +40,11 @@ def _agent_task_outcomes(events: list[Any]) -> dict[str, list[float]]:
         tt = payload.get("task_type")
         if not isinstance(tt, str) or not tt:
             tt = "default"
-        score = payload.get("outcome_score") or payload.get("success_score") or payload.get("runtime_score")
+        score = None
+        for key_name in ("outcome_score", "success_score", "runtime_score"):
+            if key_name in payload and payload[key_name] is not None:
+                score = payload[key_name]
+                break
         if isinstance(score, (int, float)):
             key = f"{aid}::{tt}"
             outcomes.setdefault(key, []).append(max(0.0, min(1.0, float(score))))

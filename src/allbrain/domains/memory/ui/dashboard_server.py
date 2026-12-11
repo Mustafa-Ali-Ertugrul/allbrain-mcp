@@ -174,7 +174,8 @@ async function renderOverview() {
     <div class="stat"><span>Sessions</span><span class="val">${esc(data.session_count)}</span></div>
     <div class="stat"><span>Conflicts</span><span class="val">${esc(data.conflict_count)}</span></div>
     <div class="stat"><span>Agents</span><span class="val">${esc(data.agent_count)}</span></div>
-    <div class="stat"><span>DB size</span><span class="val">${esc(data.db_size_mb)} MB</span></div>
+    <div class="stat"><span>DB file size (all projects)</span>
+    <span class="val">${esc(data.db_file_size_mb ?? data.db_size_mb)} MB</span></div>
   </div>`;
   html += `<div class="card"><h2>Agents</h2>`;
   for (const a of (data.agents || [])) {
@@ -541,9 +542,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "no repo"})
         project_path = self._selected_project_path()
         events = self._get_events(project_path=project_path)
-        with self.repo.engine.connect() as conn:
-            session_count = conn.execute(select(func.count()).select_from(SessionModel)).scalar_one()
-            event_count = conn.execute(select(func.count()).select_from(EventModel)).scalar_one()
+        project = self.repo.get_project_by_path(project_path) if project_path else None
+        project_id = project.id if project is not None else None
+        if project_id is None:
+            session_count = 0
+            event_count = 0
+        else:
+            with self.repo.engine.connect() as conn:
+                session_count = conn.execute(
+                    select(func.count()).select_from(SessionModel).where(SessionModel.project_id == project_id)
+                ).scalar_one()
+                event_count = conn.execute(
+                    select(func.count()).select_from(EventModel).where(EventModel.project_id == project_id)
+                ).scalar_one()
         sessions = self.repo.list_sessions(project_path=project_path, limit=500) if project_path else []
         seen: dict[str, int] = {}
         for event in events:
@@ -551,6 +562,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             seen[name] = seen.get(name, 0) + 1
         agents = _compute_agent_statuses(sessions, set(seen.keys()), datetime.now(UTC))
         leaderboard = [{"agent": name, "events": count} for name, count in sorted(seen.items(), key=lambda x: -x[1])]
+        db_size_mb = round(self._db_size_mb(), 2)
         self._send_json(
             {
                 "project": project_path,
@@ -560,7 +572,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "agent_count": len(agents),
                 "agents": agents,
                 "leaderboard": leaderboard,
-                "db_size_mb": round(self._db_size_mb(), 2),
+                "db_size_mb": db_size_mb,
+                "db_file_size_mb": db_size_mb,
             }
         )
 
@@ -597,7 +610,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "project": project_path,
                 "open_tasks": open_tasks,
                 "completed_count": len(state.get("completed_task_ids", [])),
-                "queue_counts": self.repo.queue_state_counts(),
+                "queue_counts": self.repo.queue_state_counts(project_path=project_path),
                 "total_tasks": len(tasks_map),
             }
         )

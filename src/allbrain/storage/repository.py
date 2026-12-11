@@ -77,8 +77,8 @@ class BrainRepository:
     def count_snapshots(self, *, project_path: str | Path | None) -> int:
         return self.projects.count_snapshots(project_path=project_path)
 
-    def queue_state_counts(self) -> dict[str, int]:
-        return self.projects.queue_state_counts()
+    def queue_state_counts(self, project_path: str | Path | None = None) -> dict[str, int]:
+        return self.projects.queue_state_counts(project_path=project_path)
 
     # -- sessions ---------------------------------------------------------
 

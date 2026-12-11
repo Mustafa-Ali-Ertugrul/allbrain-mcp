@@ -122,9 +122,7 @@ def _alias_key_for(db: DbSession, project_path: str | Path) -> str | None:
         return None
     repaired_key = _normalize_project_key(repaired)
     row = db.exec(
-        select(Project.canonical_project_path).where(
-            Project.canonical_project_path.collate("NOCASE") == repaired_key
-        )
+        select(Project.canonical_project_path).where(Project.canonical_project_path.collate("NOCASE") == repaired_key)
     ).first()
     return row if row is not None else None
 
@@ -201,9 +199,7 @@ class ProjectRepository:
         """
         canonical_path = self.resolve_project_path(project_path)
         lookup_key = _alias_key_for(db, project_path) or canonical_path
-        project = db.exec(
-            select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)
-        ).first()
+        project = db.exec(select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)).first()
         if project is not None:
             return project
 
@@ -256,7 +252,16 @@ class ProjectRepository:
             )
             return int(db.exec(statement).one())
 
-    def queue_state_counts(self) -> dict[str, int]:
+    def queue_state_counts(self, project_path: str | Path | None = None) -> dict[str, int]:
+        project_id = None
+        if project_path is not None:
+            project = self.get_project_by_path(project_path)
+            if project is None:
+                return {}
+            project_id = project.id
         with open_session(self.engine) as db:
-            rows = db.exec(select(QueueItemRecord.state, func.count()).group_by(QueueItemRecord.state)).all()
+            statement = select(QueueItemRecord.state, func.count())
+            if project_path is not None:
+                statement = statement.where(QueueItemRecord.project_id == project_id)
+            rows = db.exec(statement.group_by(QueueItemRecord.state)).all()
         return dict(sorted((str(state), int(count)) for state, count in rows))
