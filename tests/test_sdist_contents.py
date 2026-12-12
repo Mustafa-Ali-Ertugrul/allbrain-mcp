@@ -8,9 +8,10 @@ import pytest
 
 
 @pytest.fixture(scope="module")
-def sdist_file() -> Path:
+def sdist_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    build_dir = tmp_path_factory.mktemp("sdist")
     result = subprocess.run(
-        ["uv", "build", "--sdist", "--offline"],
+        ["uv", "build", "--sdist", "--offline", "--out-dir", str(build_dir)],
         cwd=Path(__file__).parent.parent,
         capture_output=True,
         text=True,
@@ -18,11 +19,10 @@ def sdist_file() -> Path:
     if result.returncode != 0:
         raise RuntimeError(f"uv build failed: {result.stderr}")
 
-    dist_dir = Path(__file__).parent.parent / "dist"
-    sdist_files = list(dist_dir.glob("*.tar.gz"))
-    if not sdist_files:
-        raise RuntimeError("No sdist file found in dist/")
-    return max(sdist_files, key=lambda p: p.stat().st_mtime)
+    sdist_files = list(build_dir.glob("*.tar.gz"))
+    if len(sdist_files) != 1:
+        raise RuntimeError(f"Expected exactly one sdist file, found {len(sdist_files)}: {sdist_files}")
+    return sdist_files[0]
 
 
 def test_sdist_no_node_modules(sdist_file: Path) -> None:
