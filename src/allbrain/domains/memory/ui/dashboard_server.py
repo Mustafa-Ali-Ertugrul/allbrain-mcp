@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -822,6 +823,68 @@ def _constant_time_eq(supplied: str, expected: str) -> bool:
     return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _safe_write(text: str, *, file: Any) -> None:
+    """Write ``text`` plus a newline to ``file`` without raising on narrow consoles.
+
+    If the stream's encoding cannot represent a character (for example the
+    ``→`` arrow on a Windows cp1252 console), the offending glyph is replaced
+    rather than crashing startup. Tokens and URLs are ASCII and pass through
+    unchanged; encoding is never altered globally.
+    """
+    encoding = getattr(file, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.encode(encoding, errors="replace").decode(encoding)
+    except (LookupError, TypeError):
+        text = text.encode("ascii", errors="replace").decode("ascii")
+    try:
+        file.write(text + "\n")
+    except UnicodeEncodeError:
+        text = text.encode("ascii", errors="replace").decode("ascii")
+        file.write(text + "\n")
+    with contextlib.suppress(OSError, AttributeError):
+        file.flush()
+
+
+def _format_loopback_warning(host: str) -> list[str] | None:
+    if host in _LOOPBACK_HOSTS:
+        return None
+    return [
+        "  WARNING: dashboard is bound to a non-loopback interface and serves raw event data.",
+        "           Keep the token confidential; prefer an SSH tunnel over direct exposure.",
+        "",
+    ]
+
+
+def _format_startup_lines(host: str, port: int, token: str) -> list[str]:
+    return [
+        "",
+        f"  AllBrain Dashboard -> http://{host}:{port}/",
+        "",
+        f"  Dashboard bearer token: {token}",
+        "",
+        f"  Example: curl -H 'Authorization: Bearer {token}' http://{host}:{port}/api/overview",
+        "",
+        "  Press Ctrl+C to stop.",
+        "",
+    ]
+
+
+def _print_startup(host: str, port: int, token: str, *, file: Any = None) -> None:
+    """Print the dashboard startup announcement to ``file`` (default sys.stdout).
+
+    Decorative glyphs are ASCII-only so a non-UTF8 console never raises.
+    """
+    out = file if file is not None else sys.stdout
+    warning = _format_loopback_warning(host)
+    if warning:
+        for line in warning:
+            _safe_write(line, file=out)
+    for line in _format_startup_lines(host, port, token):
+        _safe_write(line, file=out)
+
+
 def start_dashboard(
     host: str = "127.0.0.1",
     port: int = 8080,
@@ -854,17 +917,11 @@ def start_dashboard(
     DashboardHandler.allowed_origins = {origin.strip() for origin in allowed.split(",") if origin.strip()}
 
     server = HTTPServer((host, port), DashboardHandler)
-    if host not in _LOOPBACK_HOSTS:
-        print("  WARNING: dashboard is bound to a non-loopback interface and serves raw event data.")
-        print("           Keep the token confidential; prefer an SSH tunnel over direct exposure.\n")
-    print(f"\n  AllBrain Dashboard → http://{host}:{port}/\n")
-    print(f"  Dashboard bearer token: {token}\n")
-    print(f"  Example: curl -H 'Authorization: Bearer {token}' http://{host}:{port}/api/overview\n")
-    print("  Press Ctrl+C to stop.\n")
+    _print_startup(host, port, token)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down...")
+        _safe_write("\nShutting down...", file=sys.stdout)
     finally:
         engine.dispose()
         server.server_close()

@@ -28,12 +28,14 @@ uv sync --group dev
 ```
 
 ### Step 3: Database & State Restoration
-The v1.0.0 database schema is backward-compatible with v0.4.1. If data corruption occurred during a failed run, restore the automatic pre-run snapshot:
+If data corruption occurred during a failed run, restore a verified pre-run backup using the procedure below. Code predating migration 0011 cannot open a database already at 0011 (Alembic revision error), so decide the code version to run with the restored database deliberately before starting anything.
 
-```bash
-# Restore backup database
-cp ~/.allbrain/allbrain.db.bak-<timestamp> ~/.allbrain/allbrain.db
-```
+Do not copy a backup over the live database by hand. Follow the
+restore-from-backup procedure in
+[migration-0011-rollout.md §7.2](migration-0011-rollout.md). Essentials:
+freeze/stop all writers first, move the current `.db`/`-wal`/`-shm` aside
+(do not delete), copy the verified backup to the exact live path, verify
+read-only, and remember that current-head code re-migrates on start.
 
 ---
 
