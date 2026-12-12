@@ -4,8 +4,12 @@
 **Scope:** Operator procedure for applying the additive Alembic revision
 `0011_message_receipts` to a live AllBrain SQLite database.
 **Status of this document:** prepared by reading the code at the revision
-named in §8. No live database was opened, checked, copied, or migrated while
-preparing it.
+named in §8; rehearsed on a synthetic 0010 database on 2026-12-12 (all
+databases under `C:\Users\Ali\AppData\Local\Temp\opencode\rehearsal-0011\`;
+no real database touched — see rehearsal-log.md). Sections rehearsed, all
+passing: §3 guard, §3.1, §3.2, §3.3, §3.4, §3.5, §4 (incl. pytest),
+§5 normal path, §6.1, §6.2, §6.3, §7.1, §7.2; §6.4 was substituted with a
+repository-level smoke because `allbrain start` blocks on stdio.
 
 > **How to read the labels**
 >
@@ -431,9 +435,13 @@ for this exact path and this exact window.
   `ALLBRAIN_DATABASE_URL` is unset in that shell
   (`if ($env:ALLBRAIN_DATABASE_URL) { throw "ALLBRAIN_DATABASE_URL is set — unset it or stop" }`),
   then run
-  `uv run --project "<REPO_PATH>" allbrain doctor --db-path "<LIVE_DB_PATH>" --verify-integrity`
+  `uv run --project "<REPO_PATH>" allbrain doctor --db-path "<LIVE_DB_PATH>" --verify-integrity [--project "<project root>"]`
   (doctor calls `init_db`, which is a no-op at head). Expect PASS on
-  migrations/integrity. Record output. Note the scaling policy signal in
+  migrations/integrity. Record output. The hash-chain integrity audit is
+  scoped to `--project` (defaults to the cwd project root): pass
+  `--project "<project root>"` for a project that exists in `<LIVE_DB_PATH>`;
+  otherwise the audit may report "0 events, hash chain verified" even though
+  the DB holds events in other projects. Note the scaling policy signal in
   [`database_scaling_policy.md`](database_scaling_policy.md): SQLite
   remains the default backend; do not run migrations concurrently with the
   nightly stress test (p95 ≤ 250 ms / p99 ≤ 1500 ms budgets).
@@ -549,7 +557,8 @@ Limitations:
   document, and no test was executed against one. Every `[operator-must-run]`
   item — live path, live revision, sizes, freeze state, backup contents,
   dry-run, apply, post-checks — remains unverified until the operator
-  records it on the target machine.
+  records it on the target machine. The synthetic rehearsal validates the
+  procedure, not the state of any real target database.
 - SQLite only (§2). PostgreSQL targets (`ALLBRAIN_DATABASE_URL`) are out of
   scope of this procedure.
 - The live DB's current distance from head is unknown until §3.2 runs; if

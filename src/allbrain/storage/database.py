@@ -11,6 +11,8 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from alembic.script.revision import ResolutionError
+from alembic.util.exc import CommandError
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import QueuePool
@@ -197,6 +199,19 @@ def _backup_legacy_sqlite(engine: Engine) -> None:
         backup_sqlite(path)
 
 
+def _revision_known_to_script_directory(script_dir: ScriptDirectory, revision_id: str) -> bool:
+    """Return True if *revision_id* resolves to a migration script known to *script_dir*.
+
+    Unknown revisions (for example a revision created by a newer code version)
+    raise alembic's CommandError/ResolutionError from ``get_revision``.
+    """
+    try:
+        script_dir.get_revision(revision_id)
+    except (CommandError, ResolutionError):
+        return False
+    return True
+
+
 LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
 """Opt-in override that permits ``init_db`` to migrate a protected database."""
 
@@ -206,6 +221,15 @@ _KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
 
 class LiveDatabaseError(RuntimeError):
     """Raised when ``init_db`` targets a live or developer database without opt-in."""
+
+
+class UnknownDatabaseRevisionError(RuntimeError):
+    """Raised when the database's Alembic revision is not known to the running
+    code's migration script directory -- for example, when the database was
+    created or upgraded by a newer version of AllBrain. ``init_db`` must
+    neither back up nor upgrade such a database; the fix is to upgrade the
+    code, not to downgrade the database.
+    """
 
 
 def _normalize_db_path(path: str | Path) -> Path:
@@ -331,10 +355,19 @@ def init_db(engine: Engine) -> None:
                 current_revision = connection.exec_driver_sql(
                     "SELECT version_num FROM alembic_version"
                 ).scalar_one_or_none()
-        if current_revision is not None and current_revision != ScriptDirectory.from_config(
-            config
-        ).get_current_head():
-            _backup_legacy_sqlite(engine)
+        if current_revision is not None:
+            script_dir = ScriptDirectory.from_config(config)
+            head = script_dir.get_current_head()
+            if current_revision != head:
+                if not _revision_known_to_script_directory(script_dir, current_revision):
+                    raise UnknownDatabaseRevisionError(
+                        f"SQLite database at {db_path} is at Alembic revision "
+                        f"'{current_revision}', but this code's head migration is '{head}'. "
+                        f"The running code is older than the database: upgrade AllBrain to a "
+                        f"version that knows revision '{current_revision}' (or newer); do not "
+                        f"downgrade the database."
+                    )
+                _backup_legacy_sqlite(engine)
         command.upgrade(config, "head")
 
 
