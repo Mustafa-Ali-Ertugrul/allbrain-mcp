@@ -163,6 +163,48 @@ def _insert_message_receipt(
     return receipt
 
 
+def _inbox_rows_need_marking(
+    rows: list[tuple[AgentMessageRecord, AgentMessageReceiptRecord | None]],
+) -> bool:
+    return any(
+        (row.to_agent == "*" and (receipt is None or receipt.read_at is None))
+        or (row.to_agent != "*" and row.read_at is None)
+        for row, receipt in rows
+    )
+
+
+def _mark_inbox_rows_read(
+    db: DbSession,
+    rows: list[tuple[AgentMessageRecord, AgentMessageReceiptRecord | None]],
+    agent_id: str,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for row, receipt in rows:
+        if row.to_agent == "*":
+            if receipt is None:
+                receipt = _insert_message_receipt(
+                    db,
+                    AgentMessageReceiptRecord(
+                        id=str(uuid7()),
+                        project_id=row.project_id,
+                        message_id=row.id,
+                        agent_id=agent_id,
+                        read_at=now,
+                        created_at=now,
+                    ),
+                )
+            if receipt.read_at is None:
+                receipt.read_at = now
+                db.add(receipt)
+        elif row.read_at is None:
+            row.read_at = now
+            db.add(row)
+        result.append(_message_to_dict(row, receipt))
+    db.flush()
+    return result
+
+
 def _approval_to_dict(record: ApprovalCheckpointRecord) -> dict[str, Any]:
     try:
         details = _loads_json(record.details_json) if record.details_json else {}
@@ -548,12 +590,7 @@ class CollabRepository:
                 thread_id=thread_id,
                 limit=limit,
             )
-            needs_marking = any(
-                (row.to_agent == "*" and (receipt is None or receipt.read_at is None))
-                or (row.to_agent != "*" and row.read_at is None)
-                for row, receipt in rows
-            )
-            if not mark_read or not needs_marking:
+            if not mark_read or not _inbox_rows_need_marking(rows):
                 return [_message_to_dict(row, receipt) for row, receipt in rows]
 
         with open_write_session(self.engine) as db:
@@ -566,31 +603,7 @@ class CollabRepository:
                 thread_id=thread_id,
                 limit=limit,
             )
-            now = utc_now()
-            result: list[dict[str, Any]] = []
-            for row, receipt in rows:
-                if row.to_agent == "*":
-                    if receipt is None:
-                        receipt = _insert_message_receipt(
-                            db,
-                            AgentMessageReceiptRecord(
-                                id=str(uuid7()),
-                                project_id=row.project_id,
-                                message_id=row.id,
-                                agent_id=clean_agent,
-                                read_at=now,
-                                created_at=now,
-                            ),
-                        )
-                    if receipt.read_at is None:
-                        receipt.read_at = now
-                        db.add(receipt)
-                elif row.read_at is None:
-                    row.read_at = now
-                    db.add(row)
-                result.append(_message_to_dict(row, receipt))
-            db.flush()
-            return result
+            return _mark_inbox_rows_read(db, rows, clean_agent, utc_now())
 
     def ack_message(
         self,

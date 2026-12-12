@@ -25,6 +25,7 @@ from allbrain.storage.database import resolve_engine
 _DEFAULT_EVENTS_LIMIT = 50
 _MAX_EVENTS_LIMIT = 1000
 _MAX_POST_BODY_BYTES = 64 * 1024
+_MAX_DISCARD_BODY_BYTES = 1024 * 1024
 _ACTIVE_HEARTBEAT_WINDOW = timedelta(minutes=5)
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -378,6 +379,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html.encode())
 
+    def _discard_request_body(self) -> None:
+        try:
+            remaining = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            remaining = -1
+        if remaining < 0 or remaining > _MAX_DISCARD_BODY_BYTES:
+            self.close_connection = True
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _authorized(self) -> bool:
         """Bearer-token check for /api endpoints (constant-time comparison).
 
@@ -480,6 +495,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
+            self._discard_request_body()
             return None, (415, "Content-Type must be application/json")
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -491,6 +507,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if length < 0:
             return None, (400, "invalid Content-Length")
         if length > _MAX_POST_BODY_BYTES:
+            self._discard_request_body()
             return None, (413, "request body too large (max 64 KB)")
         raw = self.rfile.read(length) if length > 0 else b""
         if len(raw) > _MAX_POST_BODY_BYTES:
@@ -532,8 +549,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if not path.startswith("/api/"):
+            self._discard_request_body()
             return self._send_json({"error": "not found"}, 404)
         if not self._authorized():
+            self._discard_request_body()
             return self._send_json({"error": "unauthorized"}, 401)
         routes = {
             "/api/quarantine/promote": self._post_quarantine_promote,
@@ -542,6 +561,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         }
         handler = routes.get(path)
         if handler is None:
+            self._discard_request_body()
             return self._send_json({"error": "not found"}, 404)
         body, err = self._read_json_body()
         if err is not None:
@@ -559,6 +579,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _overview(self) -> None:
         from sqlalchemy import func, select
+        from sqlmodel import col
 
         from allbrain.storage.repository import Event as EventModel
         from allbrain.storage.repository import Session as SessionModel
@@ -575,10 +596,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             with self.repo.engine.connect() as conn:
                 session_count = conn.execute(
-                    select(func.count()).select_from(SessionModel).where(SessionModel.project_id == project_id)
+                    select(func.count()).select_from(SessionModel).where(col(SessionModel.project_id) == project_id)
                 ).scalar_one()
                 event_count = conn.execute(
-                    select(func.count()).select_from(EventModel).where(EventModel.project_id == project_id)
+                    select(func.count()).select_from(EventModel).where(col(EventModel.project_id) == project_id)
                 ).scalar_one()
         sessions = self.repo.list_sessions(project_path=project_path, limit=500) if project_path else []
         seen: dict[str, int] = {}

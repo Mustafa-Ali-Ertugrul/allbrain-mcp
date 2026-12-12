@@ -402,7 +402,7 @@ class EventRepository:
             columns = [column.name for column in Event.__table__.columns if column.name != "status"]
             db.execute(
                 sa.text(
-                    "INSERT INTO event (" + ", ".join(columns) + ") "
+                    "INSERT INTO event (" + ", ".join(columns) + ") "  # nosec B608
                     "VALUES (" + ", ".join(f":{name}" for name in columns) + ")"
                 ),
                 {name: getattr(event, name) for name in columns},

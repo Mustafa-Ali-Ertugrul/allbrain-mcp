@@ -279,7 +279,7 @@ def _apply_project_group(connection, members: list[dict], existing_tables: set[s
             if table == "batchreceiptrecord":
                 continue
             connection.execute(
-                sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
+                sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),  # nosec B608
                 {"survivor": survivor_id, "pid": pid},
             )
             _deduplicate_collapsed_batch_receipts(connection, survivor_id=survivor_id, duplicate_id=pid)
