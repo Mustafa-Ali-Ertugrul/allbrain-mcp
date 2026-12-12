@@ -515,9 +515,7 @@ class CreateTaskInput(BaseInputModel):
     @classmethod
     def validate_kind(cls, value: str) -> str:
         if value not in _TASK_KINDS:
-            raise UserInputError(
-                f"invalid kind '{value}'; allowed: {', '.join(sorted(_TASK_KINDS))}"
-            )
+            raise UserInputError(f"invalid kind '{value}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
         return value
 
     @field_validator("related_files")

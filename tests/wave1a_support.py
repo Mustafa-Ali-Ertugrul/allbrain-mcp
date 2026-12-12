@@ -33,10 +33,26 @@ def start_server(tmp_path: pathlib.Path, agent: str = "wave1a", db_name: str = "
     err_file = (d / "stderr.log").open("w", encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
     p = subprocess.Popen(
-        [PY, "-m", "allbrain.cli.main", "start", "--project", str(d),
-         "--agent", agent, "--db-path", str(db_path), "--tool-profile", "core"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_file, env=env,
-        text=True, bufsize=1,
+        [
+            PY,
+            "-m",
+            "allbrain.cli.main",
+            "start",
+            "--project",
+            str(d),
+            "--agent",
+            agent,
+            "--db-path",
+            str(db_path),
+            "--tool-profile",
+            "core",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=err_file,
+        env=env,
+        text=True,
+        bufsize=1,
     )
     err_file.close()
     q: queue.Queue[str | None] = queue.Queue()
@@ -85,10 +101,7 @@ def handshake(p, recv, agent: str = "wave1a", timeout: float = 25) -> bool:
 
 def call(p, recv, rid: int, name: str, args: dict[str, Any], timeout: float = 30) -> str | None:
     p.stdin.write(
-        json.dumps(
-            {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
-             "params": {"name": name, "arguments": args}}
-        )
+        json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}})
         + "\n"
     )
     p.stdin.flush()

@@ -70,8 +70,12 @@ def test_small_limit_does_not_crash(tmp_path: Path, limit: int) -> None:
     try:
         assert handshake(p, recv) is True
         reply = call(
-            p, recv, 2, "run_decision_pipeline",
-            {"objective": OBJECTIVE, "limit": limit}, 45,
+            p,
+            recv,
+            2,
+            "run_decision_pipeline",
+            {"objective": OBJECTIVE, "limit": limit},
+            45,
         )
         assert reply is not None, f"limit={limit}: server did not reply"
         assert '"internal_error"' not in reply, reply

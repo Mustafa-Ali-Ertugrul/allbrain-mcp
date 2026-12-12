@@ -109,9 +109,7 @@ def test_project_dedup_migration_merges_duplicates_and_repoints_events(tmp_path:
 
     with engine.connect() as conn:
         projects = conn.execute(
-            text(
-                "SELECT id, canonical_project_path, next_event_position FROM project ORDER BY id"
-            )
+            text("SELECT id, canonical_project_path, next_event_position FROM project ORDER BY id")
         ).fetchall()
         assert len(projects) == 1, f"expected one surviving project, got {projects}"
         survivor = projects[0]
@@ -216,9 +214,7 @@ def test_project_dedup_migration_merges_mojibake_live_pair(tmp_path: Path) -> No
     tables = set(inspector.get_table_names())
     with engine.connect() as conn:
         projects = conn.execute(
-            text(
-                "SELECT id, canonical_project_path, next_event_position FROM project ORDER BY id"
-            )
+            text("SELECT id, canonical_project_path, next_event_position FROM project ORDER BY id")
         ).fetchall()
         assert len(projects) == 1, f"expected one surviving project, got {projects}"
         survivor = projects[0]
@@ -311,9 +307,7 @@ def test_project_dedup_migration_remaps_colliding_stream_positions(tmp_path: Pat
         assert len(projects) == 1
         positions = [
             row[0]
-            for row in conn.execute(
-                text("SELECT stream_position FROM event ORDER BY stream_position")
-            ).fetchall()
+            for row in conn.execute(text("SELECT stream_position FROM event ORDER BY stream_position")).fetchall()
         ]
         assert len(positions) == 2
         assert len(set(positions)) == 2
@@ -323,7 +317,7 @@ def test_project_dedup_migration_remaps_colliding_stream_positions(tmp_path: Pat
 def test_project_dedup_migration_never_rewrites_live_directory(tmp_path: Path) -> None:
     """A path resolving to an existing directory is never repaired or merged."""
     moj_dir = tmp_path / "MasaÃ¼stÃ¼"  # raw path with mojibake markers, exists on disk
-    dec_dir = tmp_path / "Masaüstü"   # decoded form, does not exist on disk
+    dec_dir = tmp_path / "Masaüstü"  # decoded form, does not exist on disk
     moj_dir.mkdir()
 
     engine = create_engine_for_path(tmp_path / "livedir.db")
@@ -347,9 +341,7 @@ def test_project_dedup_migration_never_rewrites_live_directory(tmp_path: Path) -
     command.upgrade(config, "head")
 
     with engine.connect() as conn:
-        projects = conn.execute(
-            text("SELECT id, canonical_project_path FROM project ORDER BY id")
-        ).fetchall()
+        projects = conn.execute(text("SELECT id, canonical_project_path FROM project ORDER BY id")).fetchall()
         assert len(projects) == 2, f"live directory path was rewritten: {projects}"
     assert projects[0][1] == str(moj_dir)
     assert projects[1][1] == str(dec_dir)
@@ -399,9 +391,7 @@ def test_0008_batch_receipt_collision_deduplicated_before_project_delete(tmp_pat
     command.upgrade(config, "0008_project_path_identity")
 
     with engine.connect() as conn:
-        receipts = conn.execute(
-            text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
-        ).fetchall()
+        receipts = conn.execute(text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")).fetchall()
         assert len(receipts) == 1, f"expected exactly one collapsed receipt, got {receipts}"
         assert receipts[0][0] == "receipt-02", f"newest receipt must survive: {receipts}"
         assert receipts[0][1] == 1, f"surviving receipt must repoint to survivor: {receipts}"

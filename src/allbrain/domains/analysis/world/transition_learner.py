@@ -198,10 +198,11 @@ class TransitionLearner:
                 env = payload.get("environment_state")
                 if isinstance(env, dict):
                     last_obs_env = env
-            elif (
-                etype in {"runtime_feedback_recorded", "task_completed", "task_failed"}
-                and self._learn_from_outcome_event(event, last_obs_env, task_actions, run_actions, run_sims)
-            ):
+            elif etype in {
+                "runtime_feedback_recorded",
+                "task_completed",
+                "task_failed",
+            } and self._learn_from_outcome_event(event, last_obs_env, task_actions, run_actions, run_sims):
                 has_real_outcome = True
 
         for sim in verified_sims:

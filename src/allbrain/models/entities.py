@@ -168,9 +168,7 @@ class AgentMessageRecord(SQLModel, table=True):
 
 
 class AgentMessageReceiptRecord(SQLModel, table=True):
-    __table_args__ = (
-        UniqueConstraint("message_id", "agent_id", name="uq_agentmessagereceipt_message_agent"),
-    )
+    __table_args__ = (UniqueConstraint("message_id", "agent_id", name="uq_agentmessagereceipt_message_agent"),)
 
     id: str = Field(primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)

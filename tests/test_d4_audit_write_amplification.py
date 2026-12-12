@@ -17,9 +17,7 @@ from tests._helpers import make_context
 
 
 def _count_events(context, *, type: str, tool_name: str | None = None) -> int:
-    events = context.repository.list_events(
-        project_path=context.project_path, type=type, limit=10000
-    )
+    events = context.repository.list_events(project_path=context.project_path, type=type, limit=10000)
     if tool_name is None:
         return len(events)
     return sum(1 for event in events if event.payload.get("tool_name") == tool_name)

@@ -463,10 +463,6 @@ def test_concurrent_keyed_writers_single_batch_wins(tmp_path: Path):
     assert receipt_count(engine_a) == 1
 
 
-
-
-
-
 def test_receipt_claim_unique_per_project_agent_key(tmp_path: Path):
     engine = create_engine_for_path(tmp_path / "claim.db")
     init_db(engine)

@@ -106,9 +106,7 @@ def test_create_task_duplicate_task_id_is_rejected(tmp_path) -> None:
     assert second.error_code == "user_input_error"
     assert "already exists" in (second.error or "")
     # No second TASK_CREATED event was stored.
-    events = context.repository.list_events(
-        project_path=context.project_path, type="task_created", limit=50
-    )
+    events = context.repository.list_events(project_path=context.project_path, type="task_created", limit=50)
     assert len(events) == 1
     assert events[0].payload["goal"] == "first goal"
 
@@ -199,9 +197,7 @@ def test_create_task_duplicate_check_is_inside_write_transaction(tmp_path: Path,
     assert not second.ok
     assert second.error_code == "user_input_error"
     assert "already exists" in (second.error or "")
-    events = context.repository.list_events(
-        project_path=context.project_path, type="task_created", limit=50
-    )
+    events = context.repository.list_events(project_path=context.project_path, type="task_created", limit=50)
     assert len(events) == 1
     assert events[0].payload["goal"] == "first goal"
     assert state["checked_inside"] == [True]
@@ -256,9 +252,7 @@ def test_create_task_concurrent_duplicate_id_emits_one_event(tmp_path: Path, mon
     assert rejected_results[0].error_code == "user_input_error"
     assert "already exists" in (rejected_results[0].error or "")
 
-    events = context.repository.list_events(
-        project_path=context.project_path, type="task_created", limit=50
-    )
+    events = context.repository.list_events(project_path=context.project_path, type="task_created", limit=50)
     assert len(events) == 1, [event.payload for event in events]
     assert events[0].payload["goal"] in {"concurrent goal 0", "concurrent goal 1"}
 

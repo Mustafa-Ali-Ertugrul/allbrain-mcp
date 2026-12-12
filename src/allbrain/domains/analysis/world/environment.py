@@ -68,6 +68,7 @@ def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]
                 stderr=errf,
                 text=True,
             )
+
             # ``proc.wait(timeout=...)`` does not reliably interrupt on Windows,
             # so a watchdog timer kills the process after the deadline.
             def _kill_watchdog() -> None:

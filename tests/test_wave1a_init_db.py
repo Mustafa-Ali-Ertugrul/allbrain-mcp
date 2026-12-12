@@ -30,10 +30,26 @@ def _start_server_on_shared_db(tmp_path: Path, tag: int, shared_db: Path):
     err_file = (d / "stderr.log").open("w", encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
     p = subprocess.Popen(
-        [PY, "-m", "allbrain.cli.main", "start", "--project", str(d),
-         "--agent", f"race{tag}", "--db-path", str(shared_db), "--tool-profile", "core"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_file, env=env,
-        text=True, bufsize=1,
+        [
+            PY,
+            "-m",
+            "allbrain.cli.main",
+            "start",
+            "--project",
+            str(d),
+            "--agent",
+            f"race{tag}",
+            "--db-path",
+            str(shared_db),
+            "--tool-profile",
+            "core",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=err_file,
+        env=env,
+        text=True,
+        bufsize=1,
     )
     err_file.close()
     q: queue.Queue[str | None] = queue.Queue()

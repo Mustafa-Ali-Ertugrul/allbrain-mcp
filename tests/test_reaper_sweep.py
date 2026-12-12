@@ -91,15 +91,11 @@ def test_sweep_expired_state_reclaims_leases_locks_and_closes_stale_sessions(tmp
         assert item[1] is None
         assert item[2] is None
 
-        lock = db.execute(
-            text("SELECT released_at FROM pathlockrecord WHERE id = 'lock-expired'")
-        ).fetchone()
+        lock = db.execute(text("SELECT released_at FROM pathlockrecord WHERE id = 'lock-expired'")).fetchone()
         assert lock is not None
         assert lock[0] is not None
 
-        sess = db.execute(
-            text("SELECT status FROM session WHERE id = :sid"), {"sid": session_id}
-        ).fetchone()
+        sess = db.execute(text("SELECT status FROM session WHERE id = :sid"), {"sid": session_id}).fetchone()
         assert sess is not None
         assert sess[0] == "closed"
 
@@ -193,17 +189,11 @@ def test_sweep_expired_state_fences_lease_with_fresh_heartbeat(tmp_path):
     assert counts["items_requeued"] == 0, counts
 
     with open_session(engine) as db:
-        state = db.execute(
-            text("SELECT state FROM workerleaserecord WHERE id = 'lease-fenced'")
-        ).scalar_one()
+        state = db.execute(text("SELECT state FROM workerleaserecord WHERE id = 'lease-fenced'")).scalar_one()
         assert state == "active"
-        item_state = db.execute(
-            text("SELECT state FROM queueitemrecord WHERE id = 'qi-fenced'")
-        ).scalar_one()
+        item_state = db.execute(text("SELECT state FROM queueitemrecord WHERE id = 'qi-fenced'")).scalar_one()
         assert item_state == "leased"
-        session_state = db.execute(
-            text("SELECT status FROM session WHERE id = :sid"), {"sid": session_id}
-        ).scalar_one()
+        session_state = db.execute(text("SELECT status FROM session WHERE id = :sid"), {"sid": session_id}).scalar_one()
         assert session_state == "active"
 
 
@@ -251,13 +241,9 @@ def test_sweep_expired_state_reclaims_lease_when_worker_heartbeat_is_stale(tmp_p
     assert counts["items_requeued"] == 1, counts
 
     with open_session(engine) as db:
-        state = db.execute(
-            text("SELECT state FROM workerleaserecord WHERE id = 'lease-stale'")
-        ).scalar_one()
+        state = db.execute(text("SELECT state FROM workerleaserecord WHERE id = 'lease-stale'")).scalar_one()
         assert state == "expired"
-        item_state = db.execute(
-            text("SELECT state FROM queueitemrecord WHERE id = 'qi-stale'")
-        ).scalar_one()
+        item_state = db.execute(text("SELECT state FROM queueitemrecord WHERE id = 'qi-stale'")).scalar_one()
         assert item_state == "queued"
 
 

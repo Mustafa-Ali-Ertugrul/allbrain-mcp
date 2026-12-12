@@ -105,9 +105,7 @@ def test_0009_merges_cp437_garbled_pair_and_remaps_events(tmp_path: Path) -> Non
         _assert_head(connection, config)
         projects = _projects(connection)
         assert projects == [(1, correct, 100)]
-        events = connection.execute(
-            text("SELECT id, project_id, stream_position FROM event ORDER BY id")
-        ).fetchall()
+        events = connection.execute(text("SELECT id, project_id, stream_position FROM event ORDER BY id")).fetchall()
         assert len(events) == 3
         assert {event.project_id for event in events} == {1}
         positions = [event.stream_position for event in events]
@@ -117,8 +115,7 @@ def test_0009_merges_cp437_garbled_pair_and_remaps_events(tmp_path: Path) -> Non
         assert {row[0] for row in connection.execute(text("SELECT project_id FROM session"))} == {1}
         constraint = connection.execute(
             text(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
-                "AND name = 'uq_event_project_stream_position'"
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_event_project_stream_position'"
             )
         ).scalar_one()
         assert constraint == 1
@@ -194,9 +191,11 @@ def test_0009_merges_case_only_duplicate_and_restores_nocase_index(tmp_path: Pat
         _assert_head(connection, config)
         projects = _projects(connection)
         assert projects == [(1, path, 7)]
-        positions = connection.execute(
-            text("SELECT stream_position FROM event WHERE project_id = 1 ORDER BY stream_position")
-        ).scalars().all()
+        positions = (
+            connection.execute(text("SELECT stream_position FROM event WHERE project_id = 1 ORDER BY stream_position"))
+            .scalars()
+            .all()
+        )
         assert positions == [1, 2]
         index_count = connection.execute(
             text(
@@ -259,9 +258,10 @@ def test_0009_upgrade_head_twice_loses_no_rows(tmp_path: Path) -> None:
     with engine.connect() as connection:
         _assert_head(connection, config)
         assert _projects(connection) == before_projects
-        assert connection.execute(
-            text("SELECT id, project_id, stream_position FROM event ORDER BY id")
-        ).fetchall() == before_events
+        assert (
+            connection.execute(text("SELECT id, project_id, stream_position FROM event ORDER BY id")).fetchall()
+            == before_events
+        )
         assert connection.execute(text("SELECT id, project_id FROM session ORDER BY id")).fetchall() == before_sessions
     engine.dispose()
 
@@ -308,9 +308,7 @@ def test_0009_batch_receipt_collision_deduplicated_before_project_delete(tmp_pat
 
     with engine.connect() as conn:
         _assert_head(conn, config)
-        receipts = conn.execute(
-            text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")
-        ).fetchall()
+        receipts = conn.execute(text("SELECT id, project_id FROM batchreceiptrecord ORDER BY id")).fetchall()
         assert len(receipts) == 1, f"expected exactly one collapsed receipt, got {receipts}"
         assert receipts[0][0] == "receipt-02", f"newest receipt must survive: {receipts}"
         assert receipts[0][1] == 1, f"surviving receipt must repoint to survivor: {receipts}"

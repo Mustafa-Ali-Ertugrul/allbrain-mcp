@@ -81,7 +81,6 @@ def _event_row_by_id(db: DbSession, event_id: str) -> Event | None:
     return Event(**row._mapping) if row is not None else None
 
 
-
 def _apply_path_and_text_filters(
     statement: Any,
     *,
@@ -285,9 +284,7 @@ class EventRepository:
             return 0
         with open_write_session(self.engine) as db:
             if not _status_column_available(db):
-                raise RuntimeError(
-                    "event table is not migrated for aborted status; cannot abort events"
-                )
+                raise RuntimeError("event table is not migrated for aborted status; cannot abort events")
             result = db.execute(
                 update(Event)
                 .where(Event.project_id == project.id, Event.id.in_(event_ids), _active_clause(db))

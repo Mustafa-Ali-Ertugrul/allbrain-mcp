@@ -171,9 +171,7 @@ def _candidate_paths(path: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(candidates))
 
 
-def _select_repair(
-    path: str, raw_key: str, key_to_rows: dict[str, set[int]], own_id: int
-) -> str | None:
+def _select_repair(path: str, raw_key: str, key_to_rows: dict[str, set[int]], own_id: int) -> str | None:
     """Pick the sole unambiguous repair candidate, or None to leave the row alone."""
     qualifying: dict[str, str] = {}
     for candidate, direction in _candidate_paths(path):
@@ -262,18 +260,14 @@ def _apply_project_group(connection, members: list[dict], existing_tables: set[s
         if pid == survivor_id:
             continue
         events = connection.execute(
-            sa.text(
-                "SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"
-            ),
+            sa.text("SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"),
             {"pid": pid},
         ).fetchall()
         position = int(survivor_max)
         for (event_id,) in events:
             position += 1
             connection.execute(
-                sa.text(
-                    "UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"
-                ),
+                sa.text("UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"),
                 {"survivor": survivor_id, "pos": position, "eid": event_id},
             )
         survivor_max = position
@@ -288,9 +282,7 @@ def _apply_project_group(connection, members: list[dict], existing_tables: set[s
                 sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
                 {"survivor": survivor_id, "pid": pid},
             )
-            _deduplicate_collapsed_batch_receipts(
-                connection, survivor_id=survivor_id, duplicate_id=pid
-            )
+            _deduplicate_collapsed_batch_receipts(connection, survivor_id=survivor_id, duplicate_id=pid)
             connection.execute(
                 sa.text("UPDATE batchreceiptrecord SET project_id = :survivor WHERE project_id = :pid"),
                 {"survivor": survivor_id, "pid": pid},
@@ -305,8 +297,7 @@ def _apply_project_group(connection, members: list[dict], existing_tables: set[s
     if survivor_path != survivor["path"]:
         connection.execute(
             sa.text(
-                "UPDATE project SET canonical_project_path = :path, "
-                "next_event_position = :next_position WHERE id = :id"
+                "UPDATE project SET canonical_project_path = :path, next_event_position = :next_position WHERE id = :id"
             ),
             {"path": survivor_path, "next_position": next_event_position, "id": survivor_id},
         )
@@ -335,15 +326,14 @@ def upgrade() -> None:
     existing_indexes = {index["name"] for index in inspector.get_indexes("project")}
     if _INDEX_NAME not in existing_indexes:
         connection.exec_driver_sql(
-            f'CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)'
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
         )
 
     if "event" in existing_tables:
         event_indexes = {index["name"] for index in inspector.get_indexes("event")}
         if _EVENT_CONSTRAINT_NAME not in event_indexes:
             connection.exec_driver_sql(
-                f"CREATE UNIQUE INDEX IF NOT EXISTS {_EVENT_CONSTRAINT_NAME} "
-                f"ON event (project_id, stream_position)"
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {_EVENT_CONSTRAINT_NAME} ON event (project_id, stream_position)"
             )
 
 

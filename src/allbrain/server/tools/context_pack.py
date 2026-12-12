@@ -25,8 +25,6 @@ _EVIDENCE_EVENT_TYPES: frozenset[str] = frozenset({"task_completed", "evidence_r
 _PREVIEW_MAX_CHARS = 180
 
 
-
-
 class GraphContextPackInput(ContextPackInput):
     full_history: bool = Field(default=False, strict=True)
 

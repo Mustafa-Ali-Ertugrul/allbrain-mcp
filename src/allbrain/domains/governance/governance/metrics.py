@@ -40,10 +40,7 @@ class GovernanceMetrics:
                 if isinstance(payload.get("identity_consistency_score"), int | float):
                     identity_scores.append(float(payload["identity_consistency_score"]))
                 constitutional_violations += len(payload.get("constitutional_violations", []) or [])
-            elif (
-                event.type == "governance_post_check_completed"
-                and payload.get("constitutional_violation")
-            ):
+            elif event.type == "governance_post_check_completed" and payload.get("constitutional_violation"):
                 constitutional_violations += 1
 
         counts = Counter(str(item.get("decision")) for item in decisions)

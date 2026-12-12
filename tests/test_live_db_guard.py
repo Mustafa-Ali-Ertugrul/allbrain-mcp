@@ -55,9 +55,7 @@ def test_protected_db_reason_skips_non_file_targets() -> None:
     assert _protected_db_reason(None) is None
     assert _protected_db_reason("") is None
     assert _protected_db_reason(":memory:") is None
-    assert (
-        _protected_db_reason("file:memdb1?mode=memory&cache=shared&uri=true") is None
-    )
+    assert _protected_db_reason("file:memdb1?mode=memory&cache=shared&uri=true") is None
 
 
 def test_init_db_raises_live_database_error_on_repo_db(

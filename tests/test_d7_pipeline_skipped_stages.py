@@ -35,7 +35,7 @@ def test_d7_pipeline_reports_skipped_reflection_chain(tmp_path) -> None:
         objective=_pipeline_objective(),
         execute_mode="event_only",
         enable_meta_reasoning=True,  # foresight not requested
-        enable_uncertainty=True,     # meta_reasoning absent
+        enable_uncertainty=True,  # meta_reasoning absent
         enable_information_seeking=True,
     )
     assert result.ok

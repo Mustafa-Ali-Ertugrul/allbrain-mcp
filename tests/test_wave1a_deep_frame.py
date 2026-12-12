@@ -38,8 +38,7 @@ def test_deep_frame_returns_32602_and_stays_alive(tmp_path: Path, depth: int) ->
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "save_event",
-                       "arguments": {"type": "task_started", "payload": _deep_payload(depth)}},
+            "params": {"name": "save_event", "arguments": {"type": "task_started", "payload": _deep_payload(depth)}},
         }
         p.stdin.write(json.dumps(frame) + "\n")
         p.stdin.flush()
@@ -62,12 +61,10 @@ def _deep_frame(depth: int) -> str:
     the line's head (which carries ``id`` and ``method``) matters for id
     recovery; the deep tail is just nested ``"n": {`` objects.
     """
-    payload = '{"a": 1, "n": ' + '{"n": ' * (depth - 1) + '{}' + '}' * depth
+    payload = '{"a": 1, "n": ' + '{"n": ' * (depth - 1) + "{}" + "}" * depth
     return (
         '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", '
-        '"params": {"name": "save_event", "arguments": {"type": "task_started", "payload": '
-        + payload
-        + "}}}"
+        '"params": {"name": "save_event", "arguments": {"type": "task_started", "payload": ' + payload + "}}}"
     )
 
 

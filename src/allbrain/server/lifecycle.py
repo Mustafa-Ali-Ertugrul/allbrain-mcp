@@ -174,9 +174,7 @@ def _expire_worker_leases(db, *, stamp, reclaim_limit, liveness_limit, max_attem
     """
     live_workers = set(
         db.exec(
-            select(WorkerHeartbeatRecord.worker_id).where(
-                col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit
-            )
+            select(WorkerHeartbeatRecord.worker_id).where(col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit)
         ).all()
     )
     expired = 0

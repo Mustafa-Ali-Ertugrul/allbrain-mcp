@@ -82,6 +82,7 @@ def _deduplicate_collapsed_batch_receipts(
     )
     return int(result.rowcount or 0)
 
+
 # Classic UTF-8-decoded-as-windows-1252 mojibake markers (e.g. ü -> Ã¼).
 _MOJIBAKE_MARKERS = ("Ã", "Â", "ï¿½")
 
@@ -165,9 +166,7 @@ def upgrade() -> None:
     for pid, ppath, next_pos in rows:
         key = _group_key(ppath, raw_keys[pid], all_raw_keys)
         repaired = key != raw_keys[pid]
-        groups.setdefault(key, []).append(
-            {"id": pid, "path": ppath, "next_pos": next_pos or 1, "repaired": repaired}
-        )
+        groups.setdefault(key, []).append({"id": pid, "path": ppath, "next_pos": next_pos or 1, "repaired": repaired})
 
     for members in groups.values():
         if len(members) < 2:
@@ -193,18 +192,14 @@ def upgrade() -> None:
             # survivor's current max to avoid uq_event_project_stream_position
             # collisions, then delete the duplicate project row.
             events = connection.execute(
-                sa.text(
-                    "SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"
-                ),
+                sa.text("SELECT id FROM event WHERE project_id = :pid ORDER BY stream_position ASC, id ASC"),
                 {"pid": pid},
             ).fetchall()
             position = survivor_max
             for (event_id,) in events:
                 position += 1
                 connection.execute(
-                    sa.text(
-                        "UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"
-                    ),
+                    sa.text("UPDATE event SET project_id = :survivor, stream_position = :pos WHERE id = :eid"),
                     {"survivor": survivor_id, "pos": position, "eid": event_id},
                 )
             survivor_max = position
@@ -219,9 +214,7 @@ def upgrade() -> None:
                     sa.text(f"UPDATE {table} SET project_id = :survivor WHERE project_id = :pid"),
                     {"survivor": survivor_id, "pid": pid},
                 )
-            _deduplicate_collapsed_batch_receipts(
-                connection, survivor_id=survivor_id, duplicate_id=pid
-            )
+            _deduplicate_collapsed_batch_receipts(connection, survivor_id=survivor_id, duplicate_id=pid)
             connection.execute(
                 sa.text("UPDATE batchreceiptrecord SET project_id = :survivor WHERE project_id = :pid"),
                 {"survivor": survivor_id, "pid": pid},
@@ -242,7 +235,7 @@ def upgrade() -> None:
     existing_indexes = {index["name"] for index in inspector.get_indexes("project")}
     if _INDEX_NAME not in existing_indexes:
         connection.exec_driver_sql(
-            f'CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)'
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
         )
 
 
