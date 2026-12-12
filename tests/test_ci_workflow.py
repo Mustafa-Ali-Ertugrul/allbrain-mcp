@@ -45,6 +45,28 @@ UNSET_MARKERS = (
     f"Remove-Item Env:{PROJECT_ROOTS_VAR}",
     f"unset {PROJECT_ROOTS_VAR}",
 )
+WORKSPACE_TOKENS = (
+    "$env:GITHUB_WORKSPACE",
+    "${env:GITHUB_WORKSPACE}",
+    "github.workspace",
+    "GITHUB_WORKSPACE",
+)
+HOME_TOKENS = (
+    "$HOME",
+    "${HOME}",
+    "$env:USERPROFILE",
+    "${env:USERPROFILE}",
+    "USERPROFILE",
+)
+TEMP_TOKENS = (
+    "GetTempPath",
+    "$env:TEMP",
+    "${env:TEMP}",
+    "$env:TMP",
+    "${env:TMP}",
+    "runner.temp",
+)
+UNIX_ROOT_MARKERS = ("/home/", "/tmp", "/usr/", "/var/", "/opt/", "/root/")
 
 
 def load_workflow(path: Path = WORKFLOW_PATH) -> dict[str, Any]:
@@ -121,10 +143,6 @@ def matching_run(job: dict[str, Any], prefix: str) -> list[str]:
     return [command for _, _, command in command_lines(job) if command.startswith(prefix)]
 
 
-def command_positions(job: dict[str, Any], predicate: Callable[[str], bool]) -> list[tuple[int, int]]:
-    return [(step, line) for step, line, command in command_lines(job) if predicate(command)]
-
-
 def flag_values(command: str, flag: str) -> list[str]:
     tokens = command.split()
     values = []
@@ -182,26 +200,52 @@ def effective_env(document: dict[str, Any], job: dict[str, Any]) -> dict[str, An
     return merged
 
 
-def looks_like_windows_absolute(component: str) -> bool:
-    return len(component) > 2 and component[0].isalpha() and component[1] == ":" and component[2] in ("\\", "/")
+def unix_style_literal(value: str) -> bool:
+    """True when a literal value references a Unix-only root.
 
-
-def unix_style_project_roots(value: str) -> bool:
-    """True when a project-roots value would break on Windows.
-
-    ``src/allbrain/config.py`` splits on ``;`` on Windows, so the workflow-level
-    value ``/home/runner:/tmp`` collapses to one non-existent root, or to a
-    colon-separated Unix list that no Windows drive can match.
+    ``src/allbrain/config.py`` splits the platform path list on ``;`` on Windows,
+    so the workflow-level value ``/home/runner:/tmp`` is one non-existent root
+    there. The in-step assignment is a PowerShell expression, so this checks for
+    literal Unix path markers rather than the ``::`` in ``[System.IO.Path]``.
     """
-    for part in value.split(";"):
-        component = part.strip()
-        if not component:
-            continue
-        if component.startswith("/"):
-            return True
-        if ":" in component and not looks_like_windows_absolute(component):
-            return True
-    return False
+    return any(marker in value for marker in UNIX_ROOT_MARKERS)
+
+
+def roots_assignment_value(command: str) -> str | None:
+    """Return the right-hand side of ``$env:ALLBRAIN_ALLOWED_PROJECT_ROOTS = ...``."""
+    stripped = command.strip()
+    if not stripped.startswith("$"):
+        return None
+    head, separator, tail = stripped.partition("=")
+    if not separator:
+        return None
+    target = head.strip().rstrip("}").lstrip("$").lstrip("{").lower()
+    if target != f"env:{PROJECT_ROOTS_VAR}".lower():
+        return None
+    return tail.strip()
+
+
+def is_roots_unset(command: str) -> bool:
+    lowered = command.lower()
+    return any(marker.lower() in lowered for marker in UNSET_MARKERS)
+
+
+def project_roots_before_pytest(job: dict[str, Any], initial: Any) -> tuple[Any, bool]:
+    """Model the effective project-roots value at the pytest line.
+
+    Starts from the merged workflow/job env, then applies in-step assignments and
+    removals in execution order. Returns ``(value, pytest_seen)``.
+    """
+    value = initial
+    for _, _, command in command_lines(job):
+        if command.startswith("uv run pytest"):
+            return value, True
+        assigned = roots_assignment_value(command)
+        if assigned is not None:
+            value = assigned
+        elif is_roots_unset(command):
+            value = None
+    return value, False
 
 
 def continue_on_error_entries(document: dict[str, Any]) -> list[str]:
@@ -251,28 +295,42 @@ def assert_no_services(job: dict[str, Any]) -> None:
 
 
 def assert_windows_project_roots(document: dict[str, Any]) -> None:
-    """Reject an inherited Unix-only ``ALLBRAIN_ALLOWED_PROJECT_ROOTS`` on Windows.
+    """Require the checkout in the effective project roots when pytest runs.
 
-    ``tests/conftest.py`` uses ``os.environ.setdefault``, so the workflow-level
-    value reaches Windows unchanged unless the job overrides or unsets it.
+    ``tests/conftest.py`` uses ``os.environ.setdefault`` and its default is only
+    ``{Path.home(), tempfile.gettempdir()}``; both live on ``C:``. The checkout
+    (``GITHUB_WORKSPACE``, also the cwd) is on ``D:\\a\\<repo>\\<repo>``, so a
+    bare removal leaves the repo outside the allowlist and repo-cwd tests fail
+    with ``PathTraversalError`` on Windows only.
     """
     job = windows_job(document)
-    value = effective_env(document, job).get(PROJECT_ROOTS_VAR)
-    if value is None or value == "":
-        return
-    assert isinstance(value, str), f"{PROJECT_ROOTS_VAR} must be a string, got {value!r}"
-    if not unix_style_project_roots(value):
-        return
-    reason = (
-        f"{WINDOWS_JOB} inherits Unix-style {PROJECT_ROOTS_VAR}={value!r} and never unsets it "
-        "before pytest; on Windows that value is one non-existent root, so conftest's "
-        "home/temp default never applies"
+    initial = effective_env(document, job).get(PROJECT_ROOTS_VAR)
+    value, pytest_seen = project_roots_before_pytest(job, initial)
+    assert pytest_seen, f"{WINDOWS_JOB} has no uv run pytest command"
+    assert value is None or isinstance(value, str), f"{PROJECT_ROOTS_VAR} must be a string, got {value!r}"
+    missing_message = (
+        f"{WINDOWS_JOB} must set {PROJECT_ROOTS_VAR} before pytest to a ';'-joined value "
+        "including the checkout (workspace), the user home and the temp dir; a bare "
+        "Remove-Item drops the D: checkout and repo-cwd tests fail with PathTraversalError"
     )
-    unset = command_positions(job, lambda command: any(marker in command for marker in UNSET_MARKERS))
-    pytest_positions = command_positions(job, lambda command: command.startswith("uv run pytest"))
-    assert unset, reason
-    assert pytest_positions, reason
-    assert min(unset) < min(pytest_positions), reason
+    if not value:
+        raise AssertionError(missing_message)
+    assert not unix_style_literal(value), (
+        f"{WINDOWS_JOB} effective {PROJECT_ROOTS_VAR} at pytest time must not be a Unix-style value, got {value!r}"
+    )
+    missing = [
+        label
+        for label, tokens in (
+            ("checkout workspace", WORKSPACE_TOKENS),
+            ("user home", HOME_TOKENS),
+            ("temp dir", TEMP_TOKENS),
+        )
+        if not any(token in value for token in tokens)
+    ]
+    assert not missing, f"{missing_message}; missing {missing} in {value!r}"
+    assert ";" in value, (
+        f"{WINDOWS_JOB} {PROJECT_ROOTS_VAR} must join roots with a Windows ';' separator, got {value!r}"
+    )
 
 
 def assert_windows_sync(job: dict[str, Any]) -> None:
@@ -360,7 +418,7 @@ def test_windows_integration_service_urls_are_unset() -> None:
     assert_integration_urls_unset(job)
 
 
-def test_windows_project_roots_are_overridden_or_unset() -> None:
+def test_windows_project_roots_include_checkout() -> None:
     assert_windows_project_roots(load_workflow())
 
 
@@ -451,38 +509,44 @@ def _disable_parallelism(document: dict[str, Any]) -> None:
     _rewrite_pytest_step(document, lambda run: run.replace("-n auto", "-n 0"))
 
 
-def _strip_roots_unset(document: dict[str, Any]) -> None:
+def _strip_roots_assignment(document: dict[str, Any]) -> None:
     job = windows_job(document)
     for step in job["steps"]:
         run = step.get("run") if isinstance(step, dict) else None
-        if isinstance(run, str) and any(marker in run for marker in UNSET_MARKERS):
-            step["run"] = "\n".join(
-                line for line in run.splitlines() if not any(marker in line for marker in UNSET_MARKERS)
-            )
+        if isinstance(run, str):
+            step["run"] = "\n".join(line for line in run.splitlines() if roots_assignment_value(line) is None)
 
 
-def _rename_roots_unset_target(document: dict[str, Any]) -> None:
+def _roots_assignment_missing_workspace(document: dict[str, Any]) -> None:
+    _rewrite_pytest_step(document, lambda run: run.replace(", $env:GITHUB_WORKSPACE", ""))
+
+
+def _roots_assignment_after_pytest(document: dict[str, Any]) -> None:
     job = windows_job(document)
     for step in job["steps"]:
         run = step.get("run") if isinstance(step, dict) else None
-        if isinstance(run, str) and UNSET_MARKERS[0] in run:
-            step["run"] = run.replace(UNSET_MARKERS[0], "Remove-Item Env:ALLBRAIN_OTHER_VAR")
-
-
-def _unset_roots_after_pytest(document: dict[str, Any]) -> None:
-    job = windows_job(document)
-    for step in job["steps"]:
-        run = step.get("run") if isinstance(step, dict) else None
-        if not isinstance(run, str) or not any(marker in run for marker in UNSET_MARKERS):
+        if not isinstance(run, str):
             continue
-        unset = [line for line in run.splitlines() if any(marker in line for marker in UNSET_MARKERS)]
-        rest = [line for line in run.splitlines() if not any(marker in line for marker in UNSET_MARKERS)]
-        step["run"] = "\n".join(rest + unset)
+        assignment = [line for line in run.splitlines() if roots_assignment_value(line) is not None]
+        rest = [line for line in run.splitlines() if roots_assignment_value(line) is None]
+        if assignment:
+            step["run"] = "\n".join(rest + assignment)
+
+
+def _roots_unix_value(document: dict[str, Any]) -> None:
+    job = windows_job(document)
+    for step in job["steps"]:
+        run = step.get("run") if isinstance(step, dict) else None
+        if isinstance(run, str):
+            step["run"] = "\n".join(
+                f"$env:{PROJECT_ROOTS_VAR} = '/home/runner:/tmp'" if roots_assignment_value(line) is not None else line
+                for line in run.splitlines()
+            )
 
 
 def _set_windows_roots_override(document: dict[str, Any]) -> None:
     job = windows_job(document)
-    job.setdefault("env", {})[PROJECT_ROOTS_VAR] = r"C:\Users\runneradmin;C:\Windows\Temp"
+    job.setdefault("env", {})[PROJECT_ROOTS_VAR] = "${{ github.workspace }};${{ env.USERPROFILE }};${{ runner.temp }}"
 
 
 def _add_services(document: dict[str, Any]) -> None:
@@ -516,9 +580,10 @@ DRIFT_MUTATIONS: tuple[tuple[str, Mutation, str], ...] = (
     ("coverage-gate", _lower_coverage_gate, "cov-fail-under=84"),
     ("parallelism", _disable_parallelism, "-n auto"),
     ("services", _add_services, "service containers"),
-    ("roots-unset-stripped", _strip_roots_unset, "never unsets it before pytest"),
-    ("roots-unset-wrong-variable", _rename_roots_unset_target, "never unsets it before pytest"),
-    ("roots-unset-after-pytest", _unset_roots_after_pytest, "never unsets it before pytest"),
+    ("roots-assignment-stripped", _strip_roots_assignment, "Unix-style"),
+    ("roots-assignment-missing-workspace", _roots_assignment_missing_workspace, "missing"),
+    ("roots-assignment-after-pytest", _roots_assignment_after_pytest, "Unix-style"),
+    ("roots-unix-value", _roots_unix_value, "Unix-style"),
     (
         "url-postgres",
         _make_url_factory("ALLBRAIN_TEST_POSTGRES_URL", "postgresql://localhost:5432/allbrain"),
@@ -562,11 +627,11 @@ def test_contract_rejects_drift(contract_copy: Path, mutator: Mutation, message:
         assert_windows_contract(contract_copy)
 
 
-def test_windows_project_roots_accepts_windows_override(contract_copy: Path) -> None:
-    """A job-level Windows-path override is accepted, so the guard is not 'unset or fail'."""
+def test_windows_project_roots_accepts_job_level_override(contract_copy: Path) -> None:
+    """A job-level env value that references the workspace is accepted too."""
     document = copy.deepcopy(load_workflow(contract_copy))
     _set_windows_roots_override(document)
-    _strip_roots_unset(document)
+    _strip_roots_assignment(document)
     write_workflow(document, contract_copy)
     assert_windows_contract(contract_copy)
 

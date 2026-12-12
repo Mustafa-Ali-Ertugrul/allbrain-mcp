@@ -28,18 +28,25 @@ The contract pinned by the test:
 | Sync | `uv sync --group dev`, no `--extra postgres` and no `--extra distributed` |
 | Tests | `uv run pytest` includes `--cov`, `--cov-fail-under=84`, and `-n auto` |
 | Services | no `services:` block; `ALLBRAIN_TEST_POSTGRES_URL`, `ALLBRAIN_TEST_REDIS_URL`, `ALLBRAIN_TEST_AMQP_URL` are empty or unset |
-| Project roots | the effective `ALLBRAIN_ALLOWED_PROJECT_ROOTS` (job env overriding workflow env) is unset, empty, or free of Unix-style paths, or the pytest step removes it first |
+| Project roots | at the pytest line, the effective `ALLBRAIN_ALLOWED_PROJECT_ROOTS` (workflow env, then job env, then in-step assignment/removal) is a `;`-joined value that includes the checkout workspace, the user home and the temp dir, and has no Unix-style paths |
 
 The workflow-level `env.ALLBRAIN_ALLOWED_PROJECT_ROOTS: "/home/runner:/tmp"` is
 correct for the Ubuntu jobs but wrong on Windows: `tests/conftest.py` uses
 `os.environ.setdefault`, so the inherited value is not replaced, and
 `src/allbrain/config.py` splits the platform path list on `;` on Windows. The
 inherited value therefore stays one non-existent root (`/home/runner:/tmp`), and
-tests that canonicalise a `tmp_path` project fail with `PathTraversalError`. The
-`windows-test` pytest step removes the variable in its own `pwsh` shell before
-running pytest, so conftest's default (user home plus `tempfile.gettempdir()`,
-joined with `;`) applies. The workflow-level env and every other job are
-unchanged.
+tests that canonicalise a `tmp_path` project fail with `PathTraversalError`.
+
+Removing the variable alone is not enough. On `windows-latest` the checkout
+(`GITHUB_WORKSPACE`, also the cwd) is on `D:\a\<repo>\<repo>`, while conftest's
+fallback default is only the user home and `tempfile.gettempdir()`, both on
+`C:`. Tests such as `tests/test_cli_doctor_inventory.py` and
+`tests/test_cli_ops_fixes.py` use the repo cwd as a project (`--project "."`),
+so they would still fail on Windows only. The `windows-test` pytest step
+therefore runs in its own `pwsh` shell and, immediately before pytest, builds a
+Windows `;`-joined allowlist from `$HOME`,
+`[System.IO.Path]::GetTempPath()` and `$env:GITHUB_WORKSPACE`. The workflow-level
+env and every other job are unchanged.
 
 Every check reads the parsed YAML document, so the tests do not depend on the
 file's indentation or line endings. PyYAML is a locked dependency in this
@@ -50,9 +57,10 @@ The test also mutates parsed copies of the workflow (wrong runner, missing or
 extra needs, shrunken or grown matrix, added extras, changed sync group,
 duplicated sync step, lowered coverage gate, removed `-n auto`,
 `continue-on-error` on the job and on another job's step, added services,
-non-empty service URLs, a stripped, renamed, or misordered project-roots unset,
-renamed job) and asserts each mutation is rejected for the expected reason, so
-the guard cannot silently become vacuous.
+non-empty service URLs, a stripped roots assignment, an assignment missing the
+workspace, an assignment placed after pytest, a Unix-style roots value, renamed
+job) and asserts each mutation is rejected for the expected reason, so the guard
+cannot silently become vacuous.
 
 **Boundary:** local preflight validates the committed YAML contract only. It
 does not execute the workflow, does not resolve dependencies on a Windows
