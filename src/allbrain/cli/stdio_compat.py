@@ -16,6 +16,42 @@ import anyio
 # so this never recurses no matter how deep the frame nests.
 _ID_RE = re.compile(r'"id"\s*:\s*(".*?"|\d+)')
 
+# Chosen above the sanitize depth cap (32) and below the shallowest platform parser boundary.
+_MAX_REQUEST_NESTING_DEPTH = 64
+
+
+def _exceeds_nesting_depth(line: str, limit: int) -> bool:
+    """Return True when *line* nests ``{``/``[`` deeper than *limit*.
+
+    Non-recursive, and string-aware so braces inside JSON strings (payload
+    text) are not counted.  Normal frames exit on the cheap bracket count before
+    the character scan runs.  Keeping the boundary server-side makes the -32602
+    reply independent of platform stack sizes; the sanitize limit caps accepted
+    payloads at 32, well under this limit.
+    """
+    if line.count("{") + line.count("[") <= limit:
+        return False
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in line:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "}]":
+            depth -= 1
+    return False
+
 
 def patch_stdio_newlines_for_windows() -> None:
     """Patch the tested FastMCP/MCP stdio symbols only where required.
@@ -69,6 +105,8 @@ def patch_stdio_newlines_for_windows() -> None:
                 async with read_stream_writer:
                     async for line in stdin:
                         try:
+                            if _exceeds_nesting_depth(line, _MAX_REQUEST_NESTING_DEPTH):
+                                raise ValueError("request nesting depth exceeds the accepted limit")
                             message = types.JSONRPCMessage.model_validate_json(line)
                         except Exception as exc:
                             request_id = _recover_jsonrpc_request_id(line)

@@ -77,6 +77,17 @@ _LEGACY_CODECS = ("cp437", "cp850", "latin-1", "cp1252")
 _LOGGER = logging.getLogger(__name__)
 
 
+def _create_case_insensitive_unique_index(connection: sa.Connection) -> None:
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
+        )
+    else:
+        connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (lower(canonical_project_path))"
+        )
+
+
 def _deduplicate_collapsed_batch_receipts(
     connection: sa.Connection,
     *,
@@ -325,9 +336,7 @@ def upgrade() -> None:
 
     existing_indexes = {index["name"] for index in inspector.get_indexes("project")}
     if _INDEX_NAME not in existing_indexes:
-        connection.exec_driver_sql(
-            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
-        )
+        _create_case_insensitive_unique_index(connection)
 
     if "event" in existing_tables:
         event_indexes = {index["name"] for index in inspector.get_indexes("event")}

@@ -365,7 +365,7 @@ def test_0008_batch_receipt_collision_deduplicated_before_project_delete(tmp_pat
     connection.exec_driver_sql(
         "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
         "VALUES (2, :p, 'second', '2026-01-01', '2026-01-01', 10)",
-        {"p": path.lower()},
+        {"p": path.upper()},
     )
     connection.exec_driver_sql(
         "INSERT INTO session (id, project_id, agent_name, started_at, status) "

@@ -47,6 +47,17 @@ _PROJECT_FK_TABLES = (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _create_case_insensitive_unique_index(connection: sa.Connection) -> None:
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
+        )
+    else:
+        connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (lower(canonical_project_path))"
+        )
+
+
 def _deduplicate_collapsed_batch_receipts(
     connection: sa.Connection,
     *,
@@ -234,9 +245,7 @@ def upgrade() -> None:
     # 2. Case-insensitive unique index so duplicates cannot be re-inserted.
     existing_indexes = {index["name"] for index in inspector.get_indexes("project")}
     if _INDEX_NAME not in existing_indexes:
-        connection.exec_driver_sql(
-            f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} ON project (canonical_project_path COLLATE NOCASE)"
-        )
+        _create_case_insensitive_unique_index(connection)
 
 
 def downgrade() -> None:

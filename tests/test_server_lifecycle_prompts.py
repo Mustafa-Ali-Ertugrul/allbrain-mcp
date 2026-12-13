@@ -105,7 +105,10 @@ async def test_cleanup_loop_skips_reconcile_after_host_suspend(wall_elapsed, exp
         patch("allbrain.server.lifecycle.time.time", side_effect=lambda: next(clock)),
     ):
         task = asyncio.create_task(_cleanup_loop(ctx))
-        await asyncio.sleep(0.1)
+        for _ in range(500):
+            if ctx.record_cleanup_run.called:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

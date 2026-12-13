@@ -5,7 +5,7 @@ import unicodedata
 from ctypes import wintypes
 from pathlib import Path
 
-from sqlalchemy import func
+from sqlalchemy import ColumnElement, func
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DbSession
@@ -106,6 +106,12 @@ def _normalize_project_key(project_path: str | Path) -> str:
     return _expand_short_path_names(canonical)
 
 
+def _case_insensitive_path_eq(column: ColumnElement[str], value: str, dialect_name: str) -> ColumnElement[bool]:
+    if dialect_name == "sqlite":
+        return column.collate("NOCASE") == value
+    return func.lower(column) == func.lower(value)
+
+
 def _alias_key_for(db: DbSession, project_path: str | Path) -> str | None:
     """Guard rule 3b: mojibake repair that matches a stored project row key.
 
@@ -121,8 +127,11 @@ def _alias_key_for(db: DbSession, project_path: str | Path) -> str | None:
     if repaired is None:
         return None
     repaired_key = _normalize_project_key(repaired)
+    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
     row = db.exec(
-        select(Project.canonical_project_path).where(Project.canonical_project_path.collate("NOCASE") == repaired_key)
+        select(Project.canonical_project_path).where(
+            _case_insensitive_path_eq(Project.canonical_project_path, repaired_key, dialect_name)
+        )
     ).first()
     return row if row is not None else None
 
@@ -198,8 +207,10 @@ class ProjectRepository:
         lookup if the insert collides on the unique canonical path.
         """
         canonical_path = self.resolve_project_path(project_path)
+        dialect_name = self.engine.dialect.name
         lookup_key = _alias_key_for(db, project_path) or canonical_path
-        project = db.exec(select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)).first()
+        path_lookup = _case_insensitive_path_eq(Project.canonical_project_path, lookup_key, dialect_name)
+        project = db.exec(select(Project).where(path_lookup)).first()
         if project is not None:
             return project
 
@@ -217,9 +228,7 @@ class ProjectRepository:
         except IntegrityError:
             # Another writer created the project between our lookup and insert.
             stale = project
-            project = db.exec(
-                select(Project).where(Project.canonical_project_path.collate("NOCASE") == lookup_key)
-            ).first()
+            project = db.exec(select(Project).where(path_lookup)).first()
             if project is None:
                 raise
             # A nested rollback does not necessarily remove the transient
