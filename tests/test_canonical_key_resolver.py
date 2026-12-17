@@ -305,19 +305,27 @@ def test_pre0013_resolver_legacy_and_alias_without_key_column(tmp_path):
     """Pre-0013: exact/case/backslash spellings resolve via the legacy path
     without ever selecting the absent ``key`` column."""
     repo, engine = _make_pre0013_repo(tmp_path)
-    _add_project_raw_pre0013(engine, 1, "C:/Users/Ali/Legacy", "one")
+    legacy_root = tmp_path / "Legacy"
+    legacy_root.mkdir()
+    # Forward-slash stored spelling of a real directory under tmp_path, so the
+    # path is inside every platform's allowed roots (get_project_by_path
+    # canonicalizes and enforces containment) while still exercising the
+    # legacy slash/backslash/case normalization.
+    stored_path = repo.projects.resolve_project_path(legacy_root).replace("\\", "/")
+    _add_project_raw_pre0013(engine, 1, stored_path, "one")
     try:
         with open_session(engine) as db:
-            found = resolve_project_by_key(db, "C:/Users/Ali/Legacy")
+            found = resolve_project_by_key(db, stored_path)
             assert found is not None and found.id == 1
             # The derived in-memory key matches what 0013 will backfill.
-            assert found.key == _compute_project_key("C:/Users/Ali/Legacy")
-            by_case = resolve_project_by_key(db, "c:/users/ali/legacy")
+            assert found.key == _compute_project_key(stored_path)
+            by_case = resolve_project_by_key(db, stored_path.lower())
             assert by_case is not None and by_case.id == 1
-            by_backslashes = resolve_project_by_key(db, "C:\\Users\\Ali\\Legacy\\")
+            by_backslashes = resolve_project_by_key(db, stored_path.replace("/", "\\") + "\\")
             assert by_backslashes is not None and by_backslashes.id == 1
-            assert resolve_project_by_key(db, "C:/Users/Ali/NoSuch") is None
-            assert repo.get_project_by_path("C:/Users/Ali/Legacy") is not None
+            missing_path = repo.projects.resolve_project_path(tmp_path / "NoSuch").replace("\\", "/")
+            assert resolve_project_by_key(db, missing_path) is None
+            assert repo.get_project_by_path(legacy_root) is not None
     finally:
         engine.dispose()
 
