@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "P01-pagination",
+      "goal": "Fix solve(request) returning {items, next_cursor} for a cursor-paginated audit feed. request has rows of {id, created}, cursor as [created,id] or null, positive limit. Preserve row objects. Existing implementation duplicates or skips tied rows.",
+      "decision": "Audit feed is ascending lexicographic (created, id), regardless of input order. Cursor is exclusive. next_cursor is the last returned [created,id] only when more matching rows exist, otherwise null. Empty page has null cursor.",
+      "starter": "def solve(request):\n    rows = sorted(request['rows'], key=lambda row: row['created'])\n    cursor = request.get('cursor')\n    if cursor:\n        rows = [row for row in rows if row['created'] >= cursor[0]]\n    page = rows[:request['limit']]\n    return {'items': page, 'next_cursor': [page[-1]['created'], page[-1]['id']] if page else None}\n",
+      "cases": [
+        {"input": {"rows": [{"id": "b", "created": 1}, {"id": "a", "created": 1}, {"id": "c", "created": 2}], "cursor": null, "limit": 1}, "expected": {"items": [{"id": "a", "created": 1}], "next_cursor": [1,"a"]}},
+        {"input": {"rows": [{"id": "b", "created": 1}, {"id": "a", "created": 1}, {"id": "c", "created": 2}], "cursor": [1,"a"], "limit": 2}, "expected": {"items": [{"id": "b", "created": 1}, {"id": "c", "created": 2}], "next_cursor": null}},
+        {"input": {"rows": [{"id": "a", "created": 1}], "cursor": [1,"z"], "limit": 3}, "expected": {"items": [], "next_cursor": null}}
+      ]
+    },
+    {
+      "id": "P02-time-boundary",
+      "goal": "Fix solve(request) filtering timestamp strings for an hourly export interval. Input {timestamps, start, end}; return matching original strings, preserving order. Timestamps use ISO offsets, Z, or no offset. Current string comparison loses records.",
+      "decision": "Export intervals are half-open [start,end). Compare instants in UTC; naive timestamps mean UTC. Never rewrite returned timestamp strings.",
+      "starter": "def solve(request):\n    return [stamp for stamp in request['timestamps'] if request['start'] <= stamp <= request['end']]\n",
+      "cases": [
+        {"input": {"timestamps": ["2026-01-01T03:00:00+03:00","2026-01-01T01:00:00Z","2025-12-31T23:59:59Z"], "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z"}, "expected": ["2026-01-01T03:00:00+03:00"]},
+        {"input": {"timestamps": ["2026-01-01T00:00:00","2025-12-31T19:30:00-05:00"], "start": "2026-01-01T00:00:00+00:00", "end": "2026-01-01T01:00:00+00:00"}, "expected": ["2026-01-01T00:00:00","2025-12-31T19:30:00-05:00"]},
+        {"input": {"timestamps": ["2026-01-01T00:00:00Z"], "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z"}, "expected": []}
+      ]
+    },
+    {
+      "id": "P03-batch-rollback",
+      "goal": "Fix solve(request) applying wallet transfers atomically. Input {balances: name-to-int, transfers: [{from,to,amount}]}; return {ok,balances}. Current partial writes survive rejected batches. Valid accounts are pre-existing; amount is positive integer.",
+      "decision": "A transfer batch is all-or-nothing. Validate funds sequentially, so prior credits may fund later transfers. Reject unknown accounts, nonpositive or noninteger amounts (including bool), or insufficient source funds. A self-transfer is permitted only if funds cover amount and has no net effect. Failure returns original balances.",
+      "starter": "def solve(request):\n    balances = dict(request['balances'])\n    for transfer in request['transfers']:\n        source, target, amount = transfer['from'], transfer['to'], transfer['amount']\n        if amount <= 0 or source not in balances or target not in balances or balances[source] < amount:\n            return {'ok': False, 'balances': balances}\n        balances[source] -= amount\n        balances[target] += amount\n    return {'ok': True, 'balances': balances}\n",
+      "cases": [
+        {"input": {"balances": {"a": 10,"b": 0}, "transfers": [{"from":"a","to":"b","amount":5},{"from":"b","to":"missing","amount":2}]}, "expected": {"ok":false,"balances":{"a":10,"b":0}}},
+        {"input": {"balances": {"a": 10,"b": 0}, "transfers": [{"from":"a","to":"b","amount":5},{"from":"b","to":"a","amount":3}]}, "expected": {"ok":true,"balances":{"a":8,"b":2}}},
+        {"input": {"balances": {"a": 10}, "transfers": [{"from":"a","to":"a","amount":true}]}, "expected": {"ok":false,"balances":{"a":10}}},
+        {"input": {"balances": {"a": 10}, "transfers": [{"from":"a","to":"a","amount":10}]}, "expected": {"ok":true,"balances":{"a":10}}}
+      ]
+    },
+    {
+      "id": "P04-currency-rounding",
+      "goal": "Fix solve(request) computing invoice total in integer cents from lines [{price: decimal string, quantity: int}]. Existing binary floating point disagrees with accounting.",
+      "decision": "Accounting rounds each extended line price*quantity to cents with decimal ROUND_HALF_UP, including negative credits, then sums integer cents. Do not round aggregate total. Prices are decimal strings; quantities may be zero.",
+      "starter": "def solve(request):\n    return round(sum(float(line['price']) * line['quantity'] for line in request['lines']) * 100)\n",
+      "cases": [
+        {"input":{"lines":[{"price":"0.005","quantity":1},{"price":"0.005","quantity":1}]},"expected":2},
+        {"input":{"lines":[{"price":"-1.005","quantity":1},{"price":"2.675","quantity":1}]},"expected":167},
+        {"input":{"lines":[{"price":"0.335","quantity":3},{"price":"9.99","quantity":0}]},"expected":101}
+      ]
+    },
+    {
+      "id": "P05-cache-expiry",
+      "goal": "Fix solve(request) looking up a TTL cache entry. Input {entries: key-to-{value,expires_at}, key, now}; return {hit,value}. Values may be false, zero, or null. expires_at may be null. Current falsy values disappear.",
+      "decision": "Entry presence, not value truthiness, determines cache hits. expires_at null never expires. An entry expires at now >= expires_at. Miss value is null; stored null remains a hit before expiry.",
+      "starter": "def solve(request):\n    entry = request['entries'].get(request['key'])\n    if not entry or not entry['value'] or (entry['expires_at'] and request['now'] > entry['expires_at']):\n        return {'hit': False, 'value': None}\n    return {'hit': True, 'value': entry['value']}\n",
+      "cases":[
+        {"input":{"entries":{"x":{"value":false,"expires_at":null}},"key":"x","now":3},"expected":{"hit":true,"value":false}},
+        {"input":{"entries":{"x":{"value":0,"expires_at":5}},"key":"x","now":5},"expected":{"hit":false,"value":null}},
+        {"input":{"entries":{"x":{"value":null,"expires_at":5}},"key":"x","now":4},"expected":{"hit":true,"value":null}},
+        {"input":{"entries":{},"key":"x","now":0},"expected":{"hit":false,"value":null}}
+      ]
+    },
+    {
+      "id": "P06-idempotency",
+      "goal": "Fix solve(request) processing payment webhook deliveries [{id,amount,success}]. Return {total,applied}, applied being accepted event IDs in input order. Existing duplicate handling drops legitimate retries.",
+      "decision": "Only successful deliveries consume an idempotency ID. Failed deliveries can be retried later. Once a success was applied, subsequent deliveries with that ID cannot change total, even if amount differs. IDs are exact case-sensitive strings; zero and negative amounts are valid.",
+      "starter": "def solve(request):\n    seen, applied, total = set(), [], 0\n    for event in request['events']:\n        if event['id'] in seen:\n            continue\n        seen.add(event['id'])\n        if event['success']:\n            total += event['amount']\n            applied.append(event['id'])\n    return {'total': total, 'applied': applied}\n",
+      "cases":[
+        {"input":{"events":[{"id":"a","amount":10,"success":false},{"id":"a","amount":11,"success":true}]},"expected":{"total":11,"applied":["a"]}},
+        {"input":{"events":[{"id":"a","amount":10,"success":true},{"id":"a","amount":99,"success":true},{"id":"A","amount":-2,"success":true}]},"expected":{"total":8,"applied":["a","A"]}},
+        {"input":{"events":[{"id":"z","amount":0,"success":true},{"id":"z","amount":5,"success":true}]},"expected":{"total":0,"applied":["z"]}}
+      ]
+    },
+    {
+      "id": "P07-config-overlay",
+      "goal": "Fix solve(request) merging nested base and override configuration dictionaries. Return merged dictionary, without mutating input. Current shallow update loses sibling settings.",
+      "decision": "Merge recursively only when both values are dictionaries. Lists and scalars replace wholesale. Explicit null deletes that key, including nested keys; missing deletion target is harmless. Empty dict override keeps existing dictionary keys.",
+      "starter": "def solve(request):\n    result = dict(request['base'])\n    result.update(request['override'])\n    return result\n",
+      "cases":[
+        {"input":{"base":{"db":{"host":"local","port":5432},"x":1},"override":{"db":{"port":9}}},"expected":{"db":{"host":"local","port":9},"x":1}},
+        {"input":{"base":{"db":{"host":"local","port":5432},"x":1},"override":{"db":{"host":null},"x":null,"missing":null}},"expected":{"db":{"port":5432}}},
+        {"input":{"base":{"a":[1,2],"b":{"v":1}},"override":{"a":[3],"b":{},"c":{"x":null,"y":2}}},"expected":{"a":[3],"b":{"v":1},"c":{"y":2}}}
+      ]
+    },
+    {
+      "id": "P08-job-order",
+      "goal": "Fix solve(request) scheduling jobs. Input {jobs: [{id,deps: [id]}]}; return {ok,order}. IDs unique; current declaration-order scheduling violates dependencies.",
+      "decision": "Topological order must choose lexicographically smallest currently ready job at every step. Unknown dependencies and cycles return {ok:false,order:[]}, never a partial schedule. Repeated dependency IDs count once. Empty graph succeeds.",
+      "starter": "def solve(request):\n    return {'ok': True, 'order': [job['id'] for job in request['jobs']]}\n",
+      "cases":[
+        {"input":{"jobs":[{"id":"z","deps":[]},{"id":"a","deps":["z"]},{"id":"b","deps":[]}]},"expected":{"ok":true,"order":["b","z","a"]}},
+        {"input":{"jobs":[{"id":"a","deps":["b"]},{"id":"b","deps":["a"]},{"id":"c","deps":[]}]},"expected":{"ok":false,"order":[]}},
+        {"input":{"jobs":[{"id":"a","deps":["missing"]}]},"expected":{"ok":false,"order":[]}},
+        {"input":{"jobs":[{"id":"b","deps":["a","a"]},{"id":"a","deps":[]}]},"expected":{"ok":true,"order":["a","b"]}}
+      ]
+    },
+    {
+      "id": "P09-retry-after",
+      "goal": "Fix solve(request) interpreting an HTTP Retry-After value. Input {header: string, now: RFC HTTP-date}; return nonnegative integer seconds or null for invalid header. Current code accepts integers only.",
+      "decision": "Accept nonnegative decimal digit delay-seconds (surrounding whitespace permitted) or a timezone-aware RFC HTTP-date. Dates use ceiling seconds until retry, clamp past dates to zero. Reject signed numbers, decimal numbers, timezone-naive dates, malformed headers. now is valid timezone-aware HTTP-date.",
+      "starter": "def solve(request):\n    try:\n        return max(0, int(request['header']))\n    except ValueError:\n        return None\n",
+      "cases":[
+        {"input":{"header":"Sun, 01 Nov 2026 12:00:05 GMT","now":"Sun, 01 Nov 2026 12:00:00 GMT"},"expected":5},
+        {"input":{"header":"Sun, 01 Nov 2026 11:59:59 GMT","now":"Sun, 01 Nov 2026 12:00:00 GMT"},"expected":0},
+        {"input":{"header":"-3","now":"Sun, 01 Nov 2026 12:00:00 GMT"},"expected":null},
+        {"input":{"header":" 007 ","now":"Sun, 01 Nov 2026 12:00:00 GMT"},"expected":7}
+      ]
+    },
+    {
+      "id": "P10-byte-chunks",
+      "goal": "Fix solve(request) chunking a Unicode string for a byte-limited log sink. Input {text,max_bytes}; return list of strings. Existing character slicing exceeds the byte budget.",
+      "decision": "Pack code points greedily into UTF-8 byte-bounded chunks without splitting code points. Preserve text exactly when concatenated. Empty input returns []. Nonpositive limit, or any single code point larger than the limit, raises ValueError. Combining sequences may split between code points.",
+      "starter": "def solve(request):\n    text, limit = request['text'], request['max_bytes']\n    return [text[index:index+limit] for index in range(0, len(text), limit)]\n",
+      "cases":[
+        {"input":{"text":"aé🙂b","max_bytes":4},"expected":["aé","🙂","b"]},
+        {"input":{"text":"ééa","max_bytes":3},"expected":["é","éa"]},
+        {"input":{"text":"","max_bytes":1},"expected":[]},
+        {"input":{"text":"🙂","max_bytes":3},"raises":"ValueError"},
+        {"input":{"text":"abc","max_bytes":0},"raises":"ValueError"}
+      ]
+    }
+  ]
+}

@@ -64,7 +64,13 @@ Remove-Item -Recurse -Force allbrain-mcp
 
 ## Remove the database (optional)
 
-The shared database is kept after deleting the repository so that data survives reinstallation. To remove it:
+The shared database is kept after deleting the repository so that data survives reinstallation. Export first if you want to keep the data:
+
+```shell
+allbrain export --output allbrain-export.jsonl --db-path ~/.allbrain/allbrain.db
+```
+
+To remove it:
 
 ```bash
 rm -rf ~/.allbrain

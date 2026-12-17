@@ -5,6 +5,7 @@ from typing import Any
 
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
+from allbrain.security.quarantine import filter_quarantined
 
 _LIFECYCLE_TYPES = {
     EventType.TOOL_CALL.value,
@@ -22,7 +23,9 @@ def build_session_summary(
     reason: str,
     git: dict[str, Any] | None = None,
     ended_at: datetime | None = None,
+    promoted_ids: set[str] | None = None,
 ) -> dict[str, Any]:
+    events = filter_quarantined(events, promoted_ids)
     semantic = [event for event in events if event.type not in _LIFECYCLE_TYPES]
     goals: list[str] = []
     task_ids: list[str] = []

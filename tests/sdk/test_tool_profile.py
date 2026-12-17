@@ -10,6 +10,8 @@ PROFILES: tuple[ToolProfile, ...] = (
     "memory",
     "collaboration",
     "reasoning",
+    "coding",
+    "research",
     "core",
     "full",
 )

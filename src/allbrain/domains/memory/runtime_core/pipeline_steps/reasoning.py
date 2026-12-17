@@ -114,19 +114,34 @@ class ReasoningStep:
         payload = state.foresight or {}
         best_payload = payload["best_plan"]
         best = FuturePlan.model_validate(best_payload)
-        candidates = [FuturePlan.model_validate(item) for item in payload.get("plans", []) if item is not best_payload]
+        raw_plans = payload.get("plans", [])
+        candidates = [FuturePlan.model_validate(item) for item in raw_plans if item != best_payload]
+        all_plans = [FuturePlan.model_validate(item) for item in raw_plans] if raw_plans else [best, *candidates]
+        expected = (
+            FuturePlan.model_validate(payload["expected_plan"])
+            if isinstance(payload.get("expected_plan"), dict)
+            else best
+        )
+        safest = (
+            FuturePlan.model_validate(payload["safest_plan"]) if isinstance(payload.get("safest_plan"), dict) else best
+        )
+        fastest = (
+            FuturePlan.model_validate(payload["fastest_plan"])
+            if isinstance(payload.get("fastest_plan"), dict)
+            else best
+        )
         analysis_id = payload.get("analysis_id") or str(services.uuid7_generator())
         analysis = ForesightAnalysis(
             analysis_id=services.uuid7_generator(),
             action=payload.get("action", "unknown"),
             best_plan=best,
-            expected_plan=best,
-            safest_plan=best,
-            fastest_plan=best,
-            plan_spread=0.0,
-            strategy_uncertainty=0.0,
-            horizon_risk=best.cumulative_risk,
-            plans=[best, *candidates],
+            expected_plan=expected,
+            safest_plan=safest,
+            fastest_plan=fastest,
+            plan_spread=float(payload.get("plan_spread", 0.0) or 0.0),
+            strategy_uncertainty=float(payload.get("strategy_uncertainty", 0.0) or 0.0),
+            horizon_risk=float(payload.get("horizon_risk", best.cumulative_risk) or 0.0),
+            plans=all_plans,
         )
         started = state.bus.publish(
             type=EventType.META_REASONING_STARTED.value,

@@ -32,7 +32,7 @@ class IntentExtractor:
                 self._confidence(event, events, 0.7),
             )
         if event.type == EventType.TASK_COMPLETED.value:
-            task = self._task(event)
+            task = self._goal_for_task(event, events) or self._task(event)
             return self._intent(
                 event,
                 agent_id,
@@ -105,12 +105,41 @@ class IntentExtractor:
         return files
 
     def _task(self, event: EventRead) -> str | None:
-        task = event.payload.get("task") or event.task_hint
+        task = event.payload.get("task") or event.payload.get("goal") or event.task_hint or event.payload.get("task_id")
         return task if isinstance(task, str) and task else None
+
+    def _task_keys(self, event: EventRead) -> set[str]:
+        keys: set[str] = set()
+        task_id = event.payload.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            keys.add(f"id:{task_id}")
+        for raw in (event.payload.get("task"), event.payload.get("goal"), event.task_hint):
+            if isinstance(raw, str) and raw:
+                keys.add(f"label:{raw}")
+        return keys
+
+    def _same_task(self, left: EventRead, right: EventRead) -> bool:
+        left_id = left.payload.get("task_id")
+        right_id = right.payload.get("task_id")
+        if isinstance(left_id, str) and left_id and isinstance(right_id, str) and right_id:
+            return left_id == right_id
+        return bool(self._task_keys(left) & self._task_keys(right))
+
+    def _goal_for_task(self, event: EventRead, events: list[EventRead]) -> str | None:
+        task_id = event.payload.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        for candidate in events:
+            if candidate.payload.get("task_id") != task_id:
+                continue
+            for field in (candidate.payload.get("task"), candidate.payload.get("goal"), candidate.task_hint):
+                if isinstance(field, str) and field and field != task_id:
+                    return field
+        return None
 
     def _confidence(self, event: EventRead, events: list[EventRead], base_confidence: float) -> float:
         agent_id = event.agent_id or "unknown"
-        task = self._task(event)
+        has_task = bool(self._task_keys(event))
         files = set(self._related_files(event))
         file_evidence = 0
         completion_evidence = 0
@@ -119,8 +148,7 @@ class IntentExtractor:
             if (candidate.agent_id or "unknown") != agent_id:
                 continue
             candidate_files = set(self._related_files(candidate))
-            candidate_task = self._task(candidate)
-            same_task = bool(task and candidate_task == task)
+            same_task = has_task and self._same_task(candidate, event)
             same_file = bool(files and candidate_files & files)
             if candidate.type == EventType.FILE_MODIFIED.value and (same_task or same_file):
                 file_evidence += 1
@@ -137,8 +165,7 @@ class IntentExtractor:
         return round(min(1.0, base_confidence * multiplier), 4)
 
     def _status(self, event: EventRead, events: list[EventRead], default: str) -> str:
-        task = self._task(event)
-        if not task:
+        if not self._task_keys(event):
             return default
         agent_id = event.agent_id or "unknown"
         later_events = [
@@ -147,12 +174,12 @@ class IntentExtractor:
             if candidate.id > event.id and (candidate.agent_id or "unknown") == agent_id
         ]
         if any(
-            candidate.type == EventType.TASK_COMPLETED.value and self._task(candidate) == task
+            candidate.type == EventType.TASK_COMPLETED.value and self._same_task(candidate, event)
             for candidate in later_events
         ):
             return "completed"
         if any(
-            candidate.type == EventType.TASK_BLOCKED.value and self._task(candidate) == task
+            candidate.type == EventType.TASK_BLOCKED.value and self._same_task(candidate, event)
             for candidate in later_events
         ):
             return "blocked"
@@ -162,20 +189,21 @@ class IntentExtractor:
         if event.type != EventType.FILE_MODIFIED.value:
             return False
         agent_id = event.agent_id or "unknown"
-        active_task: str | None = None
+        active_event: EventRead | None = None
         for candidate in events:
             if candidate.id > event.id:
                 break
             if (candidate.agent_id or "unknown") != agent_id:
                 continue
             if candidate.type == EventType.TASK_STARTED.value:
-                active_task = self._task(candidate)
+                active_event = candidate
             elif (
                 candidate.type in {EventType.TASK_COMPLETED.value, EventType.TASK_BLOCKED.value}
-                and self._task(candidate) == active_task
+                and active_event is not None
+                and self._same_task(candidate, active_event)
             ):
-                active_task = None
-        return active_task is not None
+                active_event = None
+        return active_event is not None
 
     def _supporting_files(self, event: EventRead, events: list[EventRead]) -> list[str]:
         agent_id = event.agent_id or "unknown"
@@ -185,9 +213,9 @@ class IntentExtractor:
                 continue
             if (candidate.agent_id or "unknown") != agent_id:
                 continue
-            if candidate.type in {EventType.TASK_COMPLETED.value, EventType.TASK_BLOCKED.value} and self._task(
-                candidate
-            ) == self._task(event):
+            if candidate.type in {EventType.TASK_COMPLETED.value, EventType.TASK_BLOCKED.value} and self._same_task(
+                candidate, event
+            ):
                 break
             if candidate.type == EventType.FILE_MODIFIED.value:
                 files = self._merge_files(files, self._related_files(candidate))

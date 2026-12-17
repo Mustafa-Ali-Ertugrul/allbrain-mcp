@@ -92,64 +92,135 @@ class BetaPredictor:
             sig = json.dumps(context, sort_keys=True, default=str)
             self._failure_contexts[action][sig] += 1
 
-    def learn_from_events(self, events: list[Any]) -> None:
-        """Scan the event log and update the Beta posterior for each action.
+    @staticmethod
+    def _is_verified_simulation(payload: dict[str, Any]) -> bool:
+        return any(key in payload for key in ("actual_success", "observed_outcome", "actual_outcome"))
 
-        For each WORLD_SIMULATION_RUN event linked via ``caused_by`` to a
-        preceding WORLD_STATE_OBSERVED, the action is inferred from the
-        environment-state diff.  The event's ``impact_score`` (stored risk)
-        is used as failure weight, and ``1 - impact_score`` as success
-        weight.  Cost is read from the prediction payload.
-        """
+    def _index_events(
+        self, events: list[Any]
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, str], list[Any], list[Any], list[Any], bool]:
         event_index: dict[str, Any] = {}
+        task_actions: dict[str, str] = {}
+        run_actions: dict[str, str] = {}
+        outcomes: list[Any] = []
+        verified_sims: list[Any] = []
         simulations: list[Any] = []
-
+        has_live = False
         for event in events:
             eid = getattr(event, "id", None)
             etype = str(getattr(event, "type", ""))
+            payload = getattr(event, "payload", None)
             if eid:
                 event_index[eid] = event
-            if etype == "world_simulation_run":
-                simulations.append(event)
+            if etype in {"pipeline_run_started", "pipeline_run_completed", "tool_call"}:
+                has_live = True
+            if not isinstance(payload, dict):
+                continue
+            self._classify_event(event, etype, payload, task_actions, run_actions, outcomes, verified_sims, simulations)
+        return event_index, task_actions, run_actions, outcomes, verified_sims, simulations, has_live
 
-        for sim in simulations:
+    def _classify_event(
+        self,
+        event: Any,
+        etype: str,
+        payload: dict[str, Any],
+        task_actions: dict[str, str],
+        run_actions: dict[str, str],
+        outcomes: list[Any],
+        verified_sims: list[Any],
+        simulations: list[Any],
+    ) -> None:
+        if etype == "task_created":
+            self._record_action_map(task_actions, payload.get("task_id"), payload.get("kind"))
+        elif etype == "objective_received":
+            obj = payload.get("objective")
+            act = (obj.get("action") or obj.get("kind")) if isinstance(obj, dict) else None
+            self._record_action_map(run_actions, payload.get("run_id"), act)
+        elif etype in {"task_completed", "task_failed"}:
+            outcomes.append(event)
+        elif etype == "runtime_feedback_recorded":
+            if payload.get("status") != "planned":
+                outcomes.append(event)
+        elif etype == "world_simulation_run":
+            self._record_action_map(run_actions, payload.get("run_id"), payload.get("action"), overwrite=False)
+            target = verified_sims if self._is_verified_simulation(payload) else simulations
+            target.append(event)
+
+    @staticmethod
+    def _record_action_map(mapping: dict[str, str], key: Any, value: Any, *, overwrite: bool = True) -> None:
+        if isinstance(key, str) and isinstance(value, str) and (overwrite or key not in mapping):
+            mapping[key] = value
+
+    def _apply_real_outcomes(
+        self, outcomes: list[Any], task_actions: dict[str, str], run_actions: dict[str, str]
+    ) -> None:
+        for event in outcomes:
+            etype = str(getattr(event, "type", ""))
+            payload = getattr(event, "payload", {})
+            if not isinstance(payload, dict):
+                continue
+            if etype == "runtime_feedback_recorded":
+                rid = str(payload.get("run_id") or "")
+                action = str(payload.get("action") or payload.get("kind") or run_actions.get(rid) or "execute")
+                ok = bool(payload.get("actual_success", payload.get("status") == "completed"))
+                raw_cost = payload.get("actual_cost")
+            else:
+                tid = str(payload.get("task_id") or "")
+                action = str(
+                    payload.get("action")
+                    or payload.get("kind")
+                    or task_actions.get(tid)
+                    or getattr(event, "task_hint", None)
+                    or "implementation"
+                )
+                ok = etype == "task_completed"
+                raw_cost = payload.get("cost")
+            cost = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
+            self.update(action, 1.0 if ok else 0.0, 0.0 if ok else 1.0, cost)
+
+    def learn_from_events(self, events: list[Any]) -> None:
+        """Scan the event log and update the Beta posterior for each action.
+
+        Prioritizes real outcome events (RUNTIME_FEEDBACK_RECORDED, TASK_COMPLETED,
+        TASK_FAILED) and explicitly verified simulations over synthetic
+        WORLD_SIMULATION_RUN pseudo-outcomes. Falls back to WORLD_SIMULATION_RUN
+        only when standalone simulation events are provided without live pipeline
+        or outcome context.
+        """
+        event_index, task_actions, run_actions, outcomes, verified_sims, simulations, has_live = self._index_events(
+            events
+        )
+        self._apply_real_outcomes(outcomes, task_actions, run_actions)
+        target_sims = verified_sims if (outcomes or verified_sims or has_live) else simulations
+
+        for sim in target_sims:
             payload = getattr(sim, "payload", None)
             if not isinstance(payload, dict):
                 continue
 
-            # Use stored action when available (preferred — no inference needed)
             action = payload.get("action")
-
-            # Collect observation context for failure tracking
             obs_context: dict[str, str] | None = None
 
             if action is None:
-                # Fall back to env-diff inference via caused_by chain
                 caused_by = getattr(sim, "caused_by", None)
                 if not caused_by or caused_by not in event_index:
                     continue
-
                 obs = event_index[caused_by]
                 obs_payload = getattr(obs, "payload", None)
                 if not isinstance(obs_payload, dict):
                     continue
-
                 obs_env = obs_payload.get("environment_state")
                 if not isinstance(obs_env, dict):
                     continue
-
                 next_state = payload.get("next_state")
                 if not isinstance(next_state, dict):
                     continue
-
                 next_env = next_state.get("environment_state")
                 if not isinstance(next_env, dict):
                     continue
-
                 action = _action_from_events(obs_env, next_env)
                 obs_context = obs_env
             else:
-                # When action is stored, still try to capture observation context
                 caused_by = getattr(sim, "caused_by", None)
                 if caused_by and caused_by in event_index:
                     obs = event_index[caused_by]
@@ -159,21 +230,17 @@ class BetaPredictor:
                         if isinstance(ec, dict):
                             obs_context = ec
 
-            # Impact score (stored risk) as failure signal
-            impact_score = getattr(sim, "impact_score", None)
-            if isinstance(impact_score, (int, float)):
-                failure_weight = float(impact_score)
-                success_weight = 1.0 - failure_weight
+            if "actual_success" in payload or "observed_outcome" in payload or "actual_outcome" in payload:
+                observed = payload.get("actual_success", payload.get("observed_outcome", payload.get("actual_outcome")))
+                success_weight = 1.0 if bool(observed) else 0.0
+                failure_weight = 1.0 - success_weight
             else:
-                failure_weight = 0.0
-                success_weight = 1.0
+                impact_score = getattr(sim, "impact_score", None)
+                failure_weight = float(impact_score) if isinstance(impact_score, (int, float)) else 0.0
+                success_weight = 1.0 - failure_weight
 
-            # Cost from prediction payload
             pred = payload.get("prediction")
-            cost = None
-            if isinstance(pred, dict):
-                cost = pred.get("cost")
-
+            cost = pred.get("cost") if isinstance(pred, dict) else None
             self.update(action, success_weight, failure_weight, cost, context=obs_context)
 
     # ------------------------------------------------------------------

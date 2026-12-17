@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
-from typing import Any
+import os
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
 
+from pydantic import ConfigDict, Field, field_validator
+
+from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
+from allbrain.domains.memory.memory.dense import load_local_encoder
+from allbrain.domains.memory.memory.semantic_memory import MemoryItem
+from allbrain.events import EventType
 from allbrain.models.schemas import (
+    BaseInputModel,
     ToolResult,
     UserInputError,
+    _coerce_bool,
+    _coerce_iso_datetime,
 )
+from allbrain.security.quarantine import scan_prompt_injection
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -17,15 +32,383 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._tasks import observability_project_and_limit
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.knowledge_graph import capture_knowledge_graph
+from allbrain.storage.memory_repository import VALID_MEMORY_KINDS, VALID_MEMORY_SCOPES
 
 logger = logging.getLogger(__name__)
+
+_OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
+_VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+
+
+class RememberInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=500)
+    content: str = Field(min_length=1, max_length=20_000)
+    rationale: str | None = Field(default=None, max_length=10_000)
+    files: list[str] | None = Field(default=None, max_length=100)
+    tags: list[str] | None = Field(default=None, max_length=50)
+    importance: int = Field(default=3, ge=1, le=5)
+    pinned: bool = False
+    scope: Literal["project", "global"] = "project"
+    supersedes: str | None = Field(default=None, max_length=255)
+
+    @field_validator("pinned", mode="before")
+    @classmethod
+    def coerce_pinned(cls, value: Any) -> Any:
+        return _coerce_bool(value)
+
+
+class SupersedeMemoryInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    old_memory_id: str = Field(min_length=1, max_length=255)
+    title: str = Field(min_length=1, max_length=500)
+    content: str = Field(min_length=1, max_length=20_000)
+    rationale: str | None = Field(default=None, max_length=10_000)
+    files: list[str] | None = Field(default=None, max_length=100)
+    tags: list[str] | None = Field(default=None, max_length=50)
+    importance: int | None = Field(default=None, ge=1, le=5)
+    pinned: bool | None = None
+
+    @field_validator("pinned", mode="before")
+    @classmethod
+    def coerce_pinned(cls, value: Any) -> Any:
+        return value if value is None else _coerce_bool(value)
+
+
+class ManageMemoryInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_id: str = Field(min_length=1, max_length=255)
+    action: Literal["pin", "unpin", "forget"]
+
+
+class FileHistoryInput(BaseInputModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str = Field(min_length=1, max_length=4000)
+    limit: int = Field(default=25, ge=1, le=500)
+    include_symbols: bool = True
+
+    @field_validator("include_symbols", mode="before")
+    @classmethod
+    def coerce_include_symbols(cls, value: Any) -> Any:
+        return _coerce_bool(value)
+
+
+def _normalize_rel_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned != "/":
+        cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+def _safe_project_file(project_path: str, rel_path: str) -> Path | None:
+    root = Path(project_path).resolve()
+    candidate = (root / rel_path).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _extract_symbols_if_available(context: BrainContext, norm_path: str) -> dict[str, Any] | None:
+    if not norm_path.endswith(".py"):
+        return None
+    try:
+        mod = importlib.import_module("allbrain.domains.analysis.graph.symbol_index")
+        extractor = getattr(mod, "extract_python_symbols", None)
+    except ImportError:
+        return None
+    if not callable(extractor):
+        return None
+    target = _safe_project_file(context.project_path, norm_path)
+    if target is None or not target.is_file():
+        return None
+    try:
+        extracted = extractor(target)
+    except Exception:
+        return None
+    return extracted if isinstance(extracted, dict) else None
+
+
+def _parse_since(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    try:
+        parsed = _coerce_iso_datetime(raw)
+    except ValueError as exc:
+        raise UserInputError(f"invalid since timestamp: {exc}") from exc
+    if not isinstance(parsed, datetime):
+        raise UserInputError("since must be an ISO-8601 datetime string")
+    return parsed
+
+
+def _emit_memory_side_effects(
+    context: BrainContext,
+    *,
+    record: dict[str, Any],
+    session_id: int,
+    quarantined: bool = False,
+) -> str | None:
+    """Append a lightweight history event and best-effort KG relations for a durable memory."""
+    now_iso = datetime.now(UTC).isoformat()
+    kind = str(record.get("kind") or "fact")
+    title = str(record.get("title") or "")
+    files = [str(f) for f in (record.get("files") or []) if f]
+    event_type = EventType.FINAL_DECISION_RECORDED.value if kind == "decision" else EventType.EVIDENCE_RECORDED.value
+    event_id: str | None = None
+    try:
+        if quarantined:
+            payload: dict[str, Any] = {
+                "memory_id": record["id"],
+                "kind": kind,
+                "scope": record.get("scope", "project"),
+                "summary": "<quarantined>",
+                "_meta": {"quarantined": True},
+            }
+        else:
+            payload = {
+                "memory_id": record["id"],
+                "kind": kind,
+                "title": title,
+                "summary": str(record.get("content") or "")[:240],
+                "files": files,
+                "scope": record.get("scope", "project"),
+            }
+        ev = context.repository.append_event(
+            project_path=context.project_path,
+            session_id=session_id,
+            type=event_type,
+            source="agent",
+            file_path=files[0] if files else None,
+            payload=payload,
+            agent_id=context.agent_name,
+            importance=int(record.get("importance") or 3),
+        )
+        event_id = ev.id
+    except Exception:
+        logger.debug("Lightweight memory event write failed", exc_info=True)
+
+    if not quarantined:
+        _auto_assert_memory_relations(context, record=record, files=files, session_id=session_id, now_iso=now_iso)
+    return event_id
+
+
+def _auto_assert_memory_relations(
+    context: BrainContext,
+    *,
+    record: dict[str, Any],
+    files: list[str],
+    session_id: int,
+    now_iso: str,
+) -> None:
+    kind = str(record.get("kind") or "")
+    title = str(record.get("title") or "").strip()[:255]
+    if not title:
+        return
+    try:
+        if files:
+            predicate = "decides_on" if kind == "decision" else "documented_for"
+            for rel_file in files[:5]:
+                context.repository.append_event(
+                    project_path=context.project_path,
+                    session_id=session_id,
+                    type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
+                    source="agent",
+                    payload={
+                        "subject": title,
+                        "predicate": predicate,
+                        "object": rel_file[:255],
+                        "valid_from": now_iso,
+                        "cardinality": "many",
+                    },
+                    agent_id=context.agent_name,
+                )
+        elif kind == "decision":
+            context.repository.append_event(
+                project_path=context.project_path,
+                session_id=session_id,
+                type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
+                source="agent",
+                payload={
+                    "subject": f"decision:{record['id']}"[:255],
+                    "predicate": "decided",
+                    "object": title,
+                    "valid_from": now_iso,
+                    "cardinality": "one",
+                },
+                agent_id=context.agent_name,
+            )
+    except Exception:
+        logger.debug("Best-effort KG relation assertion for memory failed", exc_info=True)
+
+
+@handle_tool_errors
+def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    data = RememberInput.model_validate(kwargs)
+    if data.kind not in VALID_MEMORY_KINDS:
+        allowed = ", ".join(sorted(VALID_MEMORY_KINDS))
+        raise UserInputError(f"invalid memory kind '{data.kind}'; allowed: {allowed}")
+    if data.scope not in VALID_MEMORY_SCOPES:
+        raise UserInputError(f"invalid memory scope '{data.scope}'; allowed: global, project")
+    bound_session_id = bind_session_id(context, None)
+    raw_payload = {
+        "content": kwargs.get("content", ""),
+        "title": kwargs.get("title", ""),
+        "rationale": kwargs.get("rationale"),
+    }
+    injection_matches = scan_prompt_injection(raw_payload)
+    quarantined = bool(injection_matches)
+    if injection_matches:
+        logger.warning(
+            "security_event",
+            extra={
+                "event": "prompt_injection_detected",
+                "matched_patterns": injection_matches,
+                "tool": "remember",
+                "action": "quarantined",
+            },
+        )
+    created = context.repository.memories.create_memory(
+        context.project_path,
+        kind=data.kind,
+        title=data.title,
+        content=data.content,
+        rationale=data.rationale,
+        files=data.files,
+        tags=data.tags,
+        importance=data.importance,
+        pinned=data.pinned,
+        scope=data.scope,
+        agent_id=context.agent_name,
+        supersedes=data.supersedes,
+        quarantined=quarantined,
+    )
+    event_id = _emit_memory_side_effects(context, record=created, session_id=bound_session_id, quarantined=quarantined)
+    if event_id is not None:
+        created["event_id"] = event_id
+    audit_tool_call(
+        context,
+        tool_name="remember",
+        tool_args={"kind": data.kind, "title": data.title, "scope": data.scope, "pinned": data.pinned},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=created)
+
+
+@handle_tool_errors
+def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    data = SupersedeMemoryInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    created = context.repository.memories.supersede_memory(
+        context.project_path,
+        old_memory_id=data.old_memory_id,
+        title=data.title,
+        content=data.content,
+        rationale=data.rationale,
+        files=data.files,
+        tags=data.tags,
+        importance=data.importance,
+        pinned=data.pinned,
+        agent_id=context.agent_name,
+    )
+    audit_tool_call(
+        context,
+        tool_name="supersede_memory",
+        tool_args={"old_memory_id": data.old_memory_id, "new_memory_id": created["id"]},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=created)
+
+
+@handle_tool_errors
+def manage_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    data = ManageMemoryInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    if data.action == "pin":
+        updated = context.repository.memories.pin_memory(context.project_path, data.memory_id, pinned=True)
+    elif data.action == "unpin":
+        updated = context.repository.memories.pin_memory(context.project_path, data.memory_id, pinned=False)
+    else:
+        updated = context.repository.memories.forget_memory(context.project_path, data.memory_id)
+    if updated is None:
+        return ToolResult(ok=False, error=f"Memory {data.memory_id} not found", error_code="not_found")
+    audit_tool_call(
+        context,
+        tool_name="manage_memory",
+        tool_args={"memory_id": data.memory_id, "action": data.action},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=updated)
+
+
+@handle_tool_errors
+def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    data = FileHistoryInput.model_validate(kwargs)
+    bound_session_id = bind_session_id(context, None)
+    norm_path = _normalize_rel_path(data.path)
+    if not norm_path:
+        raise UserInputError("path must be non-empty")
+    events = context.repository.list_visible_events(
+        project_path=context.project_path,
+        file_path=norm_path,
+        limit=data.limit,
+    )
+    memories = context.repository.memories.list_memories(
+        context.project_path,
+        scope="all",
+        file_path=norm_path,
+        status="active",
+        limit=data.limit,
+    )
+    active_locks = context.repository.collab.list_active_locks(
+        context.project_path,
+        path_prefix=norm_path,
+    )
+    graph = capture_knowledge_graph(context, limit=500, full_history=True)
+    relations = [edge for edge in (graph.get("relations") or []) if _edge_mentions_path(edge, norm_path)]
+    symbols = _extract_symbols_if_available(context, norm_path) if data.include_symbols else None
+    audit_tool_call(
+        context,
+        tool_name="get_file_history",
+        tool_args={"path": norm_path, "limit": data.limit, "include_symbols": data.include_symbols},
+        session_id=bound_session_id,
+    )
+    return ToolResult(
+        ok=True,
+        data={
+            "path": norm_path,
+            "events": [event.model_dump(mode="json") for event in events],
+            "memories": memories,
+            "active_locks": active_locks,
+            "relations": relations,
+            "symbols": symbols,
+        },
+    )
+
+
+def _edge_mentions_path(edge: dict[str, Any], norm_path: str) -> bool:
+    for field in ("subject", "object"):
+        val = _normalize_rel_path(str(edge.get(field) or ""))
+        if val == norm_path or val.startswith(f"{norm_path}/"):
+            return True
+    return False
 
 
 @handle_tool_errors
 def build_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
+    events = context.repository.list_visible_events(
+        project_path=context.project_path, limit=limit, exclude_unsafe_summaries=True
+    )
     store = WorkflowMemoryStore(MemoryBuilder().build(events))
     audit_tool_call(
         context,
@@ -36,76 +419,450 @@ def build_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=store.to_dict())
 
 
-@handle_tool_errors
-def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+def _search_durable_memories(
+    context: BrainContext,
+    *,
+    query: str,
+    scope: str,
+    kind: str | None,
+    file_path: str | None,
+    since_dt: datetime | None,
+    top_k: int,
+    all_projects: bool,
+    include_superseded: bool,
+    include_embeddings: bool,
+) -> list[dict[str, Any]]:
+    if kind is not None and kind not in VALID_MEMORY_KINDS:
+        return []
+    if all_projects and scope != "global":
+        collected: dict[str, dict[str, Any]] = {}
+        for path in context.repository.list_project_paths():
+            try:
+                hits = context.repository.memories.search_memories(
+                    path,
+                    query,
+                    scope=scope,
+                    kind=kind,
+                    file_path=file_path,
+                    since=since_dt,
+                    top_k=top_k,
+                    include_superseded=include_superseded,
+                    include_embeddings=include_embeddings,
+                )
+            except PathTraversalError:
+                continue
+            for hit in hits:
+                hit.setdefault("project", path)
+                existing = collected.get(hit["id"])
+                if existing is None or float(hit.get("score", 0.0)) > float(existing.get("score", 0.0)):
+                    collected[hit["id"]] = hit
+        return sorted(collected.values(), key=lambda item: float(item.get("score", 0.0)), reverse=True)[:top_k]
+    return context.repository.memories.search_memories(
+        context.project_path,
+        query,
+        scope=scope,
+        kind=kind,
+        file_path=file_path,
+        since=since_dt,
+        top_k=top_k,
+        include_superseded=include_superseded,
+        include_embeddings=include_embeddings,
+    )
+
+
+def _durable_as_workflow_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    entry = dict(hit)
+    source_id = entry.get("source_event_id")
+    entry["source_event_ids"] = [source_id] if isinstance(source_id, str) and source_id else []
+    return entry
+
+
+def _retrieve_event_memories(
+    context: BrainContext,
+    *,
+    query: str,
+    limit: int,
+    top_k: int,
+    all_projects: bool,
+    scope: str,
+    kind: str | None,
+    file_path: str | None,
+    since_dt: datetime | None,
+    include_embeddings: bool,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], str]:
+    backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
+    if backend not in {"lexical", "dense"}:
+        raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
+    if scope == "global":
+        return [], [], backend
+    if all_projects:
+        items = _memory_items_across_projects(context, limit, since=since_dt, file_path=file_path)
+    else:
+        events = context.repository.list_visible_events(
+            project_path=context.project_path,
+            since=since_dt,
+            file_path=file_path,
+            limit=limit,
+            exclude_unsafe_summaries=True,
+        )
+        items = MemoryBuilder().build(events)
+    retriever = MemoryRetriever(
+        items,
+        encoder=load_local_encoder() if backend == "dense" else None,
+        include_embeddings=include_embeddings,
+    )
+    target_kinds = {kind} if kind and kind != "failure_pattern" else None
+    workflows = (
+        []
+        if kind == "failure_pattern"
+        else retriever.retrieve_similar_workflows(query, top_k=top_k, kinds=target_kinds)
+    )
+    failures = (
+        []
+        if kind is not None and kind != "failure_pattern"
+        else retriever.retrieve_failure_patterns(query, top_k=top_k)
+    )
+    return workflows, failures, backend
+
+
+def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[str, Any]:
     query = kwargs.get("query")
     if not isinstance(query, str) or not query:
         raise UserInputError("query is required")
-    project_path, limit = observability_project_and_limit(context, kwargs)
+    _, limit = observability_project_and_limit(context, kwargs)
     top_k = int(kwargs.get("top_k", 5) or 5)
     if top_k < 1 or top_k > 50:
         raise UserInputError("top_k must be between 1 and 50")
-    bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(project_path=context.project_path, limit=limit)
-    retriever = MemoryRetriever(MemoryBuilder().build(events))
-    result = {
-        "similar_workflows": retriever.retrieve_similar_workflows(query, top_k=top_k),
-        "failure_patterns": retriever.retrieve_failure_patterns(query, top_k=top_k),
+    scope = str(kwargs.get("scope", "project") or "project")
+    if scope not in _VALID_RETRIEVE_SCOPES:
+        raise UserInputError(f"invalid scope '{scope}'; allowed: project, global, all")
+    kind_raw = kwargs.get("kind")
+    file_path_raw = kwargs.get("file_path")
+    return {
+        "query": query,
+        "limit": limit,
+        "top_k": top_k,
+        "all_projects": bool(kwargs.get("all_projects", False)),
+        "scope": scope,
+        "kind": kind_raw.strip() if isinstance(kind_raw, str) and kind_raw.strip() else None,
+        "file_path": file_path_raw.strip() if isinstance(file_path_raw, str) and file_path_raw.strip() else None,
+        "since_dt": _parse_since(kwargs.get("since")),
+        "include_embeddings": bool(_coerce_bool(kwargs.get("include_embeddings", False))),
+        "include_superseded": bool(_coerce_bool(kwargs.get("include_superseded", False))),
     }
+
+
+def _merge_workflow_results(
+    durable_hits: list[dict[str, Any]],
+    event_workflows: list[dict[str, object]],
+    top_k: int,
+) -> list[dict[str, object]]:
+    merged: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for hit in durable_hits:
+        project_key = str(hit.get("project") or hit.get("project_path") or "")
+        seen_keys.add((str(hit["id"]), project_key))
+        merged.append(_durable_as_workflow_hit(hit))
+    for item in event_workflows:
+        tags = item.get("tags")
+        project_key = str(tags.get("project") or "") if isinstance(tags, dict) else ""
+        item_key = (str(item.get("id") or ""), project_key)
+        if item_key in seen_keys:
+            continue
+        seen_keys.add(item_key)
+        merged.append(item)
+    return merged[:top_k]
+
+
+@handle_tool_errors
+def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    opts = _parse_retrieve_args(context, kwargs)
+    bound_session_id = bind_session_id(context, None)
+    durable_hits = _search_durable_memories(
+        context,
+        query=opts["query"],
+        scope=opts["scope"],
+        kind=opts["kind"],
+        file_path=opts["file_path"],
+        since_dt=opts["since_dt"],
+        top_k=opts["top_k"],
+        all_projects=opts["all_projects"],
+        include_superseded=opts["include_superseded"],
+        include_embeddings=opts["include_embeddings"],
+    )
+    event_workflows, failure_patterns, backend = _retrieve_event_memories(
+        context,
+        query=opts["query"],
+        limit=opts["limit"],
+        top_k=opts["top_k"],
+        all_projects=opts["all_projects"],
+        scope=opts["scope"],
+        kind=opts["kind"],
+        file_path=opts["file_path"],
+        since_dt=opts["since_dt"],
+        include_embeddings=opts["include_embeddings"],
+    )
+    merged_workflows = _merge_workflow_results(durable_hits, event_workflows, opts["top_k"])
+    result: dict[str, object] = {
+        "memories": durable_hits,
+        "similar_workflows": merged_workflows,
+        "failure_patterns": failure_patterns,
+    }
+    if backend == "dense":
+        result["retrieval_backend"] = backend
+    hints = _outcome_hints(merged_workflows)
+    if hints:
+        result["outcome_hints"] = hints
+    tool_args: dict[str, Any] = {
+        "query": opts["query"],
+        "limit": opts["limit"],
+        "top_k": opts["top_k"],
+        "scope": opts["scope"],
+    }
+    if opts["all_projects"]:
+        tool_args["all_projects"] = True
     audit_tool_call(
         context,
         tool_name="retrieve_memory",
-        tool_args={"query": query, "limit": limit, "top_k": top_k},
+        tool_args=tool_args,
         session_id=bound_session_id,
     )
     return ToolResult(ok=True, data=result)
 
 
-def register_tools(mcp, context: BrainContext) -> None:
+def _outcome_hints(workflows: list[dict[str, object]]) -> list[dict[str, object]]:
+    hints: list[dict[str, object]] = []
+    for item in workflows:
+        tags = item.get("tags")
+        if not isinstance(tags, dict) or tags.get("kind") != "workflow":
+            continue
+        fields = tags.get("outcome_fields")
+        present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
+        missing = [field for field in _OUTCOME_HINT_FIELDS if field not in present]
+        if missing:
+            hint: dict[str, object] = {"id": str(item.get("id")), "missing_fields": missing}
+            project = tags.get("project")
+            if isinstance(project, str) and project:
+                hint["project"] = project
+            hints.append(hint)
+        if len(hints) == 3:
+            break
+    return hints
+
+
+def _memory_items_across_projects(
+    context: BrainContext,
+    limit: int,
+    *,
+    since: datetime | None = None,
+    file_path: str | None = None,
+) -> list[MemoryItem]:
+    """Build memory per project (task ids repeat across projects) and tag each item with its project."""
+    items: list[MemoryItem] = []
+    for path in context.repository.list_project_paths():
+        try:
+            events = context.repository.list_visible_events(
+                project_path=path,
+                since=since,
+                file_path=file_path,
+                limit=limit,
+                exclude_unsafe_summaries=True,
+            )
+        except PathTraversalError:
+            continue
+        items.extend(replace(item, tags={**item.tags, "project": path}) for item in MemoryBuilder().build(events))
+    return items
+
+
+def _register_remember(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
-    def build_memory(limit: int = 5000) -> dict[str, Any]:
-        """Build a semantic memory index from project events for similarity search.
+    def remember(
+        kind: str,
+        title: str,
+        content: str,
+        rationale: str | None = None,
+        files: list[str] | None = None,
+        tags: list[str] | None = None,
+        importance: int = 3,
+        pinned: bool = False,
+        scope: Literal["project", "global"] = "project",
+        supersedes: str | None = None,
+    ) -> dict[str, Any]:
+        """Store a typed, mutable durable memory (decision, gotcha, convention, bug_root_cause, etc.)."""
+        return remember_impl(
+            context,
+            kind=kind,
+            title=title,
+            content=content,
+            rationale=rationale,
+            files=files,
+            tags=tags,
+            importance=importance,
+            pinned=pinned,
+            scope=scope,
+            supersedes=supersedes,
+        ).model_dump(mode="json")
 
-        Use this to create a queryable memory store that can find similar workflows,
-        patterns, and outcomes across the project's event history.
 
-        Side effects: Reads events from the project's event log and builds an in-memory
-        semantic store. Does not modify any data.
+def _register_supersede_memory(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def supersede_memory(
+        old_memory_id: str,
+        title: str,
+        content: str,
+        rationale: str | None = None,
+        files: list[str] | None = None,
+        tags: list[str] | None = None,
+        importance: int | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        """Replace an existing durable memory with a newer version while preserving lineage."""
+        return supersede_memory_impl(
+            context,
+            old_memory_id=old_memory_id,
+            title=title,
+            content=content,
+            rationale=rationale,
+            files=files,
+            tags=tags,
+            importance=importance,
+            pinned=pinned,
+        ).model_dump(mode="json")
 
-        Args:
-            limit: Maximum number of events to index (default 5000). Increase for
-                projects with extensive history, but note this may affect performance.
 
-        Returns:
-            Semantic memory store as a JSON-serializable dict containing similar_workflows
-            and failure_patterns indices.
-        """
-        result = build_memory_impl(context, limit=limit)
-        return result.model_dump(mode="json")
+def _register_manage_memory(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def manage_memory(
+        memory_id: str,
+        action: Literal["pin", "unpin", "forget"],
+    ) -> dict[str, Any]:
+        """Pin, unpin, or soft-forget a durable memory by id."""
+        return manage_memory_impl(context, memory_id=memory_id, action=action).model_dump(mode="json")
 
+
+def _register_get_file_history(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def get_file_history(
+        path: str,
+        limit: int = 25,
+        include_symbols: bool = True,
+    ) -> dict[str, Any]:
+        """Return events, durable memories, active locks, KG relations, and Python AST symbols for a file."""
+        return get_file_history_impl(
+            context,
+            path=path,
+            limit=limit,
+            include_symbols=include_symbols,
+        ).model_dump(mode="json")
+
+
+def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
     def retrieve_memory(
         query: str,
         limit: int = 5000,
         top_k: int = 5,
+        all_projects: bool = False,
+        scope: Literal["project", "global", "all"] = "project",
+        kind: str | None = None,
+        file_path: str | None = None,
+        since: str | None = None,
+        include_embeddings: bool = False,
+        include_superseded: bool = False,
     ) -> dict[str, Any]:
-        """Semantic search over stored memories to find similar workflows and patterns.
+        """Search durable memories first, merged with event-derived workflows, sessions, and failure patterns."""
+        return retrieve_memory_impl(
+            context,
+            query=query,
+            limit=limit,
+            top_k=top_k,
+            all_projects=all_projects,
+            scope=scope,
+            kind=kind,
+            file_path=file_path,
+            since=since,
+            include_embeddings=include_embeddings,
+            include_superseded=include_superseded,
+        ).model_dump(mode="json")
 
-        Use this to discover relevant past work when facing a new task. Returns both
-        similar workflows and common failure patterns that match the query.
 
-        Side effects: Reads from the semantic memory store built by `build_memory`.
-        Use `build_memory` first to ensure the index is up-to-date.
+def _register_list_quarantined_memories(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def list_quarantined_memories(
+        scope: Literal["project", "global", "all"] = "project",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List quarantined durable memories for security review.
 
-        Args:
-            query: Search query string describing the problem or goal.
-                Use natural language; the semantic retriever handles embedding.
-            limit: Maximum number of events to scan for similarity (default 5000).
-            top_k: Number of top results to return (default 5, max 50).
-
-        Returns:
-            Dict with similar_workflows and failure_patterns lists, each containing
-            matched items with similarity scores and metadata.
+        Quarantined memories are excluded from normal retrieve and context
+        until explicitly promoted through ``promote_memory``.
         """
-        result = retrieve_memory_impl(context, query=query, limit=limit, top_k=top_k)
-        return result.model_dump(mode="json")
+        if limit < 1 or limit > 100:
+            raise UserInputError("limit must be between 1 and 100")
+        bound_session_id = bind_session_id(context, None)
+        memories = context.repository.memories.list_quarantined_memories(
+            context.project_path,
+            scope=scope,
+            limit=limit,
+        )
+        audit_tool_call(
+            context,
+            tool_name="list_quarantined_memories",
+            tool_args={"scope": scope, "limit": limit},
+            session_id=bound_session_id,
+        )
+        return ToolResult(ok=True, data={"memories": memories, "count": len(memories)}).model_dump(mode="json")
+
+
+@handle_tool_errors
+def promote_memory_impl(context: BrainContext, memory_id: str) -> ToolResult:
+    """Promote a quarantined durable memory back to active status.
+
+    The memory must be quarantined and in scope. Self promotion is not
+    allowed: the calling agent cannot promote a memory it created.
+    """
+    bound_session_id = bind_session_id(context, None)
+    updated = context.repository.memories.promote_memory(
+        context.project_path,
+        memory_id,
+        agent_id=context.agent_name,
+    )
+    if updated is None:
+        return ToolResult(
+            ok=False,
+            error=f"Memory {memory_id} not found, not quarantined, out of scope, or self promotion",
+            error_code="not_found",
+        )
+    audit_tool_call(
+        context,
+        tool_name="promote_memory",
+        tool_args={"memory_id": memory_id},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data=updated)
+
+
+def _register_promote_memory(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def promote_memory(memory_id: str) -> dict[str, Any]:
+        """Promote a quarantined durable memory back to active status.
+
+        The memory must be quarantined and in scope. Self promotion is not
+        allowed: the calling agent cannot promote a memory it created.
+        """
+        return promote_memory_impl(context, memory_id=memory_id).model_dump(mode="json")
+
+
+def register_tools(mcp: Any, context: BrainContext) -> None:
+    @mcp.tool
+    def build_memory(limit: int = 5000) -> dict[str, Any]:
+        """Build a semantic memory index from project events for similarity search."""
+        return build_memory_impl(context, limit=limit).model_dump(mode="json")
+
+    _register_remember(mcp, context)
+    _register_supersede_memory(mcp, context)
+    _register_manage_memory(mcp, context)
+    _register_get_file_history(mcp, context)
+    _register_retrieve_memory(mcp, context)
+    _register_list_quarantined_memories(mcp, context)
+    _register_promote_memory(mcp, context)

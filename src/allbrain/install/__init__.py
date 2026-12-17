@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,7 @@ CLIENTS = (
     "kiro",
 )
 
-MCP_JSON_NAME = ".mcp.json"
+_PROJECT_LOCAL_CLIENTS = frozenset({"codex", "claude", "opencode", "gemini", "vscode", "cursor", "kiro"})
 MCP_JSON_BACKUP_SUFFIX = ".bak"
 MCP_JSON_HASH_REL = Path(".allbrain") / "mcp.json.sha256"
 
@@ -56,12 +58,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.add_argument(f"--{client}", action="store_true", dest=f"select_{client.replace('-', '_')}")
     parser.add_argument("--project", type=Path, help="project exposed to AllBrain (default: repository root)")
     parser.add_argument("--isolate", action="store_true", help="use a separate database for each client")
+    parser.add_argument(
+        "--db-path", type=Path, help="shared database for every selected client (default: ~/.allbrain/allbrain.db)"
+    )
     parser.add_argument("--dry-run", action="store_true", help="show destinations without writing files")
     parser.add_argument("--verify", action="store_true", help="perform an MCP handshake after writing configs")
+    parser.add_argument(
+        "--portable",
+        action="store_true",
+        help="use relative paths in client configs (for repos shared across machines)",
+    )
     parser.add_argument(
         "--force",
         action="store_true",
         help="skip interactive confirmation when merging over an existing config",
+    )
+    parser.add_argument(
+        "--tool-profile",
+        type=str,
+        default=None,
+        help="optional AllBrain MCP tool profile passed to `allbrain start`",
+    )
+    parser.add_argument(
+        "--hooks",
+        action="store_true",
+        help="install IDE lifecycle hooks for supported clients (claude, cursor, codex)",
     )
     return parser.parse_args(argv)
 
@@ -111,10 +132,10 @@ def confirm_config_update(path: Path, *, force: bool) -> bool:
         )
         return True
     try:
-        answer = input(f"  Mevcut config güncellendi, devam edilsin mi? [{path}] [Y/n]: ").strip().lower()
+        answer = input(f"  Existing config will be updated; continue? [{path}] [Y/n]: ").strip().lower()
     except EOFError:
         return True
-    return answer in ("", "y", "yes", "e", "evet")
+    return answer in ("", "y", "yes")
 
 
 def write_mcp_json_hash(project: Path, config: dict[str, Any], dry_run: bool) -> Path:
@@ -184,7 +205,15 @@ def _is_pipx_or_wheel_install() -> bool:
     return "site-packages" in str(pkg_dir) or not (pkg_dir.parent.parent / "pyproject.toml").exists()
 
 
-def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portable: bool = False) -> dict[str, Any]:
+def allbrain_server(
+    repo: Path,
+    project: Path,
+    agent: str,
+    db_path: Path,
+    portable: bool = False,
+    tool_profile: str | None = None,
+) -> dict[str, Any]:
+    extra_args = ["--tool-profile", tool_profile] if tool_profile else []
     if _is_pipx_or_wheel_install():
         # uvx — paket adından çek, depo yoluna bağımlı değil
         return {
@@ -200,11 +229,16 @@ def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portab
                 agent,
                 "--db-path",
                 str(db_path),
+                *extra_args,
             ],
             "cwd": str(project),
             "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         }
     if portable:
+        try:
+            db_str = str(db_path.relative_to(project.resolve()))
+        except ValueError:
+            db_str = str(db_path)
         return {
             "command": "uv",
             "args": [
@@ -218,7 +252,8 @@ def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portab
                 "--agent",
                 agent,
                 "--db-path",
-                str(db_path),
+                db_str,
+                *extra_args,
             ],
             "cwd": ".",
             "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
@@ -237,6 +272,7 @@ def allbrain_server(repo: Path, project: Path, agent: str, db_path: Path, portab
             agent,
             "--db-path",
             str(db_path),
+            *extra_args,
         ],
         "cwd": str(project),
         "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
@@ -249,9 +285,63 @@ def db_for(agent: str, isolate: bool) -> Path:
     return root / (f"{agent}.db" if isolate else "allbrain.db")
 
 
-def install_codex(repo: Path, project: Path, isolate: bool, dry_run: bool, *, force: bool = False) -> None:
+def _filter_codex_toml(old: str) -> str:
+    retained: list[str] = []
+    removing = False
+    for line in old.splitlines(keepends=True):
+        header = re.fullmatch(r"\s*(\[.*\])\s*(?:#.*)?", line.rstrip("\r\n"))
+        if header:
+            try:
+                table = tomllib.loads(header.group(1))
+            except tomllib.TOMLDecodeError:
+                table = None
+            if table is not None:
+                servers = table.get("mcp_servers")
+                removing = isinstance(servers, dict) and "allbrain" in servers
+        if not removing:
+            retained.append(line)
+    return "".join(retained).rstrip()
+
+
+def _validate_codex_update(original_data: dict[str, Any], updated_data: dict[str, Any], path: Path) -> None:
+    for document in (original_data, updated_data):
+        servers = document.get("mcp_servers")
+        if isinstance(servers, dict):
+            servers.pop("allbrain", None)
+            if not servers:
+                document.pop("mcp_servers")
+    if original_data != updated_data:
+        raise SystemExit(f"Cannot safely update TOML at {path}: unrelated configuration would change")
+
+
+def install_codex(
+    repo: Path,
+    project: Path,
+    isolate: bool,
+    dry_run: bool,
+    *,
+    force: bool = False,
+    db_path: Path | None = None,
+    portable: bool = False,
+    tool_profile: str | None = None,
+) -> None:
     path = project / ".codex" / "config.toml"
-    server = allbrain_server(repo, project, "codex", db_for("codex", isolate))
+    existed = path.exists()
+    if existed and not confirm_config_update(path, force=force):
+        print(f"  Skipped {path}")
+        return
+
+    if existed:
+        backup_config_file(path, dry_run)
+
+    server = allbrain_server(
+        repo,
+        project,
+        "codex",
+        db_path or db_for("codex", isolate),
+        portable=portable,
+        tool_profile=tool_profile,
+    )
     args = ",\n    ".join(json.dumps(item) for item in server["args"])
     env = server["env"]
     block = (
@@ -264,14 +354,61 @@ def install_codex(repo: Path, project: Path, isolate: bool, dry_run: bool, *, fo
         f"PYTHONUTF8 = {json.dumps(env['PYTHONUTF8'])}\n"
         f"PYTHONIOENCODING = {json.dumps(env['PYTHONIOENCODING'])}\n"
     )
-    old = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-    pattern = re.compile(r"(?ms)^\[mcp_servers\.allbrain\]\n.*?(?=^\[(?!mcp_servers\.allbrain(?:\.|\]))|\Z)")
-    updated = pattern.sub("", old).rstrip()
+    old = path.read_text(encoding="utf-8-sig") if existed else ""
+    try:
+        original_data = tomllib.loads(old)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Cannot safely update invalid TOML at {path}: {exc}") from exc
+    updated = _filter_codex_toml(old)
     updated = f"{updated}\n\n{block}" if updated else block
+    try:
+        updated_data = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Cannot safely update TOML at {path}: {exc}") from exc
+    _validate_codex_update(original_data, updated_data, path)
     print(f"  {'Would update' if dry_run else 'Updated'} {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(updated, encoding="utf-8")
+
+
+def client_agent(name: str) -> str:
+    """Agent name written into a client's server entry."""
+    return "claude-code" if name == "claude" else name
+
+
+def _zed_config_path() -> Path:
+    if sys.platform == "darwin":
+        return home_config(".config", "zed", "settings.json")
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA", Path.home())) / "Zed" / "settings.json"
+    return home_config(".config", "zed", "settings.json")
+
+
+def _client_target(
+    name: str, project: Path, server: dict[str, Any]
+) -> tuple[Path, str, dict[str, Any], Path | None] | None:
+    if name == "claude":
+        return project / ".mcp.json", "mcpServers", server, project
+    if name == "claude-desktop":
+        base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
+        return base / "Claude" / "claude_desktop_config.json", "mcpServers", server, None
+    if name == "opencode":
+        entry = {"type": "local", "command": [server["command"], *server["args"]], "enabled": True, "timeout": 120000}
+        return project / ".opencode" / "opencode.json", "mcp", entry, None
+    if name == "gemini":
+        return project / ".gemini" / "settings.json", "mcpServers", server, None
+    if name == "antigravity":
+        return home_config(".gemini", "antigravity", "mcp_config.json"), "mcpServers", server, None
+    if name == "vscode":
+        return project / ".vscode" / "mcp.json", "servers", {"type": "stdio", **server}, None
+    if name == "cursor":
+        return project / ".cursor" / "mcp.json", "mcpServers", server, None
+    if name == "windsurf":
+        return home_config(".codeium", "windsurf", "mcp_config.json"), "mcpServers", server, None
+    if name == "kiro":
+        return project / ".kiro" / "settings" / "mcp.json", "mcpServers", server, None
+    return None
 
 
 def install_client(
@@ -282,150 +419,418 @@ def install_client(
     dry_run: bool,
     *,
     force: bool = False,
+    db_path: Path | None = None,
+    portable: bool = False,
+    tool_profile: str | None = None,
 ) -> None:
-    agent = "claude-code" if name == "claude" else name
-    server = allbrain_server(repo, project, agent, db_for(agent, isolate))
+    agent = client_agent(name)
+    use_portable = portable and name in _PROJECT_LOCAL_CLIENTS
+    server = allbrain_server(
+        repo,
+        project,
+        agent,
+        db_path or db_for(agent, isolate),
+        portable=use_portable,
+        tool_profile=tool_profile,
+    )
 
     if name == "codex":
-        install_codex(repo, project, isolate, dry_run, force=force)
-    elif name == "claude":
-        merge_server(project / ".mcp.json", "mcpServers", server, dry_run, force=force, project=project)
-    elif name == "claude-desktop":
-        base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
-        merge_server(
-            base / "Claude" / "claude_desktop_config.json",
-            "mcpServers",
-            server,
+        install_codex(
+            repo,
+            project,
+            isolate,
             dry_run,
             force=force,
+            db_path=db_path,
+            portable=use_portable,
+            tool_profile=tool_profile,
         )
-    elif name == "opencode":
-        entry = {"type": "local", "command": [server["command"], *server["args"]], "enabled": True, "timeout": 120000}
-        merge_server(project / ".opencode" / "opencode.json", "mcp", entry, dry_run, force=force)
-    elif name == "gemini":
-        merge_server(project / ".gemini" / "settings.json", "mcpServers", server, dry_run, force=force)
-    elif name == "antigravity":
-        merge_server(
-            home_config(".gemini", "antigravity", "mcp_config.json"),
-            "mcpServers",
-            server,
-            dry_run,
-            force=force,
-        )
-    elif name == "vscode":
-        entry = {"type": "stdio", **server}
-        merge_server(project / ".vscode" / "mcp.json", "servers", entry, dry_run, force=force)
-    elif name == "cursor":
-        merge_server(project / ".cursor" / "mcp.json", "mcpServers", server, dry_run, force=force)
-    elif name == "windsurf":
-        merge_server(
-            home_config(".codeium", "windsurf", "mcp_config.json"),
-            "mcpServers",
-            server,
-            dry_run,
-            force=force,
-        )
-    elif name == "zed":
-        if sys.platform == "darwin":
-            path = home_config(".config", "zed", "settings.json")
-        elif os.name == "nt":
-            path = Path(os.environ.get("APPDATA", Path.home())) / "Zed" / "settings.json"
-        else:
-            path = home_config(".config", "zed", "settings.json")
+        return
+    if name == "zed":
         entry = {"command": server["command"], "args": server["args"], "env": server["env"]}
-        merge_server(path, "context_servers", entry, dry_run, force=force)
-    elif name == "kiro":
-        merge_server(project / ".kiro" / "settings" / "mcp.json", "mcpServers", server, dry_run, force=force)
+        merge_server(_zed_config_path(), "context_servers", entry, dry_run, force=force)
+        return
+
+    target = _client_target(name, project, server)
+    if target is not None:
+        path, container, entry, proj_root = target
+        merge_server(path, container, entry, dry_run, force=force, project=proj_root)
 
 
-def _verify_probe_script(repo: Path, project: Path) -> str:
-    server_args = [
-        "run",
-        "--project",
-        str(repo),
-        "allbrain",
-        "start",
-        "--project",
-        str(project),
-        "--agent",
-        "installer-verify",
-        "--db-path",
-        str(db_for("installer-verify", False)),
-    ]
-    return f"""
-import asyncio, sys
-from fastmcp import Client
-from fastmcp.client.transports import StdioTransport
-
-async def main() -> None:
-    transport = StdioTransport("uv", {server_args!r}, cwd={str(project)!r})
-    async with Client(transport, timeout=30) as client:
-        results: list[tuple[str, str, bool, str]] = []
-        async def check(comp, name, coro):
-            try:
-                ok, detail = await coro
-                results.append((comp, name, ok, detail))
-            except Exception as exc:
-                results.append((comp, name, False, str(exc)))
-        async def list_tools_ok():
-            tools = await client.list_tools()
-            return len(tools) > 0, f"{{len(tools)}} tool(s)"
-        async def call_ok(tool, args):
-            r = await client.call_tool(tool, args)
-            bad = getattr(r, "isError", False)
-            return (not bad), ("ok" if not bad else str(r))
-        async def pack_ok():
-            tools = await client.list_tools()
-            names = {{getattr(t, "name", None) for t in tools}}
-            if "get_context_pack" not in names:
-                return False, "tool not registered"
-            pack_args = {{"window_hours": 24, "include_git": False, "limit": 100}}
-            return await call_ok("get_context_pack", pack_args)
-        await check("tools", "list_tools", list_tools_ok())
-        save_args = {{"type": "file_modified", "payload": {{"check": "product_verify"}}}}
-        await check("events", "save_event", call_ok("save_event", save_args))
-        await check("events", "list_events", call_ok("list_events", {{}}))
-        await check("session", "resume_project", call_ok("resume_project", {{}}))
-        await check("session", "get_context_pack", pack_ok())
-        print("Component Check Result Detail")
-        print("-" * 60)
-        failed = 0
-        for component, name, ok, detail in results:
-            status = "PASS" if ok else "FAIL"
-            failed += 0 if ok else 1
-            row = f"{{component:<12}} {{name:<18}} {{status:<6}} {{detail}}"
-            print(row)
-        total = len(results)
-        label = "PASS" if failed == 0 else "FAIL"
-        print(f"\\n{{label}}: {{total - failed}}/{{total}} checks passed")
-        if failed:
-            sys.exit(1)
-asyncio.run(main())
-"""
+def _hook_command(event_name: str, db_path: Path | None) -> str:
+    cmd = f"allbrain hook {event_name}"
+    if db_path is not None:
+        raw = str(db_path)
+        quoted = f'"{raw}"' if " " in raw else raw
+        cmd = f"{cmd} --db-path {quoted}"
+    return cmd
 
 
-def verify(repo: Path, project: Path) -> None:
-    probe = _verify_probe_script(repo, project)
-    command = ["uv", "run", "--project", str(repo), "python", "-c", probe]
+def _is_allbrain_hook_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    direct = entry.get("command")
+    if isinstance(direct, str) and direct.strip().startswith("allbrain hook "):
+        return True
+    nested = entry.get("hooks")
+    if isinstance(nested, list):
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("command"), str)
+            and item["command"].strip().startswith("allbrain hook ")
+            for item in nested
+        )
+    return False
+
+
+def _build_claude_hooks(db_path: Path | None) -> dict[str, dict[str, Any]]:
+    return {
+        "SessionStart": {
+            "hooks": [{"type": "command", "command": _hook_command("session-start", db_path)}],
+        },
+        "PreToolUse": {
+            "matcher": "Edit|Write|MultiEdit",
+            "hooks": [{"type": "command", "command": _hook_command("pre-edit", db_path)}],
+        },
+        "PostToolUse": {
+            "matcher": "Edit|Write|MultiEdit|Bash",
+            "hooks": [{"type": "command", "command": _hook_command("post-tool", db_path)}],
+        },
+        "Stop": {
+            "hooks": [{"type": "command", "command": _hook_command("stop", db_path)}],
+        },
+    }
+
+
+def _install_claude_hooks(
+    project_dir: Path,
+    *,
+    db_path: Path | None,
+    force: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    path = project_dir / ".claude" / "settings.json"
+    existed = path.exists()
+    if existed and not confirm_config_update(path, force=force):
+        print(f"  Skipped {path}")
+        return {"client": "claude", "path": str(path), "installed": False, "skipped": True}
+
+    backup = backup_config_file(path, dry_run) if existed else None
+    config = load_json(path)
+    hooks_section = config.setdefault("hooks", {})
+    if not isinstance(hooks_section, dict):
+        raise SystemExit(f"Expected 'hooks' to be an object in {path}")
+
+    desired = _build_claude_hooks(db_path)
+    for event_name, hook_entry in desired.items():
+        existing = hooks_section.get(event_name, [])
+        if not isinstance(existing, list):
+            raise SystemExit(f"Expected 'hooks.{event_name}' to be a list in {path}")
+        retained = [item for item in existing if not _is_allbrain_hook_entry(item)]
+        retained.append(hook_entry)
+        hooks_section[event_name] = retained
+
+    write_json(path, config, dry_run)
+    return {
+        "client": "claude",
+        "path": str(path),
+        "backup": str(backup) if backup else None,
+        "installed": True,
+        "dry_run": dry_run,
+        "events": list(desired.keys()),
+    }
+
+
+def _install_template_hooks(
+    client: str,
+    project_dir: Path,
+    *,
+    db_path: Path | None,
+    dry_run: bool,
+) -> dict[str, Any]:
+    path = project_dir / ".allbrain" / "hooks" / f"{client}-hooks.json"
+    backup = backup_config_file(path, dry_run) if path.exists() else None
+    template = {
+        "client": client,
+        "note": (
+            f"AllBrain lifecycle hook template for {client}. "
+            "Wire these commands into your client's hook/rule configuration without overwriting user settings."
+        ),
+        "hooks": {
+            "session-start": _hook_command("session-start", db_path),
+            "pre-edit": _hook_command("pre-edit", db_path),
+            "post-tool": _hook_command("post-tool", db_path),
+            "stop": _hook_command("stop", db_path),
+        },
+    }
+    write_json(path, template, dry_run)
+    return {
+        "client": client,
+        "path": str(path),
+        "backup": str(backup) if backup else None,
+        "installed": True,
+        "template": True,
+        "dry_run": dry_run,
+        "events": ["session-start", "pre-edit", "post-tool", "stop"],
+    }
+
+
+def install_hooks(
+    client: str,
+    project_dir: Path,
+    *,
+    db_path: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Install IDE lifecycle hooks for supported clients.
+
+    For Claude Code (``claude`` / ``claude-code``), merges idempotently into
+    ``<project_dir>/.claude/settings.json`` with a ``.bak`` backup first.
+    For ``cursor`` and ``codex``, writes a non-destructive template guide under
+    ``<project_dir>/.allbrain/hooks/<client>-hooks.json``.
+    """
+    normalized = client.strip().lower()
+    if normalized in {"claude", "claude-code"}:
+        return _install_claude_hooks(project_dir, db_path=db_path, force=force, dry_run=dry_run)
+    if normalized in {"cursor", "codex"}:
+        return _install_template_hooks(normalized, project_dir, db_path=db_path, dry_run=dry_run)
+    return {
+        "client": normalized,
+        "installed": False,
+        "reason": f"hooks are not supported for client '{client}'",
+    }
+
+
+def _probe_python(repo: Path) -> list[str]:
+    if importlib.util.find_spec("fastmcp") is not None:
+        return [sys.executable]
+    return ["uv", "run", "--project", str(repo), "python"]
+
+
+def verify(
+    repo: Path,
+    project: Path,
+    *,
+    agent: str = "installer-verify",
+    db_path: Path | None = None,
+    portable: bool = False,
+) -> None:
+    """Launch the same server entry clients get and run the MCP probe against it."""
+    server = allbrain_server(repo, project, agent, db_path or db_for(agent, False), portable=portable)
+    command = [*_probe_python(repo), "-m", "allbrain.install.probe", json.dumps(server)]
     result = subprocess.run(command, check=False)
     if result.returncode:
         raise SystemExit("VERIFY FAILED — one or more product checks failed")
 
 
+def _warn_split_databases(project: Path, database: Path, installing: list[str]) -> None:
+    """Warn when clients outside this install already use a different database."""
+    try:
+        from allbrain.ops.clients import database_key, database_usage
+    except ImportError:
+        return
+    target = database_key(database)
+    try:
+        groups = database_usage(project, exclude=installing)
+    except OSError:
+        return
+    others = [group for group in groups if group["key"] != target]
+    for group in others:
+        print(f"  Warning: {', '.join(group['clients'])} already use a different database: {group['path']}")
+    if others:
+        print(f"  This install uses {database}; pass --db-path with one file to share memory across clients.")
+
+
+def resolve_shared_database(project: Path, db_path: Path | None) -> Path:
+    """Pick the shared DB for a config refresh: the explicit one, else the one every client already uses."""
+    if db_path is not None:
+        return Path(os.path.abspath(db_path.expanduser()))
+    try:
+        from allbrain.ops.clients import database_usage
+    except ImportError:
+        return db_for("", False)
+    groups = database_usage(project)
+    if len(groups) > 1:
+        listing = "; ".join(f"{group['path']} ({', '.join(group['clients'])})" for group in groups)
+        raise SystemExit(f"Clients use different databases: {listing}. Pass --db-path to choose one.")
+    return Path(groups[0]["path"]) if groups else db_for("", False)
+
+
+def _resolve_main_db(args: argparse.Namespace, project: Path, repo: Path) -> Path | None:
+    explicit_db = Path(os.path.abspath(args.db_path.expanduser())) if args.db_path else None
+    if args.isolate:
+        return None
+    if explicit_db is not None:
+        return explicit_db
+    if project == repo:
+        return (project / ".allbrain.db").resolve()
+    return db_for("", False)
+
+
+def _run_post_install_verify(
+    repo: Path,
+    project: Path,
+    selected: list[str],
+    shared_db: Path | None,
+    portable: bool,
+) -> None:
+    if shared_db is None:
+        for name in selected:
+            verify(repo, project, db_path=db_for(client_agent(name), True), portable=portable)
+    else:
+        verify(repo, project, db_path=shared_db, portable=portable)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.db_path and args.isolate:
+        raise SystemExit("--db-path and --isolate cannot be combined")
     repo = package_repo_root()
     project = (args.project or repo).resolve()
+    portable = bool(getattr(args, "portable", False)) or (project == repo)
     flags = [client for client in CLIENTS if getattr(args, f"select_{client.replace('-', '_')}")]
     selected = list(dict.fromkeys([*args.clients, *flags]))
     if args.all or not selected:
         selected = list(CLIENTS)
     if shutil.which("uv") is None:
         raise SystemExit("uv was not found on PATH: https://docs.astral.sh/uv/")
-    print(f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n  Shared DB: {not args.isolate}")
+    shared_db = _resolve_main_db(args, project, repo)
+    print(
+        f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n"
+        f"  Shared DB: {shared_db or False}\n  Portable: {portable}"
+    )
+    if shared_db is not None:
+        _warn_split_databases(project, shared_db, selected)
+    tool_profile = getattr(args, "tool_profile", None)
+    want_hooks = bool(getattr(args, "hooks", False))
     for name in selected:
         print(f"[{name}]")
-        install_client(name, repo, project, args.isolate, args.dry_run, force=args.force)
+        install_client(
+            name,
+            repo,
+            project,
+            args.isolate,
+            args.dry_run,
+            force=args.force,
+            db_path=shared_db,
+            portable=portable,
+            tool_profile=tool_profile,
+        )
+        if want_hooks and name in {"claude", "claude-code", "cursor", "codex"}:
+            install_hooks(name, project, db_path=shared_db, force=args.force, dry_run=args.dry_run)
     if args.verify and not args.dry_run:
-        verify(repo, project)
+        _run_post_install_verify(repo, project, selected, shared_db, portable)
     print("Done. Restart open clients and approve the AllBrain server when prompted.")
+
+
+def _strip_codex_allbrain(text: str) -> str:
+    """Remove every ``[mcp_servers.allbrain*]`` table from *text*."""
+    if not text.strip():
+        return ""
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Cannot safely update invalid TOML: {exc}") from exc
+    retained: list[str] = []
+    removing = False
+    for line in text.splitlines(keepends=True):
+        header = re.fullmatch(r"\s*(\[.*\])\s*(?:#.*)?", line.rstrip("\r\n"))
+        if header:
+            try:
+                table = tomllib.loads(header.group(1))
+            except tomllib.TOMLDecodeError:
+                table = None
+            removing = False
+            if isinstance(table, dict):
+                servers = table.get("mcp_servers")
+                if isinstance(servers, dict) and "allbrain" in servers:
+                    removing = True
+        if not removing:
+            retained.append(line)
+    cleaned = "".join(retained).rstrip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    if cleaned.strip():
+        try:
+            tomllib.loads(cleaned)
+        except tomllib.TOMLDecodeError as exc:
+            raise SystemExit(f"Cannot safely update TOML: {exc}") from exc
+    return cleaned
+
+
+def uninstall_codex(project: Path, dry_run: bool, *, force: bool = True) -> bool:
+    path = project / ".codex" / "config.toml"
+    if not path.exists():
+        print(f"  Skipped codex: config not found ({path})")
+        return False
+    old = path.read_text(encoding="utf-8-sig")
+    cleaned = _strip_codex_allbrain(old)
+    if cleaned.strip() == old.strip():
+        print(f"  Skipped codex: no allbrain entry ({path})")
+        return False
+    backup_config_file(path, dry_run)
+    print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cleaned, encoding="utf-8")
+    return True
+
+
+def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = True) -> bool:
+    if not path.exists():
+        print(f"  Skipped: config not found ({path})")
+        return False
+    config = load_json(path)
+    servers = config.get(container)
+    if not isinstance(servers, dict) or "allbrain" not in servers:
+        print(f"  Skipped: no allbrain entry ({path})")
+        return False
+    backup_config_file(path, dry_run)
+    del servers["allbrain"]
+    if not servers:
+        config.pop(container, None)
+    write_json(path, config, dry_run)
+    if path.name == ".mcp.json":
+        write_mcp_json_hash(path.parent, config, dry_run)
+    return True
+
+
+def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = True) -> bool:
+    if name == "codex":
+        return uninstall_codex(project, dry_run, force=force)
+    if name == "claude":
+        return remove_server(project / ".mcp.json", "mcpServers", dry_run, force=force)
+    if name == "claude-desktop":
+        base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
+        return remove_server(base / "Claude" / "claude_desktop_config.json", "mcpServers", dry_run, force=force)
+    if name == "opencode":
+        return remove_server(project / ".opencode" / "opencode.json", "mcp", dry_run, force=force)
+    if name == "gemini":
+        return remove_server(project / ".gemini" / "settings.json", "mcpServers", dry_run, force=force)
+    if name == "antigravity":
+        return remove_server(
+            home_config(".gemini", "antigravity", "mcp_config.json"),
+            "mcpServers",
+            dry_run,
+            force=force,
+        )
+    if name == "vscode":
+        return remove_server(project / ".vscode" / "mcp.json", "servers", dry_run, force=force)
+    if name == "cursor":
+        return remove_server(project / ".cursor" / "mcp.json", "mcpServers", dry_run, force=force)
+    if name == "windsurf":
+        return remove_server(home_config(".codeium", "windsurf", "mcp_config.json"), "mcpServers", dry_run, force=force)
+    if name == "zed":
+        if sys.platform == "darwin":
+            path = home_config(".config", "zed", "settings.json")
+        elif os.name == "nt":
+            path = Path(os.environ.get("APPDATA", Path.home())) / "Zed" / "settings.json"
+        else:
+            path = home_config(".config", "zed", "settings.json")
+        return remove_server(path, "context_servers", dry_run, force=force)
+    if name == "kiro":
+        return remove_server(project / ".kiro" / "settings" / "mcp.json", "mcpServers", dry_run, force=force)
+    print(f"  Skipped {name}: unknown client")
+    return False

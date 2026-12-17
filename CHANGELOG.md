@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`allbrain install --db-path`:** put every selected client on one shared database, with a warning when other configured clients use a different file.
+- **Database-safe restarts:** `allbrain restart --all` reuses the existing shared database, refuses ambiguous database choices before stopping servers, and accepts `--db-path` explicitly.
+
+### Fixed
+- **Heartbeats failed under write load:** `touch_session` read the session row inside a `BEGIN DEFERRED` transaction and then updated it, so SQLite refused the read-to-write upgrade with an immediate `database is locked` whenever a bulk append held the writer lock. The conditional update is now the first statement, letting `busy_timeout` wait for the writer instead of logging `Session heartbeat failed`.
+- **Verification passed broken installs:** `allbrain verify` ignored `--db-path` and `--agent`, counted tool responses with `ok: false` as passing, and never checked that the saved event was read back. The probe is now `allbrain.install.probe`; it launches the same entry written to client configs, requires `ok: true`, and reads the saved event back by id.
+- **Client smoke test rewrote real configs:** `scripts/smoke_client.py` installed desktop clients (Claude Desktop, Antigravity, Windsurf, Zed) into their real global configs with a temporary project and never restored them. It now restores every config it may touch and keeps its database inside the test directory.
+- **Context pack dropped recent events:** `get_context_pack` treated the paginated `list_events` envelope as a bare list. It now reads the latest visible events directly, applying the time window before the visible-record limit.
+- **Recorded solutions were not recallable:** task memory summaries only carried goal, status, agents, and failure reason. `root_cause`, `solution`, `decision`, `outcome`, `verification`, `summary`, and `result` fields are now included, so `retrieve_memory` can surface how a problem was actually solved.
+- **Session summaries were unreachable:** `retrieve_memory` only ranked `workflow` and `failure_pattern` items. General recall now covers `workflow`, `session`, and `goal` items while agent-selection policy uses workflow-only experience.
+- **Turkish token fragmentation:** the tokenizer kept only `[a-z0-9_]`, so `çğıöşü` broke words apart (`hafıza` → `haf`, `za`). Query and content normalization now preserve equivalent spellings, and recall requires a shared query token instead of relying solely on hash-vector similarity.
+- **Mixed task outcomes:** summaries use the latest terminal event instead of merging outcome fields across attempts; later task-state transitions invalidate obsolete outcomes. Tool audit events no longer create workflow memories.
+- **Quarantine visibility:** transformed event quarantine flags are honored by the shared filter; session summaries exclude quarantined source content while respecting project-scoped promotions.
+- **Policy recommendation quarantine leak:** `recommend_policy` built its memory index from unfiltered events; it now uses the visible-event path, so quarantined and unsafe-summary content cannot appear in policy memory.
+- **Event pagination through quarantine:** page cursors advance over hidden records, and promotion checks use complete project-scoped history without a stale process cache.
+- **Session-summary provenance:** invalid or cross-project source session IDs are rejected; source-session safety checks are reused only within each read to avoid repeatedly scanning the same history.
+- **Resume quarantine bypass:** snapshot and intent resume now filter event history consistently, reject snapshots covering hidden source records, and replay safe history instead of reusing contaminated state.
+- **Intent history with snapshots:** intent extraction keeps safe pre-snapshot history instead of considering only the incremental delta.
+- **Portable snapshot resume:** SQLite JSON inspection is restricted to SQLite; other storage dialects use safe full replay.
+- **Duplicate session summaries in recall:** session memory kept every `stale` → `closed` summary pair for the same session. Recall now indexes only the latest summary per session id, so duplicate hits and wasted result slots are removed.
+- **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
+- **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
+- **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
+
+### Changed
+- `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.
+- README documents the recall workflow (`get_context_pack` → targeted `retrieve_memory`), the outcome fields to record at task completion, and the `outcome_hints` response.
+
 ## [1.1.1] - 2026-09-24
 
 ### Fixed

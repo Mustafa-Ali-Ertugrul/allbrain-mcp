@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
+from sqlalchemy import func
+from sqlmodel import col, select
+
+from allbrain.models.entities import Event
+from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import (
     CreateSnapshotInput,
     IntentInput,
@@ -21,12 +26,193 @@ from allbrain.server.tools._shared import (
 from allbrain.server.tools._snapshot import snapshot_to_dict
 from allbrain.server.tools._tasks import semantic_event_count
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.server.tools.projections import slim_resume_view
+from allbrain.server.tools.projections import slim_intent_view, slim_resume_view
 
 # Imports from allbrain.snapshot, allbrain.resume, and allbrain.storage.snapshot_repo
 # are done locally inside functions to avoid circular import chains.
 
 logger = logging.getLogger(__name__)
+
+
+class _ResumeEventReader:
+    def __init__(self, events, raw_events):
+        self.events = events
+        self.positions = {event.id: event.stream_position for event in raw_events}
+
+    def list_events(self, *, project_path, limit=50):
+        return self.events
+
+    def list_events_after(self, *, project_path, event_cursor):
+        if event_cursor is None:
+            return self.events
+        position = self.positions[event_cursor]
+        return [event for event in self.events if event.stream_position > position]
+
+
+class _ResumeSnapshotStore:
+    def __init__(self, snapshot, *, raw_events, visible_events):
+        self.snapshot = snapshot
+        self.positions = {event.id: event.stream_position for event in raw_events}
+        visible_ids = {event.id for event in visible_events}
+        self.excluded_positions = [event.stream_position for event in raw_events if event.id not in visible_ids]
+
+    def get_latest(self, project_id):
+        snapshot = self.snapshot
+        if snapshot is None:
+            return snapshot
+        position = self.positions.get(snapshot.event_cursor)
+        if not self.excluded_positions and (position is not None or snapshot.event_cursor is None):
+            return snapshot
+        if position is None or any(excluded <= position for excluded in self.excluded_positions):
+            return None
+        return snapshot
+
+
+def _extract_valid_summary_source_id(
+    payload: Any, event_session_id: int, valid_sessions: set[int | None]
+) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    source_id = payload.get("session_id", event_session_id)
+    if isinstance(source_id, str) and source_id.isascii() and source_id.isdigit():
+        try:
+            source_id = int(source_id)
+        except ValueError:
+            return None
+    if (
+        type(source_id) is not int
+        or not 1 <= source_id <= 9223372036854775807
+        or event_session_id not in valid_sessions
+        or source_id not in valid_sessions
+    ):
+        return None
+    return source_id
+
+
+def _filter_visible_events(context: BrainContext, *, project_id: int, raw: list) -> list:
+    from allbrain.security.quarantine import filter_quarantined
+    from allbrain.storage.database import open_session
+
+    promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
+    visible = filter_quarantined(raw, promoted_ids)
+    tainted_sessions = {event.session_id for event in raw if event.quarantined and event.id not in promoted_ids}
+    with open_session(context.repository.engine) as db:
+        source_sessions = set(db.exec(select(SessionRecord.id).where(SessionRecord.project_id == project_id)).all())
+    safe = []
+    for event in visible:
+        if event.type == "session_summary":
+            source_id = _extract_valid_summary_source_id(event.payload, event.session_id, source_sessions)
+            if source_id is None or {source_id, event.session_id} & tainted_sessions:
+                continue
+        safe.append(event)
+    return safe
+
+
+def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapshot: Any):
+    from allbrain.storage._json import loads as loads_json
+    from allbrain.storage.database import open_session
+
+    with open_session(context.repository.engine) as db:
+        has_quarantined = (
+            db.exec(
+                select(Event.id)
+                .where(
+                    Event.project_id == project_id,
+                    func.json_extract(col(Event.payload_json), "$._meta.quarantined").is_not(None),
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+        if has_quarantined:
+            return None
+        summary_rows = db.exec(
+            select(Event.session_id, Event.payload_json).where(
+                Event.project_id == project_id,
+                func.lower(col(Event.type)) == "session_summary",
+            )
+        ).all()
+        valid_sessions: set[int | None] = set()
+        if summary_rows:
+            valid_sessions = set(db.exec(select(SessionRecord.id).where(SessionRecord.project_id == project_id)).all())
+            for row_session_id, payload_json in summary_rows:
+                try:
+                    payload = loads_json(payload_json)
+                except Exception:
+                    return None
+                if _extract_valid_summary_source_id(payload, row_session_id, valid_sessions) is None:
+                    return None
+
+    events = context.repository.list_events_after(project_path=context.project_path, event_cursor=snapshot.event_cursor)
+    cursor = context.repository.get_event(snapshot.event_cursor) if snapshot.event_cursor else None
+    if snapshot.event_cursor is not None and (cursor is None or cursor.project_id != project_id):
+        return None
+    if any(event.quarantined for event in events):
+        return None
+    if any(
+        event.type == "session_summary"
+        and _extract_valid_summary_source_id(event.payload, event.session_id, valid_sessions) is None
+        for event in events
+    ):
+        return None
+    raw = ([cursor] if cursor else []) + events
+    return (
+        events,
+        _ResumeEventReader(events, raw),
+        _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=raw),
+    )
+
+
+def _resume_inputs(
+    context: BrainContext,
+    *,
+    limit: int,
+    use_snapshot: bool,
+    include_quarantined: bool = False,
+    full_history: bool = False,
+):
+    from allbrain.snapshot.adapters import SnapshotAdapter
+    from allbrain.snapshot.versions import is_compatible
+    from allbrain.storage.snapshot_repo import SnapshotRepo
+
+    snapshots = SnapshotRepo(context.repository.engine)
+    project = context.repository.get_project_by_path(context.project_path)
+    snapshot = snapshots.get_latest(project.id) if use_snapshot else None
+    if (
+        not full_history
+        and context.repository.engine.dialect.name == "sqlite"
+        and snapshot is not None
+        and is_compatible(SnapshotAdapter().adapt(snapshot).metadata)
+    ):
+        fast = _fast_sqlite_resume_inputs(context, project_id=project.id, snapshot=snapshot)
+        if fast is not None:
+            return fast
+
+    raw = load_events_through_cursor(context.repository, project_path=context.project_path, batch_size=limit)
+    if include_quarantined:
+        effective_snapshot = None if any(event.quarantined for event in raw) else snapshot
+        return (
+            raw,
+            _ResumeEventReader(raw, raw),
+            _ResumeSnapshotStore(effective_snapshot, raw_events=raw, visible_events=raw),
+        )
+
+    visible = _filter_visible_events(context, project_id=project.id, raw=raw)
+    snapshot_store = _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=visible)
+    return visible, _ResumeEventReader(visible, raw), snapshot_store
+
+
+def _deduplicate_full_resume(resume: dict[str, Any]) -> dict[str, Any]:
+    """Remove redundant repeats of tool_usage across subviews."""
+    payload = dict(resume)
+    if "tool_usage" in payload:
+        gview = payload.get("global_view")
+        if isinstance(gview, dict) and "tool_usage" in gview:
+            payload["global_view"] = {k: v for k, v in gview.items() if k != "tool_usage"}
+        mstate = payload.get("merged_state")
+        if isinstance(mstate, dict) and "tool_usage" in mstate:
+            payload["merged_state"] = {k: v for k, v in mstate.items() if k != "tool_usage"}
+    return payload
 
 
 @handle_tool_errors
@@ -39,46 +225,19 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
     from allbrain.domains.memory.resume.incremental import IncrementalResumeEngine
     from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
-    from allbrain.security.quarantine import compute_promoted_set
-    from allbrain.snapshot.versions import is_compatible
 
-    events = None
-    if not data.use_snapshot:
-        events = load_events_through_cursor(
-            context.repository, project_path=context.project_path, batch_size=data.limit
-        )
-    all_events = events
-    if all_events is None:
-        from allbrain.storage.snapshot_repo import SnapshotRepo
-
-        snapshot = SnapshotRepo(context.repository.engine).get_latest(project.id)
-        if snapshot is not None and is_compatible(snapshot.metadata):
-            all_events = context.repository.list_events_after(
-                project_path=context.project_path, event_cursor=snapshot.event_cursor
-            )
-        else:
-            all_events = load_events_through_cursor(
-                context.repository, project_path=context.project_path, batch_size=data.limit
-            )
-
-    # §1 Security: filter quarantined events from resume context
-    if not data.include_quarantined:
-        promoted_ids = compute_promoted_set(all_events)
-        all_events = [e for e in all_events if not getattr(e, "quarantined", False) or e.id in promoted_ids]
-    elif events is not None:
-        # Even with include_quarantined=True, we need promoted_ids for display
-        pass
-
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    events, reader, snapshots = _resume_inputs(
+        context, limit=data.limit, use_snapshot=data.use_snapshot, include_quarantined=data.include_quarantined
+    )
 
     incremental = IncrementalResumeEngine(
-        repository=context.repository,
-        snapshot_repo=SnapshotRepo(context.repository.engine),
+        repository=reader,
+        snapshot_repo=snapshots,
     )
     resume = MultiAgentResumeEngine(incremental).resume(
         project_path=context.project_path,
         project_id=project.id,
-        events=all_events if events is None else events,
+        events=events,
         limit=data.limit,
         include_git=data.include_git,
         use_snapshot=data.use_snapshot,
@@ -90,7 +249,9 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         session_id=bound_session_id,
     )
     # full = uncapped dump for audit/debug; agents should use slim (default) or get_context_pack
-    payload = slim_resume_view(resume) if data.detail == "slim" else {**resume, "detail": "full"}
+    payload = (
+        slim_resume_view(resume) if data.detail == "slim" else _deduplicate_full_resume({**resume, "detail": "full"})
+    )
     # §1 Security: wrap event-derived guidance in untrusted boundary (defense-in-depth)
     from allbrain.security.quarantine import wrap_untrusted
 
@@ -130,7 +291,10 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             )
             return ToolResult(ok=True, data=snapshot_to_dict(latest) | {"reused": True})
 
-    events = load_events_through_cursor(context.repository, project_path=context.project_path, batch_size=data.limit)
+    raw_events = load_events_through_cursor(
+        context.repository, project_path=context.project_path, batch_size=data.limit
+    )
+    events = _filter_visible_events(context, project_id=project.id, raw=raw_events)
     snapshot = SnapshotEngine(SnapshotBuilder(include_derived=data.include_derived), snapshot_repo).build_snapshot(
         project_id=project.id,
         events=events,
@@ -147,21 +311,25 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 @handle_tool_errors
 def resume_with_intent_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     kwargs.pop("project_path", None)  # backward compat
+    detail = str(kwargs.pop("detail", "slim"))
+    if detail not in ("slim", "full"):
+        raise UserInputError("detail must be 'slim' or 'full'")
     data = IntentInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
     project = context.repository.get_project_by_path(project_path)
     if project is None or project.id is None:
         raise UserInputError("project does not exist")
-    events = load_events_through_cursor(context.repository, project_path=context.project_path, batch_size=data.limit)
+    events, reader, snapshots = _resume_inputs(
+        context, limit=data.limit, use_snapshot=data.use_snapshot, full_history=True
+    )
     from allbrain.domains.memory.resume.incremental import IncrementalResumeEngine
     from allbrain.domains.memory.resume.intent_resume import IntentResumeEngine
     from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
-    from allbrain.storage.snapshot_repo import SnapshotRepo
 
     incremental = IncrementalResumeEngine(
-        repository=context.repository,
-        snapshot_repo=SnapshotRepo(context.repository.engine),
+        repository=reader,
+        snapshot_repo=snapshots,
     )
     multi_agent = MultiAgentResumeEngine(incremental)
     result = IntentResumeEngine(multi_agent).resume(
@@ -178,10 +346,11 @@ def resume_with_intent_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args=data.model_dump(mode="json"),
         session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data=result)
+    payload = slim_intent_view(result) if detail == "slim" else {**result, "detail": "full"}
+    return ToolResult(ok=True, data=payload)
 
 
-def register_tools(mcp, context: BrainContext) -> None:
+def _register_resume_tools(mcp, context: BrainContext) -> None:
     @mcp.tool
     def resume_project(
         limit: int = 5000,
@@ -198,7 +367,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             limit: Max events to process (default 5000).
             include_git: Include git context (default True).
             use_snapshot: Prefer snapshot resume (default True).
-            detail: \"slim\" compact summary (default); \"full\" full dump (capped).
+            detail: "slim" compact summary (default); "full" full dump (capped).
             include_quarantined: When true, include events flagged as
                 quarantined for prompt injection (default False — quarantined
                 events are excluded for safety).
@@ -213,6 +382,48 @@ def register_tools(mcp, context: BrainContext) -> None:
         )
         return result.model_dump(mode="json")
 
+    @mcp.tool
+    def resume_with_intent(
+        limit: int = 5000,
+        include_git: bool = True,
+        use_snapshot: bool = True,
+        detail: Literal["slim", "full"] = "slim",
+    ) -> dict[str, Any]:
+        """Resume project with intent-enriched context for better decision making.
+
+        Use this when you need semantic understanding of past decisions, not just
+        raw events. The intent resume engine extracts and reconstructs agent
+        intentions from events, providing richer context for the resuming agent.
+
+        Unlike `resume_project` which provides raw state, this tool adds semantic
+        layers: intent extraction, contradiction detection, and memory consolidation.
+
+        Side effects: Reads events, builds semantic memory, and extracts intents.
+        Does not modify any data.
+
+        Args:
+            limit: Maximum number of events to process (default 5000).
+            include_git: Whether to include git context (default True).
+            use_snapshot: Whether to use snapshot-based fast resume (default True).
+            detail: "slim" (default) returns slim state, the 20 most recent intents/
+                contradictions and the decision view; "full" returns the complete
+                (multi-MB on large projects) dump including the intent graph.
+
+        Returns:
+            Project state enriched with extracted intents, memory context, and
+            semantic understanding of past decisions.
+        """
+        result = resume_with_intent_impl(
+            context,
+            limit=limit,
+            include_git=include_git,
+            use_snapshot=use_snapshot,
+            detail=detail,
+        )
+        return result.model_dump(mode="json")
+
+
+def _register_snapshot_creation(mcp, context: BrainContext) -> None:
     @mcp.tool
     def create_snapshot(
         limit: int = 5000,
@@ -247,37 +458,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         )
         return result.model_dump(mode="json")
 
-    @mcp.tool
-    def resume_with_intent(
-        limit: int = 5000,
-        include_git: bool = True,
-        use_snapshot: bool = True,
-    ) -> dict[str, Any]:
-        """Resume project with intent-enriched context for better decision making.
 
-        Use this when you need semantic understanding of past decisions, not just
-        raw events. The intent resume engine extracts and reconstructs agent
-        intentions from events, providing richer context for the resuming agent.
-
-        Unlike `resume_project` which provides raw state, this tool adds semantic
-        layers: intent extraction, contradiction detection, and memory consolidation.
-
-        Side effects: Reads events, builds semantic memory, and extracts intents.
-        Does not modify any data.
-
-        Args:
-            limit: Maximum number of events to process (default 5000).
-            include_git: Whether to include git context (default True).
-            use_snapshot: Whether to use snapshot-based fast resume (default True).
-
-        Returns:
-            Project state enriched with extracted intents, memory context, and
-            semantic understanding of past decisions.
-        """
-        result = resume_with_intent_impl(
-            context,
-            limit=limit,
-            include_git=include_git,
-            use_snapshot=use_snapshot,
-        )
-        return result.model_dump(mode="json")
+def register_tools(mcp, context: BrainContext) -> None:
+    _register_resume_tools(mcp, context)
+    _register_snapshot_creation(mcp, context)

@@ -39,6 +39,7 @@ def test_context_pack_happy_path(tmp_path: Path) -> None:
     assert "sessions" in pack
     assert "memory" in pack
     assert "recent_events" in pack
+    assert any(event["type"] == "file_modified" for event in pack["recent_events"])
     assert pack["sources"]["resume_ok"] is True
     assert pack["sources"]["memory_ok"] is True
 
