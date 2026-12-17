@@ -13,7 +13,7 @@ from rich.prompt import Confirm, Prompt
 
 from allbrain import __version__
 from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
-from allbrain.config import canonicalize_project_path, default_db_path
+from allbrain.config import canonicalize_project_path, default_db_path, find_project_root
 from allbrain.server import BrainContext, create_mcp_server
 from allbrain.server.lifecycle import reconcile_stale_sessions
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
@@ -371,7 +371,7 @@ def run_mcp_server(
     database_url: str | None = None,
     sandbox: bool = False,
 ) -> None:
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
 
     if sandbox:
         if db_path is not None:
@@ -445,7 +445,7 @@ def rebuild_snapshots(
     from allbrain.storage.snapshot_repo import SnapshotRepo
 
     resolved_db = _resolve_db(db_path)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     engine = create_engine_for_path(resolved_db)
     init_db(engine)
     repository = BrainRepository(engine)
@@ -492,7 +492,7 @@ def repair_history(
     apply: Annotated[bool, typer.Option("--apply", help="Apply changes; default is dry-run.")] = False,
 ) -> None:
     resolved_db = (db_path or default_db_path()).expanduser().resolve()
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     sources = list(source_db or sorted(resolved_db.parent.glob(".allbrain-*.db")))
     engine = create_engine_for_path(resolved_db)
     init_db(engine)
@@ -586,7 +586,7 @@ def status(
 ) -> None:
     """Show database path, event count, session count, and backup files."""
     effective_url = _effective_database_url(database_url)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     resolved_db = _resolve_db(db_path)
     backups = [] if effective_url else sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
 

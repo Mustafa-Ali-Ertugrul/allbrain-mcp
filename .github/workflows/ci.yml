@@ -48,8 +48,13 @@ jobs:
           # and workspace members, which are not distributed on PyPI (e.g.
           # allbrain-agent-runtime 1.1.1). `--strict` is kept: any real
           # vulnerability or collection failure still fails the job.
+          # Only the three orjson advisories accepted in SECURITY.md are ignored;
+          # do not add other --ignore-vuln entries.
           uv export --all-groups --no-emit-workspace --format requirements.txt --output-file requirements.txt --frozen
-          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip
+          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   test:
     name: Test (pytest on py${{ matrix.python-version }})
