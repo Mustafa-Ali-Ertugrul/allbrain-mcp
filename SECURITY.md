@@ -15,10 +15,12 @@ Install development dependencies and run both source and dependency checks:
 ```bash
 uv sync --group dev
 uv run bandit -c pyproject.toml -r src/ -ll
-uv run --group dev pip-audit
+uv export --all-groups --no-emit-workspace --format requirements.txt --output-file requirements.txt --frozen
+uv run --group dev pip-audit -r requirements.txt --strict --disable-pip \
+  --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 ```
 
-`pip-audit` is the supported dependency scanner. `safety` is not part of the project environment or CI workflow.
+`pip-audit` is the supported dependency scanner. `safety` is not part of the project environment or CI workflow. The three `--ignore-vuln` flags are the only accepted dependency-audit suppressions and are justified below.
 
 ## Dashboard security model
 
@@ -31,6 +33,7 @@ The `allbrain ui` dashboard serves raw event data (prompts, tool arguments, repo
 
 ## Accepted findings and boundaries
 
+- **Dependency audit suppressions:** CI ignores exactly three `pip-audit` advisories for `orjson` (`PYSEC-2026-4403`, `PYSEC-2026-4405`, `PYSEC-2026-4406`), all reported against the locked `orjson` 3.11.9 release with no fixed version available. `orjson` is a required runtime dependency (`orjson>=3.10,<4.0` in `pyproject.toml`), so the lockfile cannot move to a patched release yet. **Owner:** repository maintainer Mustafa Ali Ertuğrul (`@Mustafa-Ali-Ertugrul`). **Review:** the owner reviews these suppressions at every dependency or security change and at least every 30 days (last reviewed 2026-12-17; next review due by 2027-01-16), confirming that only these three IDs remain reported for `orjson`. **Removal:** remove the corresponding `--ignore-vuln` flags from `.github/workflows/ci.yml` and this section as soon as a fixed `orjson` release is available and locked, or immediately if an advisory is withdrawn or no longer applies. No other advisory IDs may be ignored.
 - Bandit rule `B311` is skipped in `pyproject.toml`. The flagged pseudo-random choices are used for simulations and heuristics, not for secrets, tokens, identifiers, authentication, or other cryptographic decisions. Security-sensitive randomness must use Python's `secrets` module.
 - The default transport is local stdio. Treat MCP configuration as executable configuration and review it before trusting a cloned repository.
 - SQLite database files may contain agent prompts, tool arguments, repository context, and event history. Keep them outside version control, restrict filesystem access, and do not attach them to public bug reports.
