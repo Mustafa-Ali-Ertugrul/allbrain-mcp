@@ -13,6 +13,7 @@ def utc_now() -> datetime:
 class Project(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     canonical_project_path: str = Field(index=True, unique=True)
+    key: str = Field(index=True, unique=True)
     name: str
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)

@@ -20,13 +20,20 @@ def _message_rows(engine) -> list[dict[str, object]]:
 
 def _insert_existing_messages(engine) -> None:
     with engine.begin() as connection:
+        inspector = inspect(engine)
+        project_cols = {column["name"] for column in inspector.get_columns("project")}
+        key_column = ", key" if "key" in project_cols else ""
+        key_value = ", :key" if "key" in project_cols else ""
+        params = {"path": "/tmp/receipt-migration-project"}
+        if "key" in project_cols:
+            params["key"] = "/tmp/receipt-migration-project"
         connection.execute(
             text(
                 "INSERT INTO project "
-                "(id, canonical_project_path, name, created_at, updated_at, next_event_position) "
-                "VALUES (1, :path, 'project', '2026-01-01 00:00:00', '2026-01-01 00:00:00', 1)"
+                f"(id, canonical_project_path, name{key_column}, created_at, updated_at, next_event_position) "
+                f"VALUES (1, :path, 'project'{key_value}, '2026-01-01 00:00:00', '2026-01-01 00:00:00', 1)"
             ),
-            {"path": "/tmp/receipt-migration-project"},
+            params,
         )
         connection.execute(
             text(
@@ -62,7 +69,8 @@ def test_fresh_init_db_creates_message_receipt_table_and_uniqueness(tmp_path: Pa
         )
         with engine.connect() as connection:
             revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert revision == "0011_message_receipts"
+        # Head has since advanced to the 0014 preflight guard (no schema change).
+        assert revision == "0014_merge_preflight_guard"
     finally:
         engine.dispose()
 
@@ -86,7 +94,7 @@ def test_upgrade_from_0010_preserves_messages_and_is_idempotent(tmp_path: Path) 
         assert _message_rows(engine) == before
         with engine.connect() as connection:
             revisions = connection.execute(text("SELECT version_num FROM alembic_version")).all()
-        assert revisions == [("0011_message_receipts",)]
+        assert revisions == [("0014_merge_preflight_guard",)]
 
         command.downgrade(config, "0010_event_aborted_status")
         assert _RECEIPT_TABLE not in inspect(engine).get_table_names()

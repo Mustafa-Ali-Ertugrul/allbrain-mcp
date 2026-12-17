@@ -188,9 +188,25 @@ def test_import_dry_run_counts_known_and_ignored_records(tmp_path: Path, monkeyp
     monkeypatch.delenv("ALLBRAIN_DATABASE_URL", raising=False)
     jsonl_path = tmp_path / "input.jsonl"
     records = [
-        {"record_type": "event"},
-        {"record_type": "session"},
-        {"record_type": "memory"},
+        {
+            "record_type": "event",
+            "id": "evt-dry-run-1",
+            "type": "task_started",
+            "created_at": "2026-12-10T00:00:00Z",
+            "payload_json": "{}",
+        },
+        {
+            "record_type": "session",
+            "agent_name": "dry-run-agent",
+            "started_at": "2026-12-10T00:00:00Z",
+            "status": "closed",
+        },
+        {
+            "record_type": "memory",
+            "id": "mem-dry-run-1",
+            "title": "dry-run memory",
+            "content": "dry-run content",
+        },
         {"record_type": "unknown"},
     ]
     jsonl_path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
@@ -259,7 +275,9 @@ def test_import_takes_backup_before_writing(tmp_path: Path, monkeypatch) -> None
         order.append("init")
         init_calls.append(engine)
 
-    def fake_import(engine: object, input_path: Path, target_project_path: str | Path) -> dict[str, int]:
+    def fake_import(
+        engine: object, input_path: Path, target_project_path: str | Path, *, records: object = None
+    ) -> dict[str, int]:
         order.append("import")
         import_calls.append((engine, Path(input_path), str(target_project_path)))
         return {"imported_sessions": 0, "imported_events": 0}
@@ -300,7 +318,9 @@ def test_import_sqlite_url_takes_backup_before_writing(tmp_path: Path, monkeypat
     def fake_init_db(engine: object) -> None:
         order.append("init")
 
-    def fake_import(engine: object, input_path: Path, target_project_path: str | Path) -> dict[str, int]:
+    def fake_import(
+        engine: object, input_path: Path, target_project_path: str | Path, *, records: object = None
+    ) -> dict[str, int]:
         order.append("import")
         return {"imported_sessions": 0, "imported_events": 0}
 

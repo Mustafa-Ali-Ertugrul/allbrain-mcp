@@ -590,7 +590,7 @@ def test_project_id_none_raises_explicit_error(tmp_path: Path, monkeypatch: pyte
     from allbrain.models.entities import Project
 
     def fake_get_or_create_project(db, project_path):
-        project = Project(canonical_project_path=str(context.project_path), name="proj")
+        project = Project(canonical_project_path=str(context.project_path), key="proj", name="proj")
         project.id = None
         return project
 

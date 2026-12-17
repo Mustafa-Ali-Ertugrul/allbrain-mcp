@@ -22,7 +22,7 @@ from allbrain.security.redaction import sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.project_repository import ProjectRepository
+from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
 
 VALID_MEMORY_KINDS: frozenset[str] = frozenset(
     {
@@ -348,7 +348,7 @@ class MemoryRepository:
 
     def _lookup_project_in_session(self, db: DbSession, project_path: str | Path | None) -> Project | None:
         canonical = self.projects.resolve_project_path(project_path)
-        return db.exec(select(Project).where(Project.canonical_project_path == canonical)).first()
+        return resolve_project_by_key(db, canonical)
 
     def _check_record_ownership(
         self,

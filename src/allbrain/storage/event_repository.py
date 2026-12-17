@@ -26,7 +26,7 @@ from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.event_read import event_to_read
-from allbrain.storage.project_repository import ProjectRepository
+from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
 from allbrain.storage.session_repository import SessionRepository
 
 GRAPH_EVENT_TYPES: tuple[str, ...] = (
@@ -641,7 +641,7 @@ class EventRepository:
                 db.connection().exec_driver_sql("BEGIN")
             else:
                 db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            project = db.exec(select(Project).where(Project.canonical_project_path == canonical_path)).first()
+            project = resolve_project_by_key(db, canonical_path)
             if project is None:
                 return [], 0
             scanned = int(

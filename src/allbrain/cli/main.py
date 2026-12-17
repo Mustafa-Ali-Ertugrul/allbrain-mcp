@@ -18,7 +18,8 @@ from allbrain import __version__
 from allbrain.config import canonicalize_project_path, default_db_path
 from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
-from allbrain.storage.database import resolve_engine
+from allbrain.storage.database import open_session, resolve_engine
+from allbrain.storage.project_repository import resolve_project_by_key
 
 app = typer.Typer(no_args_is_help=True)
 console = Console(stderr=True)
@@ -541,18 +542,16 @@ def _collect_status_counts(engine: Any, project_path: str | Path) -> tuple[int, 
     from sqlalchemy import func
     from sqlmodel import select as sql_select
 
-    from allbrain.models.entities import Project
     from allbrain.storage.repository import Event, Session
 
     with engine.connect() as conn:
         db_events = int(conn.execute(sql_select(func.count()).select_from(Event)).scalar_one())
         db_sessions = int(conn.execute(sql_select(func.count()).select_from(Session)).scalar_one())
-        proj_row = conn.execute(
-            sql_select(Project.id).where(Project.canonical_project_path == str(project_path))
-        ).first()
-        if proj_row is None:
+        with open_session(engine) as db:
+            project = resolve_project_by_key(db, str(project_path))
+        proj_id = project.id if project is not None else None
+        if proj_id is None:
             return 0, 0, db_events, db_sessions
-        proj_id = proj_row[0]
         project_events = int(
             conn.execute(sql_select(func.count()).select_from(Event).where(Event.project_id == proj_id)).scalar_one()
         )
@@ -1223,15 +1222,15 @@ def import_cmd(
 ) -> None:
     """Import sessions, events, and memories from a JSONL export into a project."""
     from allbrain.storage.history_repair import backup_sqlite, import_project_jsonl
+    from allbrain.storage.jsonl_controls import load_validated_jsonl_records
 
     if not input_path.exists():
         console.print(f"[red]Input file not found: {input_path}[/red]")
         raise typer.Exit(code=1)
 
-    if dry_run:
-        from allbrain.storage.history_repair import _load_jsonl_records
+    records = load_validated_jsonl_records(input_path)
 
-        records = _load_jsonl_records(input_path)
+    if dry_run:
         counts = {"sessions": 0, "events": 0, "memories": 0, "ignored_records": 0}
         for row in records:
             record_type = str(row.get("record_type") or "event")
@@ -1276,7 +1275,7 @@ def import_cmd(
                         console.print(f"[red]Backup failed; import aborted: {exc}[/red]")
                         raise typer.Exit(code=1) from exc
         init_db(engine)
-        result = import_project_jsonl(engine, input_path, project_path)
+        result = import_project_jsonl(engine, input_path, project_path, records=records)
     finally:
         engine.dispose()
     if backup_path:

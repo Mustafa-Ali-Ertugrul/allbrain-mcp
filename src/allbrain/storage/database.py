@@ -19,6 +19,7 @@ from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, create_engine
 
 from allbrain.config import default_db_path
+from allbrain.storage.merge_preflight import run_merge_preflight
 
 # Serializes SQLite write transactions within a single OS process. SQLite only
 # permits one writer at a time; when an MCP server handles tool calls on a
@@ -101,7 +102,29 @@ def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=30000")
     cursor.execute("PRAGMA wal_autocheckpoint=1000")
+    # App baseline: foreign-key enforcement is OFF (the SQLite default this
+    # codebase has always run with). Pin it explicitly so a connection that
+    # previously ran a table-rebuild migration can never leak FK=ON (or any
+    # other pragma drift) into unrelated later work on the pooled connection.
+    cursor.execute("PRAGMA foreign_keys=OFF")
     cursor.close()
+
+
+def _reset_sqlite_connection(dbapi_conn, _connection_record, _reset_state) -> None:
+    """Restore the SQLite baseline pragmas when a connection returns to the pool.
+
+    ``PRAGMA foreign_keys`` changes made inside a migration transaction are
+    no-ops while a transaction is open, so the 0013 table rebuild relies on
+    this reset to guarantee the pooled connection always starts its next
+    checkout at the app baseline (foreign_keys=OFF) regardless of what the
+    migration attempted mid-transaction.
+    """
+    with suppress(Exception):
+        cursor = dbapi_conn.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=OFF")
+        finally:
+            cursor.close()
 
 
 def create_engine_for_url(database_url: str) -> Engine:
@@ -125,6 +148,7 @@ def create_engine_for_url(database_url: str) -> Engine:
     engine = create_engine(database_url, **kwargs)
     if url.get_backend_name() == "sqlite":
         event.listen(engine, "connect", _set_sqlite_pragmas)
+        event.listen(engine, "reset", _reset_sqlite_connection)
     return engine
 
 
@@ -189,6 +213,10 @@ def _alembic_config(engine: Engine) -> Config:
 
 
 def _backup_legacy_sqlite(engine: Engine) -> None:
+    # ``engine.url.database`` is a catalog name, not a filesystem path, on
+    # non-SQLite dialects (e.g. PostgreSQL); operators take a pg_dump there.
+    if engine.dialect.name != "sqlite":
+        return
     database = engine.url.database
     if not database or database == ":memory:":
         return
@@ -217,6 +245,27 @@ LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
 
 _KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
 """Absolute paths of real runtime databases that must never migrate implicitly."""
+
+
+_PRE_CODEC_MERGE_REVISIONS = frozenset(
+    {
+        "0001_initial",
+        "0002_stream_position",
+        "0003_composite_indices",
+        "0004_integrity_meta_columns",
+        "0005_agent_ux_primitives",
+        "0006_batch_receipts",
+        "0007_queue_project_scope",
+        "0008_project_path_identity",
+    }
+)
+"""Revisions whose pending upgrade crosses a destructive project merge."""
+
+
+def _run_merge_preflight(engine: Engine) -> None:
+    """Fail closed before any merge mutation when hash chains/receipts conflict."""
+    with engine.connect() as connection:
+        run_merge_preflight(connection)
 
 
 class LiveDatabaseError(RuntimeError):
@@ -336,6 +385,7 @@ def init_db(engine: Engine) -> None:
         if tables and "alembic_version" not in tables:
             if not is_sqlite:
                 raise RuntimeError("Unversioned non-SQLite databases require an explicit migration")
+            _run_merge_preflight(engine)
             _backup_legacy_sqlite(engine)
             ensure_event_payload_version_column(engine)
             ensure_session_lifecycle_columns(engine)
@@ -349,8 +399,11 @@ def init_db(engine: Engine) -> None:
             command.stamp(config, "0001_initial")
             command.upgrade(config, "head")
             return
+        # Read the current revision for every dialect: the unknown-revision
+        # guard and the merge preflight below must fail closed on PostgreSQL
+        # exactly as on SQLite, before Alembic may cross 0008/0009.
         current_revision = None
-        if is_sqlite and "alembic_version" in tables:
+        if "alembic_version" in tables:
             with engine.connect() as connection:
                 current_revision = connection.exec_driver_sql(
                     "SELECT version_num FROM alembic_version"
@@ -361,13 +414,16 @@ def init_db(engine: Engine) -> None:
             if current_revision != head:
                 if not _revision_known_to_script_directory(script_dir, current_revision):
                     raise UnknownDatabaseRevisionError(
-                        f"SQLite database at {db_path} is at Alembic revision "
+                        f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
                         f"'{current_revision}', but this code's head migration is '{head}'. "
                         f"The running code is older than the database: upgrade AllBrain to a "
                         f"version that knows revision '{current_revision}' (or newer); do not "
                         f"downgrade the database."
                     )
-                _backup_legacy_sqlite(engine)
+                if current_revision in _PRE_CODEC_MERGE_REVISIONS:
+                    _run_merge_preflight(engine)
+                if is_sqlite:
+                    _backup_legacy_sqlite(engine)
         command.upgrade(config, "head")
 
 

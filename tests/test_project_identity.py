@@ -46,9 +46,12 @@ def test_project_lookup_is_case_insensitive_for_preexisting_rows(tmp_path: Path)
         connection = db.connection()
         connection.exec_driver_sql("DROP INDEX IF EXISTS ix_project_canonical_project_path")
         connection.exec_driver_sql(
-            "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position) "
-            "VALUES (1, :upper, 'legacy', '2026-01-01', '2026-01-01', 10)",
-            {"upper": canonical.upper()},
+            "INSERT INTO project (id, canonical_project_path, name, key, created_at, updated_at, next_event_position) "
+            "VALUES (1, :upper, 'legacy', :key, '2026-01-01', '2026-01-01', 10)",
+            {
+                "upper": canonical.upper(),
+                "key": canonical.upper().replace("\\", "/"),
+            },
         )
         db.commit()
         before_count = len(repo.list_project_paths())
