@@ -48,8 +48,15 @@ jobs:
           # and workspace members, which are not distributed on PyPI (e.g.
           # allbrain-agent-runtime 1.1.1). `--strict` is kept: any real
           # vulnerability or collection failure still fails the job.
+          # The orjson advisories below have no fixed release (3.13.0 is the latest
+          # and is affected); see docs/security-advisory-exceptions.md. Remove each
+          # --ignore-vuln once orjson ships a fix.
           uv export --all-groups --no-emit-workspace --format requirements.txt --output-file requirements.txt --frozen
-          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip
+          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   test:
     name: Test (pytest on py${{ matrix.python-version }})
@@ -189,3 +196,28 @@ jobs:
           enable-cache: true
       - run: uv sync --group dev --extra distributed
       - run: uv run pytest -q -n 0 tests/integration/test_distributed_brokers.py
+
+  windows-test:
+    name: Test (pytest on Windows py${{ matrix.python-version }})
+    runs-on: windows-latest
+    needs: [lint, security]
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    env:
+      ALLBRAIN_TEST_POSTGRES_URL: ""
+      ALLBRAIN_TEST_REDIS_URL: ""
+      ALLBRAIN_TEST_AMQP_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --group dev --python ${{ matrix.python-version }}
+      - name: Run tests with the checkout in the allowed project roots
+        shell: pwsh
+        run: |
+          $env:ALLBRAIN_ALLOWED_PROJECT_ROOTS = @($HOME, [System.IO.Path]::GetTempPath().TrimEnd('\'), $env:GITHUB_WORKSPACE) -join ';'
+          uv run pytest --cov --cov-report=term-missing --cov-fail-under=84 -n auto

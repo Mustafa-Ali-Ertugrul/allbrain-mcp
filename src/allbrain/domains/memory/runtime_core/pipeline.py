@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from allbrain.domains.memory.runtime_core.contracts import EconomicEvaluator, RuntimeContext, StrategicPlanner
@@ -14,6 +16,14 @@ from allbrain.domains.memory.runtime_core.pipeline_steps import (
 )
 from allbrain.domains.memory.runtime_core.state import RuntimeStatus
 from allbrain.events import EventType
+
+# Hard cap on a single pipeline run.  The blocking primitives inside the steps
+# (git subprocesses, socket checks) are bounded on their own, but this timeout
+# guarantees a run can never hang the serving thread no matter what.
+_PIPELINE_TIMEOUT_S = 30.0
+# Grace given to the worker thread to observe ``aborted`` and drain before
+# rollback runs on the serving thread.
+_PIPELINE_GRACE_S = 5.0
 
 
 class SystemDecisionPipeline:
@@ -97,20 +107,94 @@ class SystemDecisionPipeline:
         state = PipelineRunState.create(context, objective, options, self.services.uuid7_generator)
         state.publish(EventType.PIPELINE_RUN_STARTED.value, {"execute_mode": execute_mode})
         try:
-            for step in self.steps:
-                if not step.execute(state, self.services):
-                    break
+            self._run_steps(state)
             return state.result()
-        except Exception as exc:
-            self._record_failure(state, exc)
+        except BaseException as exc:
+            # Roll back every event appended during this run so a failed run
+            # never leaves partial state behind.  ``seal()`` is monotonic: the
+            # state is unrecoverable for the rest of its lifetime, even if some
+            # caller later calls ``aborted.clear()``.
+            self._rollback(state)
+            with contextlib.suppress(Exception):
+                self._record_failure(state, exc)
             raise
 
+    def _run_steps(self, state: PipelineRunState) -> None:
+        """Run the pipeline steps under a hard timeout with cooperative cancel.
+
+        The worker thread executes the steps; the main thread waits with a hard
+        deadline.  On timeout the worker is asked to stop (``aborted``) so its
+        subsequent publishes no-op, then rollback runs on the serving thread
+        without racing a live writer.
+        """
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="allbrain-pipeline")
+        future = executor.submit(self._execute_steps, state)
+        try:
+            # Do not use the ``with`` context manager here: on timeout it would
+            # call ``shutdown(wait=True)`` and block on the still-running worker,
+            # re-introducing the very hang this guard is meant to prevent.
+            future.result(timeout=_PIPELINE_TIMEOUT_S)
+        except TimeoutError:
+            # Ask the worker to stop publishing, then wait a bounded grace so it
+            # can observe ``aborted`` and exit before we roll back.
+            state.aborted.set()
+            with contextlib.suppress(TimeoutError):
+                future.result(timeout=_PIPELINE_GRACE_S)
+            # worker is stuck but its publishes no-op under ``aborted`` and the
+            # monotonic seal in ``_rollback`` prevents resurrection.
+            raise
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _execute_steps(self, state: PipelineRunState) -> None:
+        for step in self.steps:
+            if state.aborted.is_set():
+                break
+            if not step.execute(state, self.services):
+                break
+
     @staticmethod
-    def _record_failure(state: PipelineRunState, exc: Exception) -> None:
-        if state.machine.status != RuntimeStatus.FAILED:
-            state.transition(RuntimeStatus.FAILED, "pipeline_execution_failed")
-        state.publish(
+    def _rollback(state: PipelineRunState) -> None:
+        """Abort this run's events without unlinking the hash chain.
+
+        Seals the state first (monotonic epoch) so no worker-side write can
+        land after rollback; ``aborted.clear()`` cannot resurrect it. Only
+        persisted event ids are aborted. Aborted rows are excluded from active
+        reads but remain as chain links, so concurrent appends cannot leave
+        dangling ``prev_hash`` references. Clears ``emitted`` and
+        ``last_event_id`` afterwards; ``_record_failure`` writes on a fresh
+        state with ``caused_by=None``.
+        """
+        state.seal()
+        ids = [event.id for event in state.emitted if event.id]
+        if ids:
+            state.context.repository.events.abort_events(
+                project_path=state.context.project_path,
+                event_ids=ids,
+            )
+        state.emitted.clear()
+        state.last_event_id = None
+
+    def _record_failure(self, state: PipelineRunState, exc: BaseException) -> None:
+        """Record the failure on a fresh state.
+
+        The rolled-back state must never be reused, so failure telemetry is
+        written on a new state that preserves the original run_id and machine
+        history.
+        """
+        failure_state = PipelineRunState.create(
+            state.context,
+            state.objective,
+            state.options,
+            self.services.uuid7_generator,
+        )
+        failure_state.run_id = state.run_id
+        failure_state.machine.status = state.machine.status
+        failure_state.machine.history = list(state.machine.history)
+        if failure_state.machine.status != RuntimeStatus.FAILED:
+            failure_state.transition(RuntimeStatus.FAILED, "pipeline_execution_failed")
+        failure_state.publish(
             EventType.PIPELINE_RUN_FAILED.value,
             {"error": "Pipeline execution failed", "error_type": type(exc).__name__},
-            caused_by=state.last_event_id,
+            caused_by=None,
         )

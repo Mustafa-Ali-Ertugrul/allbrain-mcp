@@ -29,12 +29,14 @@ from allbrain.security.quarantine import (
 from allbrain.security.rate_limit import check_tool_rate
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
+from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.projections import canonical_open_task_ids
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_write_session
 from allbrain.storage.repository import event_to_read
@@ -332,6 +334,99 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
     )
 
 
+_TASK_KNOWN_EVENT_TYPES = ("task_created", "task_started", "task_updated")
+_ORPHAN_TASK_OPEN_HINT_LIMIT = 3
+
+
+def _has_prior_task_event(context: BrainContext, task_id: str, types: tuple[str, ...]) -> bool:
+    """Return True when an event of ``types`` already names ``task_id`` in this project.
+
+    A type-indexed ``list_events`` narrowed by a payload text match, then
+    confirmed by exact ``task_id`` equality. A text match that exceeds the limit
+    can only produce a spurious warning, never hide a real orphan.
+    """
+    known = context.repository.list_events(
+        project_path=context.project_path,
+        types=types,
+        text_query=task_id,
+        limit=1000,
+    )
+    return any(event.payload.get("task_id") == task_id for event in known)
+
+
+def _load_task_view(context: BrainContext) -> dict[str, Any]:
+    """Return the task projection resume_project reads, or {} when the project is unknown."""
+    project = context.repository.get_project_by_path(context.project_path)
+    if project is None or project.id is None:
+        return {}
+    task_view, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
+    return task_view
+
+
+def _open_task_hint(open_ids: list[str]) -> str:
+    return f"Open tasks in this project: {', '.join(open_ids)}. " if open_ids else ""
+
+
+def _orphan_task_warning(event_type: str, task_id: str, open_ids: list[str]) -> str:
+    """Build the warning text for a task event whose task_id no earlier event introduced."""
+    base = (
+        f"task_id {task_id!r} has no prior task_created/task_started/task_updated event in this project; "
+        f"the {event_type} event was stored"
+    )
+    if open_ids:
+        return f"{base}. {_open_task_hint(open_ids)}If you are continuing one of them, reuse its task_id instead."
+    return f"{base}, but call save_event with task_started first"
+
+
+def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, Any]) -> str | None:
+    """Warn when a completed task gets task_completed again, or task_updated (which reopens it).
+
+    Projection status "completed" is read before the new event is stored, so the
+    warning fires only on the update that reopens the task; later updates see
+    the reopened status and get no warning.
+    """
+    tasks = task_view.get("tasks")
+    task = tasks.get(task_id) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict) or task.get("status") != "completed":
+        return None
+    if event_type == "task_completed":
+        return f"task_id {task_id!r} was already completed; this task_completed is a duplicate."
+    base = (
+        f"task_id {task_id!r} was already completed; this task_updated reopens it. "
+        "If this is new work, start a new task_id with task_started instead."
+    )
+    open_ids = canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+    if open_ids:
+        return f"{base} {_open_task_hint(open_ids)}If you are continuing one of them, reuse its task_id instead."
+    return base
+
+
+def _task_event_warnings(context: BrainContext, data: SaveEventInput) -> list[str]:
+    """Warn on task_updated/task_completed whose task_id is already completed or was never introduced.
+
+    The event is still stored; the warning only tells the caller. A task with a
+    prior task_completed is never an orphan, so the two checks are exclusive.
+    The projection is loaded only when such a prior completion exists.
+    """
+    if data.type not in ("task_completed", "task_updated"):
+        return []
+    task_id = data.payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return []
+    if _has_prior_task_event(context, task_id, ("task_completed",)):
+        task_view = _load_task_view(context)
+        warning = _completed_task_warning(data.type, task_id, task_view)
+        return [warning] if warning else []
+    if _has_prior_task_event(context, task_id, _TASK_KNOWN_EVENT_TYPES):
+        return []
+    return [_orphan_task_warning(data.type, task_id, _open_task_hint_ids(context))]
+
+
+def _open_task_hint_ids(context: BrainContext) -> list[str]:
+    """Return up to a few open task IDs, from the same projection resume_project reads."""
+    return canonical_open_task_ids(_load_task_view(context))[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+
+
 @handle_tool_errors
 def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Save event to project history with validation and rate limiting.
@@ -371,6 +466,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
         KnowledgeRelationRetraction.model_validate(data.payload)
     bound_session_id = bind_session_id(context, data.session_id)
+    warnings = _task_event_warnings(context, data)
 
     with open_write_session(context.repository.engine) as db:
         event = context.repository.append_event(
@@ -400,6 +496,8 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
         result_data = event_to_read(event).model_dump(mode="json")
+    if warnings:
+        result_data["warnings"] = warnings
     maybe_auto_snapshot(context, project_path=context.project_path)
     return ToolResult(ok=True, data=result_data)
 
@@ -644,7 +742,9 @@ def _register_save_event(mcp, context: BrainContext) -> None:
             branch: Optional branch name (for git-based project tracking).
 
         Returns:
-            The created event as a JSON-serializable dict.
+            The created event as a JSON-serializable dict. A task_updated or
+            task_completed for a task_id with no prior task event is still
+            stored, and the dict then carries a "warnings" list.
         """
         result = save_event_impl(
             context,

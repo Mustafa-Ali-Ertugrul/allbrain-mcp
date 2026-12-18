@@ -9,7 +9,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 
-from allbrain.models.entities import Event, Session, utc_now
+from allbrain.models.entities import CLAUDE_HOOK_CLIENT_NAME, Event, Session, utc_now
 from allbrain.models.schemas import EventRead, UserInputError
 from allbrain.storage.database import open_light_write_session, open_session, open_write_session
 from allbrain.storage.event_read import event_to_read
@@ -156,7 +156,9 @@ class SessionRepository:
     def list_session_events(self, session_id: int) -> list[EventRead]:
         with open_session(self.engine) as db:
             statement = (
-                select(Event).where(Event.session_id == session_id).order_by(col(Event.stream_position), col(Event.id))
+                select(Event)
+                .where(Event.session_id == session_id, Event.status == "active")
+                .order_by(col(Event.stream_position), col(Event.id))
             )
             return [event_to_read(event) for event in db.exec(statement).all()]
 
@@ -165,8 +167,13 @@ class SessionRepository:
         *,
         project_path: str | Path | None,
         stale_before: datetime,
+        hook_stale_before: datetime | None = None,
     ) -> list[Session]:
-        """Close heartbeat-expired sessions without deleting historical rows."""
+        """Close heartbeat-expired sessions without deleting historical rows.
+
+        ``hook_stale_before`` (optional) is a separate, usually older, cutoff for
+        Claude hook rows; when omitted every row uses ``stale_before``.
+        """
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return []
@@ -175,9 +182,12 @@ class SessionRepository:
             sessions = db.exec(
                 select(Session).where(Session.project_id == project.id, Session.status == "active")
             ).all()
-            comparable_cutoff = stale_before if stale_before.tzinfo is not None else stale_before.replace(tzinfo=UTC)
             expired: list[Session] = []
             for session in sessions:
+                cutoff = stale_before
+                if hook_stale_before is not None and session.client_name == CLAUDE_HOOK_CLIENT_NAME:
+                    cutoff = hook_stale_before
+                comparable_cutoff = cutoff if cutoff.tzinfo is not None else cutoff.replace(tzinfo=UTC)
                 heartbeat = session.last_heartbeat_at or session.started_at
                 comparable_heartbeat = heartbeat if heartbeat.tzinfo is not None else heartbeat.replace(tzinfo=UTC)
                 if comparable_heartbeat < comparable_cutoff:

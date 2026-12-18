@@ -456,6 +456,44 @@ def test_post_endpoints_security_guards(live_server: Any) -> None:
     assert status == 413
 
 
+def test_post_wrong_content_type_with_large_body_receives_clean_415(live_server: Any) -> None:
+    body = b"x" * (700 * 1024)
+    status, _, _ = _post(
+        f"{live_server.base_url}/api/locks/release",
+        body,
+        {"Authorization": "Bearer test-token", "Content-Type": "text/plain"},
+    )
+    assert status == 415
+
+
+def test_post_unknown_api_route_with_large_body_receives_clean_404(live_server: Any) -> None:
+    status, _, _ = _post(
+        f"{live_server.base_url}/api/does-not-exist",
+        b"x" * (700 * 1024),
+        {"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+    )
+    assert status == 404
+
+
+@pytest.mark.parametrize(
+    ("content_length", "expect_close", "expect_remaining"),
+    [
+        ("10", False, b""),
+        (str(2 * 1024 * 1024), True, b"0123456789"),
+        ("-5", True, b"0123456789"),
+        ("abc", True, b"0123456789"),
+    ],
+)
+def test_discard_request_body_is_bounded(content_length: str, expect_close: bool, expect_remaining: bytes) -> None:
+    handler = DashboardHandler.__new__(DashboardHandler)
+    handler.headers = {"Content-Length": content_length}  # type: ignore[assignment]
+    handler.rfile = io.BytesIO(b"0123456789")
+    handler.close_connection = False
+    handler._discard_request_body()
+    assert handler.close_connection is expect_close
+    assert handler.rfile.read() == expect_remaining
+
+
 def test_cors_options_includes_post_and_content_type(live_server: Any) -> None:
     status, headers, _ = _get(
         f"{live_server.base_url}/api/locks/release",

@@ -70,7 +70,17 @@ The shared database is kept after deleting the repository so that data survives 
 allbrain export --output allbrain-export.jsonl --db-path ~/.allbrain/allbrain.db
 ```
 
-To remove it:
+### Using `allbrain uninstall --delete-data`
+
+```shell
+allbrain uninstall --delete-data
+```
+
+With `--delete-data`, `allbrain uninstall` prints the resolved database path and asks `Delete this database?` before any client configuration is modified. `--yes` skips the prompt. Declining exits with code 0 and changes nothing; a closed stdin at the prompt exits with code 1 and also changes nothing. `--dry-run` reports only and does not prompt. The database's `-wal` and `-shm` sidecar files are deleted as well. If deletion fails with an `OSError`, close running AllBrain processes (`allbrain processes --kill`) and retry.
+
+**Script authors:** without `--yes`, a non-interactive `allbrain uninstall --delete-data` invocation will abort with exit code 1 and change nothing.
+
+To remove it manually instead:
 
 ```bash
 rm -rf ~/.allbrain

@@ -366,6 +366,7 @@ def test_payload_version_column_backfilled_on_old_schema(tmp_path: Path) -> None
         create_engine_for_path,
         ensure_event_payload_version_column,
         ensure_stream_position_columns,
+        init_db,
         open_session,
     )
 
@@ -415,6 +416,7 @@ def test_payload_version_column_backfilled_on_old_schema(tmp_path: Path) -> None
     ensure_event_payload_version_column(engine)
     ensure_event_payload_version_column(engine)
     ensure_stream_position_columns(engine)
+    init_db(engine)
 
     with open_session(engine) as db:
         row = db.get(Event, "legacy-evt-1")

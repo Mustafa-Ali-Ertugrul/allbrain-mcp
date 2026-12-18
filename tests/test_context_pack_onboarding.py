@@ -17,7 +17,7 @@ from sqlmodel import Session
 
 from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.server.context import BrainContext
-from allbrain.server.tools.context_pack import get_context_pack_impl
+from allbrain.server.tools.context_pack import _parse_iso, get_context_pack_impl
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.memory import remember_impl
 from allbrain.server.tools.tasks import create_task_impl
@@ -216,11 +216,12 @@ def test_context_pack_verification_uses_latest_visible_evidence_for_exact_task(t
     pack = result.data
     visible = {event["id"]: event for event in pack["recent_events"]}
     assert hidden.id not in visible
-    assert pack["verification"] == {
-        "evidence_event_id": evidence.data["id"],
-        "evidence_source": "recent_events",
-        "evidence_created_at": visible[evidence.data["id"]]["created_at"],
-    }
+    assert pack["verification"]["evidence_event_id"] == evidence.data["id"]
+    assert pack["verification"]["evidence_source"] == "recent_events"
+    assert pack["verification"]["evidence_created_at"].endswith("Z")
+    assert _parse_iso(pack["verification"]["evidence_created_at"]) == _parse_iso(
+        visible[evidence.data["id"]]["created_at"]
+    )
 
     result = get_context_pack_impl(context, task_id="task-csv", include_git=False, event_limit=1)
     assert result.ok, result.error
@@ -279,7 +280,15 @@ def test_context_pack_does_not_duplicate_git_fingerprint_scan(tmp_path: Path, mo
     result = get_context_pack_impl(context, include_git=True, event_limit=20)
     assert result.ok is True, result.error
     staleness = result.data["staleness"]
-    assert set(staleness) == {"is_stale", "reasons", "latest_event_at", "hours_since_last_event"}
+    assert set(staleness) == {
+        "is_stale",
+        "reasons",
+        "latest_event_at",
+        "hours_since_last_event",
+        "source_latest_event_at",
+        "returned_latest_event_at",
+        "returned_event_count",
+    }
     assert "dirty_git_files" not in staleness
 
 
@@ -320,5 +329,7 @@ def test_context_pack_trim_keeps_legacy_response_shape(tmp_path: Path) -> None:
 
     roomy = get_context_pack_impl(context, include_git=False, event_limit=5, max_tokens=100000)
     assert roomy.ok is True, roomy.error
-    assert "trimmed" not in roomy.data
-    assert "token_budget_exceeded" not in roomy.data
+    assert roomy.data["trimmed"] is False
+    assert roomy.data["token_budget"] == 100000
+    assert roomy.data["token_budget_exceeded"] is False
+    assert roomy.data["trimmed_sections"] == []

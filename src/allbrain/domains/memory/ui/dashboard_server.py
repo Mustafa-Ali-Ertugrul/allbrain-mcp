@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -23,6 +25,7 @@ from allbrain.storage.database import resolve_engine
 _DEFAULT_EVENTS_LIMIT = 50
 _MAX_EVENTS_LIMIT = 1000
 _MAX_POST_BODY_BYTES = 64 * 1024
+_MAX_DISCARD_BODY_BYTES = 1024 * 1024
 _ACTIVE_HEARTBEAT_WINDOW = timedelta(minutes=5)
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -174,7 +177,8 @@ async function renderOverview() {
     <div class="stat"><span>Sessions</span><span class="val">${esc(data.session_count)}</span></div>
     <div class="stat"><span>Conflicts</span><span class="val">${esc(data.conflict_count)}</span></div>
     <div class="stat"><span>Agents</span><span class="val">${esc(data.agent_count)}</span></div>
-    <div class="stat"><span>DB size</span><span class="val">${esc(data.db_size_mb)} MB</span></div>
+    <div class="stat"><span>DB file size (all projects)</span>
+    <span class="val">${esc(data.db_file_size_mb ?? data.db_size_mb)} MB</span></div>
   </div>`;
   html += `<div class="card"><h2>Agents</h2>`;
   for (const a of (data.agents || [])) {
@@ -375,6 +379,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html.encode())
 
+    def _discard_request_body(self) -> None:
+        try:
+            remaining = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            remaining = -1
+        if remaining < 0 or remaining > _MAX_DISCARD_BODY_BYTES:
+            self.close_connection = True
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _authorized(self) -> bool:
         """Bearer-token check for /api endpoints (constant-time comparison).
 
@@ -385,6 +403,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return False
         supplied = self.headers.get("Authorization", "")
         return supplied.startswith("Bearer ") and _constant_time_eq(supplied[len("Bearer ") :], token)
+
+    def _dashboard_identity(self) -> str:
+        fingerprint = hashlib.sha256((self.auth_token or "").encode("utf-8")).hexdigest()[:16]
+        return f"dashboard:{fingerprint}"
+
+    def _is_legacy_dashboard_approval(self, project_path: str, approval_id: str) -> bool:
+        from sqlmodel import select
+
+        from allbrain.models.entities import ApprovalCheckpointRecord
+
+        if self.repo is None:
+            return False
+        project = self.repo.get_project_by_path(project_path)
+        if project is None:
+            return False
+        with self.repo.engine.connect() as conn:
+            requested_by = conn.execute(
+                select(ApprovalCheckpointRecord.requested_by).where(
+                    ApprovalCheckpointRecord.id == approval_id,
+                    ApprovalCheckpointRecord.project_id == project.id,
+                )
+            ).scalar_one_or_none()
+        return requested_by == "dashboard"
 
     def _query_params(self) -> dict[str, list[str]]:
         return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -454,6 +495,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
+            self._discard_request_body()
             return None, (415, "Content-Type must be application/json")
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -465,6 +507,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if length < 0:
             return None, (400, "invalid Content-Length")
         if length > _MAX_POST_BODY_BYTES:
+            self._discard_request_body()
             return None, (413, "request body too large (max 64 KB)")
         raw = self.rfile.read(length) if length > 0 else b""
         if len(raw) > _MAX_POST_BODY_BYTES:
@@ -506,8 +549,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if not path.startswith("/api/"):
+            self._discard_request_body()
             return self._send_json({"error": "not found"}, 404)
         if not self._authorized():
+            self._discard_request_body()
             return self._send_json({"error": "unauthorized"}, 401)
         routes = {
             "/api/quarantine/promote": self._post_quarantine_promote,
@@ -516,6 +561,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         }
         handler = routes.get(path)
         if handler is None:
+            self._discard_request_body()
             return self._send_json({"error": "not found"}, 404)
         body, err = self._read_json_body()
         if err is not None:
@@ -533,6 +579,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _overview(self) -> None:
         from sqlalchemy import func, select
+        from sqlmodel import col
 
         from allbrain.storage.repository import Event as EventModel
         from allbrain.storage.repository import Session as SessionModel
@@ -541,9 +588,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "no repo"})
         project_path = self._selected_project_path()
         events = self._get_events(project_path=project_path)
-        with self.repo.engine.connect() as conn:
-            session_count = conn.execute(select(func.count()).select_from(SessionModel)).scalar_one()
-            event_count = conn.execute(select(func.count()).select_from(EventModel)).scalar_one()
+        project = self.repo.get_project_by_path(project_path) if project_path else None
+        project_id = project.id if project is not None else None
+        if project_id is None:
+            session_count = 0
+            event_count = 0
+        else:
+            with self.repo.engine.connect() as conn:
+                session_count = conn.execute(
+                    select(func.count()).select_from(SessionModel).where(col(SessionModel.project_id) == project_id)
+                ).scalar_one()
+                event_count = conn.execute(
+                    select(func.count()).select_from(EventModel).where(col(EventModel.project_id) == project_id)
+                ).scalar_one()
         sessions = self.repo.list_sessions(project_path=project_path, limit=500) if project_path else []
         seen: dict[str, int] = {}
         for event in events:
@@ -551,6 +608,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             seen[name] = seen.get(name, 0) + 1
         agents = _compute_agent_statuses(sessions, set(seen.keys()), datetime.now(UTC))
         leaderboard = [{"agent": name, "events": count} for name, count in sorted(seen.items(), key=lambda x: -x[1])]
+        db_size_mb = round(self._db_size_mb(), 2)
         self._send_json(
             {
                 "project": project_path,
@@ -560,7 +618,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "agent_count": len(agents),
                 "agents": agents,
                 "leaderboard": leaderboard,
-                "db_size_mb": round(self._db_size_mb(), 2),
+                "db_size_mb": db_size_mb,
+                "db_file_size_mb": db_size_mb,
             }
         )
 
@@ -597,7 +656,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "project": project_path,
                 "open_tasks": open_tasks,
                 "completed_count": len(state.get("completed_task_ids", [])),
-                "queue_counts": self.repo.queue_state_counts(),
+                "queue_counts": self.repo.queue_state_counts(project_path=project_path),
                 "total_tasks": len(tasks_map),
             }
         )
@@ -678,18 +737,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
         comment = body.get("comment")
         if comment is not None and not isinstance(comment, str):
             return self._send_json({"error": "comment must be a string"}, 400)
-        decided_by_raw = body.get("decided_by")
-        decided_by = (
-            decided_by_raw.strip() if isinstance(decided_by_raw, str) and decided_by_raw.strip() else "dashboard"
-        )
+        decided_by = self._dashboard_identity()
         explicit_project = body.get("project") if isinstance(body.get("project"), str) else None
         project_path = self._selected_project_path(explicit_project)
         if project_path is None:
             return self._send_json({"error": "project not found"}, 404)
+        clean_approval_id = approval_id.strip()
+        from sqlalchemy.exc import SQLAlchemyError
+
+        try:
+            legacy_dashboard_approval = self._is_legacy_dashboard_approval(project_path, clean_approval_id)
+        except SQLAlchemyError:
+            return self._send_json({"error": "approval requester lookup failed"}, 500)
+        if legacy_dashboard_approval:
+            return self._send_json(
+                {
+                    "error": "approval requested by the legacy dashboard identity "
+                    "must be decided by an agent, not by the dashboard"
+                },
+                409,
+            )
         try:
             resolved = self.repo.collab.resolve_approval(
                 project_path,
-                approval_id=approval_id.strip(),
+                approval_id=clean_approval_id,
                 decision=decision,
                 decided_by=decided_by,
                 comment=comment,
@@ -773,6 +844,68 @@ def _constant_time_eq(supplied: str, expected: str) -> bool:
     return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _safe_write(text: str, *, file: Any) -> None:
+    """Write ``text`` plus a newline to ``file`` without raising on narrow consoles.
+
+    If the stream's encoding cannot represent a character (for example the
+    ``→`` arrow on a Windows cp1252 console), the offending glyph is replaced
+    rather than crashing startup. Tokens and URLs are ASCII and pass through
+    unchanged; encoding is never altered globally.
+    """
+    encoding = getattr(file, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.encode(encoding, errors="replace").decode(encoding)
+    except (LookupError, TypeError):
+        text = text.encode("ascii", errors="replace").decode("ascii")
+    try:
+        file.write(text + "\n")
+    except UnicodeEncodeError:
+        text = text.encode("ascii", errors="replace").decode("ascii")
+        file.write(text + "\n")
+    with contextlib.suppress(OSError, AttributeError):
+        file.flush()
+
+
+def _format_loopback_warning(host: str) -> list[str] | None:
+    if host in _LOOPBACK_HOSTS:
+        return None
+    return [
+        "  WARNING: dashboard is bound to a non-loopback interface and serves raw event data.",
+        "           Keep the token confidential; prefer an SSH tunnel over direct exposure.",
+        "",
+    ]
+
+
+def _format_startup_lines(host: str, port: int, token: str) -> list[str]:
+    return [
+        "",
+        f"  AllBrain Dashboard -> http://{host}:{port}/",
+        "",
+        f"  Dashboard bearer token: {token}",
+        "",
+        f"  Example: curl -H 'Authorization: Bearer {token}' http://{host}:{port}/api/overview",
+        "",
+        "  Press Ctrl+C to stop.",
+        "",
+    ]
+
+
+def _print_startup(host: str, port: int, token: str, *, file: Any = None) -> None:
+    """Print the dashboard startup announcement to ``file`` (default sys.stdout).
+
+    Decorative glyphs are ASCII-only so a non-UTF8 console never raises.
+    """
+    out = file if file is not None else sys.stdout
+    warning = _format_loopback_warning(host)
+    if warning:
+        for line in warning:
+            _safe_write(line, file=out)
+    for line in _format_startup_lines(host, port, token):
+        _safe_write(line, file=out)
+
+
 def start_dashboard(
     host: str = "127.0.0.1",
     port: int = 8080,
@@ -805,17 +938,11 @@ def start_dashboard(
     DashboardHandler.allowed_origins = {origin.strip() for origin in allowed.split(",") if origin.strip()}
 
     server = HTTPServer((host, port), DashboardHandler)
-    if host not in _LOOPBACK_HOSTS:
-        print("  WARNING: dashboard is bound to a non-loopback interface and serves raw event data.")
-        print("           Keep the token confidential; prefer an SSH tunnel over direct exposure.\n")
-    print(f"\n  AllBrain Dashboard → http://{host}:{port}/\n")
-    print(f"  Dashboard bearer token: {token}\n")
-    print(f"  Example: curl -H 'Authorization: Bearer {token}' http://{host}:{port}/api/overview\n")
-    print("  Press Ctrl+C to stop.\n")
+    _print_startup(host, port, token)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down...")
+        _safe_write("\nShutting down...", file=sys.stdout)
     finally:
         engine.dispose()
         server.server_close()

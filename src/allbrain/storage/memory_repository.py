@@ -7,20 +7,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, func, or_, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
+from allbrain.domains.memory.memory.semantic_memory import filter_query_tokens
 from allbrain.models.entities import MemoryRecord, Project, utc_now
 from allbrain.models.schemas import UserInputError
+from allbrain.security.quarantine import classify_memory_payload
 from allbrain.security.redaction import sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.project_repository import ProjectRepository
+from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
 
 VALID_MEMORY_KINDS: frozenset[str] = frozenset(
     {
@@ -346,7 +348,7 @@ class MemoryRepository:
 
     def _lookup_project_in_session(self, db: DbSession, project_path: str | Path | None) -> Project | None:
         canonical = self.projects.resolve_project_path(project_path)
-        return db.exec(select(Project).where(Project.canonical_project_path == canonical)).first()
+        return resolve_project_by_key(db, canonical)
 
     def _check_record_ownership(
         self,
@@ -500,6 +502,40 @@ class MemoryRepository:
                 break
         return results
 
+    def count_memories_by_scope(
+        self,
+        project_path: str | Path | None,
+        *,
+        scope: str = "all",
+        status: str | None = "active",
+    ) -> dict[str, int]:
+        """Count stored records per searched scope, ignoring query filters.
+
+        Used by retrieval diagnostics so callers can distinguish "the global
+        store is empty" from "no global record matched this query".
+        """
+        if scope not in _QUERY_SCOPES:
+            raise UserInputError(f"invalid scope '{scope}'; allowed: project, global, all")
+        targets = ("project", "global") if scope == "all" else (scope,)
+        counts = {target: 0 for target in targets}
+        now = utc_now()
+        with open_session(self.engine) as db:
+            for target in targets:
+                statement = self._build_scope_statement(db, project_path=project_path, scope=target)
+                if statement is None:
+                    continue
+                if status is not None:
+                    statement = statement.where(MemoryRecord.status == status)
+                if status == "active":
+                    statement = statement.where(
+                        or_(
+                            col(MemoryRecord.expires_at).is_(None),
+                            col(MemoryRecord.expires_at) > now,
+                        )
+                    )
+                counts[target] = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+        return counts
+
     def list_memories(
         self,
         project_path: str | Path | None,
@@ -615,6 +651,9 @@ class MemoryRepository:
         pinned: bool | None = None,
         agent_id: str | None = None,
         source_event_id: str | None = None,
+        raw_title: str | None = None,
+        raw_content: str | None = None,
+        raw_rationale: str | None = None,
     ) -> dict[str, Any]:
         with open_write_session(self.engine) as db:
             old = db.get(MemoryRecord, old_memory_id)
@@ -625,6 +664,12 @@ class MemoryRepository:
             if old.status == "quarantined":
                 raise UserInputError(f"memory {old_memory_id} is quarantined and cannot be superseded")
 
+            quarantined = classify_memory_payload(
+                title=raw_title if raw_title is not None else title,
+                content=raw_content if raw_content is not None else content,
+                rationale=raw_rationale if raw_rationale is not None else rationale,
+                tool_name="supersede_memory",
+            )
             effective_importance = old.importance if importance is None else importance
             clean_title, clean_content = _validate_memory_fields(
                 kind=old.kind,
@@ -640,10 +685,11 @@ class MemoryRepository:
 
             now = utc_now()
             new_id = str(uuid7())
-            old.status = "superseded"
-            old.superseded_by = new_id
-            old.updated_at = now
-            db.add(old)
+            if not quarantined:
+                old.status = "superseded"
+                old.superseded_by = new_id
+                old.updated_at = now
+                db.add(old)
 
             record = MemoryRecord(
                 id=new_id,
@@ -657,7 +703,7 @@ class MemoryRepository:
                 tags_json=_dumps_json(norm_tags),
                 importance=effective_importance,
                 pinned=effective_pinned,
-                status="active",
+                status="quarantined" if quarantined else "active",
                 source_event_id=source_event_id,
                 agent_id=agent_id or old.agent_id,
                 created_at=now,
@@ -810,7 +856,7 @@ class MemoryRepository:
         if kind is not None and kind not in VALID_MEMORY_KINDS:
             raise UserInputError(f"invalid memory kind '{kind}'")
 
-        unique_tokens = list(dict.fromkeys(tokenize_code_aware(query)))
+        unique_tokens = list(dict.fromkeys(filter_query_tokens(tokenize_code_aware(query))))
         file_filter = _normalize_rel_path(file_path) if file_path else None
         since_utc = _as_utc(since) if since is not None else None
         now = utc_now()

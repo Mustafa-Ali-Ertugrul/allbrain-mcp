@@ -7,6 +7,7 @@ conveys no authority.
 
 from __future__ import annotations
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -270,8 +271,11 @@ async def test_forced_trace_failure_records_sanitized_error_type_and_error(mcp_c
     secret_id = "sk-" + "a" * 40
 
     async with Client(server) as client:
-        result = await client.call_tool("get_event", {"event_id": secret_id}, meta={"run_id": "run-fail"})
-        assert result.data["ok"] is False
+        result = await client.call_tool(
+            "get_event", {"event_id": secret_id}, meta={"run_id": "run-fail"}, raise_on_error=False
+        )
+        assert result.is_error is True
+        assert json.loads(result.content[0].text)["ok"] is False
 
     outcomes = _outcomes_for(ctx, "get_event")
     assert len(outcomes) == 1
@@ -299,9 +303,17 @@ async def test_malformed_meta_is_fail_safe_ignored(mcp_context) -> None:
     outcomes = _outcomes_for(ctx, "save_event")
     assert len(outcomes) == 1
     assert "trace_labels" not in outcomes[0].payload
+    # D4: the separate tool_call "started" row is gone; the single combined
+    # tool_call_outcome row carries call_id, tool_name, ok, duration_ms,
+    # tool_args (payload keys only for save_event), and trace labels.
     starts = _starts_for(ctx, "save_event")
-    assert len(starts) == 1
-    assert "trace_labels" not in starts[0].payload
+    assert len(starts) == 0
+    payload = outcomes[0].payload
+    assert payload["tool_name"] == "save_event"
+    assert payload["ok"] is True
+    assert isinstance(payload["call_id"], str) and payload["call_id"]
+    assert isinstance(payload["duration_ms"], int) and payload["duration_ms"] >= 0
+    assert payload["tool_args"] == {"type": "file_modified", "payload_keys": ["f"]}
 
 
 @pytest.mark.anyio
@@ -314,6 +326,7 @@ async def test_failure_records_ok_false_with_trace_labels(mcp_context) -> None:
             "save_event",
             {"type": "mystery", "payload": {}},
             meta={"run_id": "run-fail"},
+            raise_on_error=False,
         )
         assert result.data is not None or result.is_error
 

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
+import tempfile
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,12 +16,16 @@ from sqlmodel import col, select
 
 from allbrain.events import EventType
 from allbrain.models.entities import Event, MemoryRecord, Project, Session, utc_now
-from allbrain.models.schemas import UserInputError
 from allbrain.models.session_summary import build_session_summary
 from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
 from allbrain.storage.database import open_session, open_write_session
+from allbrain.storage.jsonl_controls import load_validated_jsonl_records
 from allbrain.storage.memory_repository import upsert_memory_fts
-from allbrain.storage.project_repository import ProjectRepository
+from allbrain.storage.project_repository import (
+    ProjectRepository,
+    _compute_project_key,
+    resolve_project_by_key,
+)
 from allbrain.storage.repository import BrainRepository
 from allbrain.storage.snapshot_repo import SnapshotRepo
 
@@ -87,13 +95,13 @@ class HistoryRepairer:
                 source.row_factory = sqlite3.Row
                 try:
                     project_map: dict[int, int] = {}
-                    for row in source.execute("SELECT * FROM project"):
-                        existing = target.exec(
-                            select(Project).where(Project.canonical_project_path == row["canonical_project_path"])
-                        ).first()
+                    for row in source.execute("SELECT * FROM project WHERE canonical_project_path <> ''"):
+                        source_path = row["canonical_project_path"]
+                        existing = resolve_project_by_key(target, source_path)
                         if existing is None:
                             existing = Project(
-                                canonical_project_path=row["canonical_project_path"],
+                                canonical_project_path=source_path,
+                                key=_compute_project_key(source_path),
                                 name=row["name"],
                                 created_at=_datetime(row["created_at"]),
                                 updated_at=_datetime(row["updated_at"]),
@@ -257,17 +265,65 @@ class HistoryRepairer:
             return project.canonical_project_path
 
 
+def _create_hard_link(temp_path: Path, candidate: Path) -> None:
+    """Hard-link *temp_path* at *candidate*; fails if *candidate* already exists."""
+    os.link(temp_path, candidate)
+
+
+def _remove_backup_artifacts(temp_path: Path) -> None:
+    """Remove a leftover temporary backup file and its WAL/SHM sidecars."""
+    for artifact in (temp_path, Path(f"{temp_path}-wal"), Path(f"{temp_path}-shm")):
+        with contextlib.suppress(OSError):
+            artifact.unlink(missing_ok=True)
+
+
+def _publish_backup(temp_path: Path, base: Path) -> Path:
+    """Publish the finished backup without ever replacing an existing file."""
+    for attempt in range(1000):
+        candidate = base if attempt == 0 else base.with_name(f"{base.name}-{attempt}")
+        try:
+            _create_hard_link(temp_path, candidate)
+        except FileExistsError:
+            continue
+        os.unlink(temp_path)
+        return candidate
+    raise FileExistsError(f"no free backup name for {base}")
+
+
 def backup_sqlite(path: Path) -> Path:
+    """Create a consistent SQLite backup beside *path*.
+
+    Writes through the SQLite online backup API into an exclusive, owner-only
+    temporary file in the same directory, then publishes it with a hard link so
+    an existing backup is never replaced and readers never observe a partial
+    file. Returns the path of the published backup. The POSIX 0o600 mode of the
+    temp file restricts access on POSIX filesystems only; it is not an
+    access-control mechanism on Windows ACLs.
+    """
     stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
-    backup = path.with_name(f"{path.name}.bak-{stamp}")
-    source = sqlite3.connect(str(path))
-    target = sqlite3.connect(str(backup))
+    base = path.with_name(f"{path.name}.bak-{stamp}")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.bak-", suffix=".tmp", dir=path.parent)
+    temp_path = Path(temp_name)
+    os.close(fd)
+    published: Path | None = None
     try:
-        source.backup(target)
+        source = sqlite3.connect(str(path))
+        target = sqlite3.connect(str(temp_path))
+        try:
+            source.backup(target)
+            # ``source.backup`` copies page 1 verbatim, so a WAL-mode source
+            # would stamp the copy with a WAL header. Leave the published copy
+            # in rollback-journal mode so it is a self-contained file whose
+            # readers never create sidecars.
+            target.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            target.close()
+            source.close()
+        published = _publish_backup(temp_path, base)
+        return published
     finally:
-        target.close()
-        source.close()
-    return backup
+        if published is None:
+            _remove_backup_artifacts(temp_path)
 
 
 def _datetime(value: str | datetime) -> datetime:
@@ -611,30 +667,20 @@ def _import_memory_line(
     return True
 
 
-def _load_jsonl_records(input_path: Path) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    with input_path.open("r", encoding="utf-8") as handle:
-        for lineno, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise UserInputError(f"invalid JSON on line {lineno}: {exc}") from exc
-            if not isinstance(parsed, dict):
-                raise UserInputError(f"expected JSON object on line {lineno}")
-            records.append(parsed)
-    return records
-
-
 def import_project_jsonl(
     engine: Engine,
     input_path: str | Path,
     target_project_path: str | Path | None,
+    *,
+    records: Iterable[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Import sessions, events, and memories from JSONL into *target_project_path*."""
-    records = _load_jsonl_records(Path(input_path))
+    """Import sessions, events, and memories from JSONL into *target_project_path*.
+
+    Records are validated before any write session is opened.  When *records*
+    is supplied it is used directly; otherwise the JSONL file is loaded and
+    validated first.
+    """
+    record_list = list(records) if records is not None else load_validated_jsonl_records(Path(input_path))
     project_repo = ProjectRepository(engine, owns_engine=False)
     counts = {
         "imported_sessions": 0,
@@ -653,7 +699,7 @@ def import_project_jsonl(
         session_map: dict[int, int] = {}
         fallback_sid: int | None = None
 
-        for row in records:
+        for row in record_list:
             record_type = str(row.get("record_type") or "event")
             if record_type == "session":
                 if _import_session_line(db, row, project_id=project_id, session_map=session_map):

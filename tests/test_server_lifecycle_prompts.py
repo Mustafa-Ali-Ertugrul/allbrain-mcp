@@ -105,13 +105,47 @@ async def test_cleanup_loop_skips_reconcile_after_host_suspend(wall_elapsed, exp
         patch("allbrain.server.lifecycle.time.time", side_effect=lambda: next(clock)),
     ):
         task = asyncio.create_task(_cleanup_loop(ctx))
-        await asyncio.sleep(0.1)
+        for _ in range(500):
+            if ctx.record_cleanup_run.called:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     assert reconcile.called is expect_reconcile
     assert ctx.record_cleanup_run.called
+
+
+@pytest.mark.asyncio
+async def test_cleanup_loop_passes_keyword_only_arguments_to_thread():
+    """anyio.to_thread.run_sync forwards positional arguments only; the repository takes keywords."""
+
+    class KeywordOnlyRepository:
+        def __init__(self):
+            self.calls = []
+
+        def cleanup_empty_sessions(self, *, project_path, before):
+            self.calls.append((project_path, before))
+            return 0
+
+    ctx = MagicMock(spec=BrainContext)
+    ctx.project_path = "/test/project"
+    ctx.repository = KeywordOnlyRepository()
+
+    with (
+        patch("allbrain.server.lifecycle.SESSION_CLEANUP_INTERVAL_SECONDS", 0.01),
+        patch("allbrain.server.lifecycle.HEARTBEAT_INTERVAL_SECONDS", 0.01),
+        patch("allbrain.server.lifecycle.reconcile_stale_sessions", MagicMock(return_value=[])),
+    ):
+        task = asyncio.create_task(_cleanup_loop(ctx))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert ctx.repository.calls
+    assert all(path == "/test/project" for path, _ in ctx.repository.calls)
 
 
 @pytest.mark.asyncio

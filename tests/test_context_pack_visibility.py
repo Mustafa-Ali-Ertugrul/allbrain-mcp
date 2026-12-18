@@ -17,7 +17,7 @@ def test_context_pack_latest_visible_refills_limit(tmp_path: Path):
         append(context, quarantined=True, type="file_modified")
     result = get_context_pack_impl(context, include_git=False, event_limit=2)
     assert result.ok, result.error
-    assert [e["id"] for e in result.data["recent_events"]] == [e.id for e in visible[-2:]]
+    assert [e["id"] for e in result.data["recent_events"]] == [e.id for e in reversed(visible[-2:])]
 
 
 def test_context_pack_applies_since_before_limit(tmp_path: Path):

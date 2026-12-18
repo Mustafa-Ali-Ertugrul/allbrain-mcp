@@ -12,7 +12,7 @@ from sqlmodel import Session
 
 from allbrain.core.state_engine import StateEngine
 from allbrain.core.state_machine import ProjectState, StateMachine
-from allbrain.events.integrity import extract_integrity_hash
+from allbrain.events.integrity import compute_integrity_hash, extract_integrity_hash
 from allbrain.models.entities import Event
 from allbrain.models.schemas import EventRead, UserInputError
 from allbrain.security.quarantine import mark_quarantined
@@ -115,7 +115,9 @@ def test_sqlite_write_lock_is_reentrant() -> None:
 def test_pre_alembic_upgrade_executes_0003_and_0004(tmp_path: Path) -> None:
     db_path = tmp_path / "pre_alembic_0002.db"
     engine = create_engine_for_path(db_path)
-    sample_hash = "a" * 64
+    # A genuinely valid genesis hash: the 0014 guard (correctly) refuses to
+    # seal a database whose stored hash chain does not recompute.
+    sample_hash = compute_integrity_hash(None, {"note": "legacy"})
     sample_payload = json.dumps({"note": "legacy", "_meta": {"integrity_hash": sample_hash}})
     try:
         with engine.begin() as conn:
