@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -287,10 +288,13 @@ def test_query_latency_includes_dense_corpus_encode(bench, monkeypatch, tmp_path
     import allbrain.domains.memory.memory.dense as dense
 
     burn = list(range(2_000_000))
+    encode_durations_ms: list[float] = []
 
     class SlowEncoder:
         def encode(self, texts):
+            start = time.perf_counter()
             _ = sum(burn)
+            encode_durations_ms.append((time.perf_counter() - start) * 1000)
             return [[0.1, 0.2] for _ in texts]
 
     original = dense.LocalSentenceEncoder
@@ -304,11 +308,19 @@ def test_query_latency_includes_dense_corpus_encode(bench, monkeypatch, tmp_path
     assert result.skipped is False
     assert result.metrics["re_encoding_ms_total"] >= 0
     assert len(result.latencies_ms) == 2
-    # Query latency must cover the dense corpus encode measured in the same call.
-    per_query = result.latencies_ms[0]
-    encode_per_query = result.metrics["re_encoding_ms_per_query"]
-    assert per_query >= encode_per_query - 10.0, (
-        f"query latency {per_query}ms does not include dense encode {encode_per_query}ms"
+    assert len(encode_durations_ms) == 2
+    # Each query latency must cover the dense corpus encode measured in the same
+    # call. Comparing against a cross-call average made the test depend on
+    # encode-duration jitter between calls (for example scheduling pauses under
+    # CPU contention) instead of on the timer semantics it is meant to protect.
+    for query_index, (query_latency_ms, encode_ms) in enumerate(
+        zip(result.latencies_ms, encode_durations_ms, strict=True)
+    ):
+        assert query_latency_ms >= encode_ms - 10.0, (
+            f"query {query_index} latency {query_latency_ms}ms does not include dense encode {encode_ms}ms"
+        )
+    assert result.metrics["re_encoding_ms_total"] >= sum(encode_durations_ms) - 1.0, (
+        "reported re-encoding total does not cover the measured encode durations"
     )
 
 
