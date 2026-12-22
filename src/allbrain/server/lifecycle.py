@@ -4,14 +4,28 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import anyio
+from sqlalchemy.engine import Engine
+from sqlmodel import col, select
 
+from allbrain.models.entities import (
+    PathLockRecord,
+    QueueItemRecord,
+    Session,
+    WorkerHeartbeatRecord,
+    WorkerLeaseRecord,
+    utc_now,
+)
 from allbrain.server.constants import (
     EMPTY_SESSION_TTL_HOURS,
     HEARTBEAT_INTERVAL_SECONDS,
+    LEASE_EXPIRY_GRACE_SECONDS,
     SESSION_CLEANUP_INTERVAL_SECONDS,
+    STALE_SESSION_CLOSE_TTL_SECONDS,
+    WORKER_LIVENESS_SECONDS,
 )
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_middleware import AllBrainMiddleware  # noqa: F401
@@ -22,6 +36,7 @@ from allbrain.server.lifecycle_session import (
     reconcile_stale_sessions,  # noqa: F401
     record_git_changes,  # noqa: F401
 )
+from allbrain.storage.database import open_write_session
 
 logger = logging.getLogger(__name__)
 
@@ -125,15 +140,123 @@ async def _cleanup_loop(context: BrainContext) -> None:
 
             before = utc_now() - timedelta(hours=EMPTY_SESSION_TTL_HOURS)
             deleted = await anyio.to_thread.run_sync(
-                context.repository.cleanup_empty_sessions,
-                project_path=context.project_path,
-                before=before,
+                partial(
+                    context.repository.cleanup_empty_sessions,
+                    project_path=context.project_path,
+                    before=before,
+                )
             )
             if deleted:
                 logger.info("Cleaned up %d empty session(s)", deleted)
         except Exception:
             logger.exception("Empty session cleanup failed")
         try:
+            engine = getattr(context.repository, "engine", None)
+            if engine is not None:
+                reaped = await anyio.to_thread.run_sync(_sweep_expired_state, engine)
+                if any(reaped.values()):
+                    logger.info("Reaped stale state: %s", reaped)
+        except Exception:
+            logger.exception("Stale state sweep failed")
+        try:
             context.record_cleanup_run(reconciled_count, deleted)
         except Exception:
             logger.exception("Cleanup bookkeeping failed")
+
+
+def _expire_worker_leases(db, *, stamp, reclaim_limit, liveness_limit, max_attempts):
+    """Release expired worker leases and requeue their leased queue items.
+
+    Safe to run concurrently: every mutation is a conditional update on a
+    committed row, so two servers never reclaim the same row, and a second
+    sweep is a no-op. A lease is reclaimed only when it is past its TTL by
+    more than the grace buffer and its worker shows no recent heartbeat.
+    """
+    live_workers = set(
+        db.exec(
+            select(WorkerHeartbeatRecord.worker_id).where(col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit)
+        ).all()
+    )
+    expired = 0
+    requeued = 0
+    for lease in db.exec(
+        select(WorkerLeaseRecord).where(
+            WorkerLeaseRecord.state == "active",
+            col(WorkerLeaseRecord.expires_at) <= reclaim_limit,
+        )
+    ).all():
+        if lease.worker_id in live_workers:
+            continue
+        lease.state = "expired"
+        lease.released_at = stamp
+        db.add(lease)
+        expired += 1
+        record = db.get(QueueItemRecord, lease.queue_item_id)
+        if record is None or record.state != "leased" or record.lease_id != lease.id:
+            continue
+        if record.lease_expires_at is not None:
+            expires = record.lease_expires_at
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires > stamp:
+                continue
+        record.state = "queued" if record.attempts < max_attempts else "failed"
+        record.lease_id = None
+        record.leased_by = None
+        record.lease_expires_at = None
+        record.updated_at = stamp
+        db.add(record)
+        requeued += 1
+    return expired, requeued
+
+
+def _expire_path_locks(db, *, stamp):
+    """Release unreleased path locks past their TTL."""
+    expired = 0
+    for lock in db.exec(
+        select(PathLockRecord).where(
+            col(PathLockRecord.released_at).is_(None),
+            col(PathLockRecord.expires_at) <= stamp,
+        )
+    ).all():
+        lock.released_at = stamp
+        db.add(lock)
+        expired += 1
+    return expired
+
+
+def _close_stale_sessions(db, *, cutoff):
+    """Close long-stale sessions."""
+    closed = 0
+    for session in db.exec(select(Session).where(Session.status == "stale")).all():
+        mark = session.ended_at or session.last_heartbeat_at or session.started_at
+        if mark is None:
+            continue
+        comparable = mark if mark.tzinfo is not None else mark.replace(tzinfo=UTC)
+        if comparable < cutoff:
+            session.status = "closed"
+            db.add(session)
+            closed += 1
+    return closed
+
+
+def _sweep_expired_state(
+    engine: Engine,
+    *,
+    now: datetime | None = None,
+    max_attempts: int = 3,
+    stale_ttl_seconds: int = STALE_SESSION_CLOSE_TTL_SECONDS,
+) -> dict[str, int]:
+    """Release expired leases/locks and close long-stale sessions in one write txn."""
+    stamp = now or utc_now()
+    reclaim_limit = stamp - timedelta(seconds=LEASE_EXPIRY_GRACE_SECONDS)
+    liveness_limit = stamp - timedelta(seconds=WORKER_LIVENESS_SECONDS)
+    cutoff = stamp - timedelta(seconds=stale_ttl_seconds)
+    counts = {"leases_expired": 0, "items_requeued": 0, "locks_expired": 0, "sessions_closed": 0}
+    with open_write_session(engine) as db:
+        counts["leases_expired"], counts["items_requeued"] = _expire_worker_leases(
+            db, stamp=stamp, reclaim_limit=reclaim_limit, liveness_limit=liveness_limit, max_attempts=max_attempts
+        )
+        counts["locks_expired"] = _expire_path_locks(db, stamp=stamp)
+        counts["sessions_closed"] = _close_stale_sessions(db, cutoff=cutoff)
+    return counts

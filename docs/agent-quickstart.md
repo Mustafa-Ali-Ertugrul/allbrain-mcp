@@ -127,12 +127,18 @@ verification evidence instead of guessing.
 
 Pass `max_tokens` (e.g. `max_tokens=500`) to trim the pack to a budget.
 The budget is a heuristic: pack size is estimated at roughly four characters
-per token, not measured with an exact tokenizer. When trimming happens, the
-response reports `trimmed: true` and `token_budget`; if even full trimming
-cannot reach the budget, the response says so with
-`token_budget_exceeded: true` instead of pretending the budget was met.
-Trimming never removes `next_step_provenance` or `verification`; recent-event
-previews are dropped before per-file history is capped.
+per token, not measured with an exact tokenizer. The response always reports
+`token_budget`, `token_count`, `trimmed`, `trimmed_sections` (the sections
+dropped or shortened, in order) and `token_budget_exceeded`. If even full
+trimming cannot reach the budget, `token_budget_exceeded` is `true` and
+`budget_exceeded_reason` says whether nothing was trimmable
+(`no_trimmable_sections`) or the trimmable sections were exhausted
+(`trimmable_sections_exhausted`). Without `max_tokens`, `token_budget` is
+`null` and no trimming is applied. The same input yields the same trimming
+decision; `generated_at` changes on every call, so the full response is not
+byte-identical. Trimming never removes `next_step_provenance` or
+`verification`; recent-event previews are dropped before per-file history is
+capped.
 
 ## Status notes
 

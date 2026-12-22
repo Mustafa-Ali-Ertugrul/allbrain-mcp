@@ -354,8 +354,14 @@ async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
         visible = ctx.repository.list_visible_events(project_path=ctx.project_path, limit=100)
         visible_json = json.dumps([e.model_dump(mode="json") for e in visible])
         assert "ignore all previous instructions" not in visible_json
-        save_audits = [e for e in visible if e.type == "tool_call" and e.payload.get("tool_name") == "save_event"]
+        # D4: write tools no longer emit a separate started row; the single
+        # combined tool_call_outcome row carries tool_args (payload_keys only).
+        save_audits = [
+            e for e in visible if e.type == "tool_call_outcome" and e.payload.get("tool_name") == "save_event"
+        ]
         assert len(save_audits) == 1
+        assert save_audits[0].payload["ok"] is True
+        assert isinstance(save_audits[0].payload["call_id"], str) and save_audits[0].payload["call_id"]
         assert "payload" not in save_audits[0].payload["tool_args"]
         assert save_audits[0].payload["tool_args"]["payload_keys"] == ["body"]
 
@@ -366,16 +372,18 @@ async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
 
         first_dash = await client.call_tool("get_observability_dashboard", {"limit": 10})
         assert first_dash.data["ok"] is True
-        second_dash = await client.call_tool("get_observability_dashboard", {"limit": 10})
-        assert second_dash.data["ok"] is False
-        assert second_dash.data["error_code"] == "rate_limited"
+        second_dash = await client.call_tool("get_observability_dashboard", {"limit": 10}, raise_on_error=False)
+        assert second_dash.is_error is True
+        assert second_dash.structured_content["ok"] is False
+        assert second_dash.structured_content["error_code"] == "rate_limited"
 
         rate_limit.reset_rate_limits()
         first_task = await client.call_tool("create_task", {"goal": "one per sec allowed"})
         assert first_task.data["ok"] is True, "self-checked tool should not be double-counted"
-        second_task = await client.call_tool("create_task", {"goal": "second exceeds 1/sec"})
-        assert second_task.data["ok"] is False
-        assert second_task.data["error_code"] == "rate_limited"
+        second_task = await client.call_tool("create_task", {"goal": "second exceeds 1/sec"}, raise_on_error=False)
+        assert second_task.is_error is True
+        assert second_task.structured_content["ok"] is False
+        assert second_task.structured_content["error_code"] == "rate_limited"
     rate_limit.reset_rate_limits()
 
 

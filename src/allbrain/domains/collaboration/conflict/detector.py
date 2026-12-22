@@ -80,11 +80,18 @@ def _build_boundaries(events: list[EventRead]) -> _ExecutionBoundaries:
             boundaries.task_start.setdefault((agent, explicit_task), idx)
         elif event.type in {EventType.FILE_MODIFIED.value, EventType.TASK_BLOCKED.value} and t_key:
             boundaries.task_start.setdefault((agent, t_key), idx)
-        elif event.type in {EventType.TASK_COMPLETED.value, EventType.TASK_FAILED.value, EventType.TASK_DELETED.value}:
-            if t_key:
-                boundaries.task_end[(agent, t_key)] = idx
-                if active_task.get((agent, sid)) == t_key:
-                    active_task.pop((agent, sid), None)
+        elif (
+            event.type
+            in {
+                EventType.TASK_COMPLETED.value,
+                EventType.TASK_FAILED.value,
+                EventType.TASK_DELETED.value,
+            }
+            and t_key
+        ):
+            boundaries.task_end[(agent, t_key)] = idx
+            if active_task.get((agent, sid)) == t_key:
+                active_task.pop((agent, sid), None)
     return boundaries
 
 

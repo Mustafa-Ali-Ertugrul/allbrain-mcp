@@ -41,6 +41,11 @@ MIN_SAMPLES = 5
 DETERMINISTIC_SEED = 42
 DEFAULT_TOP_K = 5
 RECALL_KS = (1, 3, 5, 10)
+# Fixture rows without an explicit timestamp are stamped with this fixed epoch.
+# Wall-clock stamping is forbidden here: per-item datetime.now() put adjacent
+# corpus rows microseconds apart, so the temporal variant ranked items with
+# exactly equal retrieval evidence by clock jitter instead of by data.
+BENCHMARK_EPOCH = datetime(2025, 1, 1, tzinfo=UTC)
 
 HYBRID_DENSE_WEIGHT = 0.6
 HYBRID_LEXICAL_WEIGHT = 0.4
@@ -150,6 +155,17 @@ def load_fixture(path: Path) -> dict[str, Any]:
     return data
 
 
+def _row_timestamp(row: dict[str, Any]) -> datetime:
+    """Timestamp for a corpus row: the fixture value when present, else the fixed epoch."""
+    raw = row.get("timestamp")
+    if not isinstance(raw, str) or not raw.strip():
+        return BENCHMARK_EPOCH
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def build_items(corpus: list[dict[str, Any]]) -> list[MemoryItem]:
     semantic = SemanticMemory()
     items = []
@@ -160,7 +176,7 @@ def build_items(corpus: list[dict[str, Any]]) -> list[MemoryItem]:
                 id=row["id"],
                 content=row["content"],
                 tags=tags,
-                timestamp=datetime.now(UTC),
+                timestamp=_row_timestamp(row),
             )
         )
     return items
@@ -177,7 +193,9 @@ def _lexical_rank(
     """
     if not items or not query.strip():
         return []
-    query_tokens = set(_norm_tokens(query))
+    # Sorted, not raw set iteration: the accumulation order of the float scores
+    # must not depend on per-process string hash ordering.
+    query_tokens = sorted(set(_norm_tokens(query)))
     if not query_tokens:
         return []
     item_token_lists = [_norm_tokens(item.content) for item in items]
@@ -247,16 +265,24 @@ def _dense_rank(
 def _temporal_rank(
     semantic: SemanticMemory, query: str, items: list[MemoryItem], top_k: int
 ) -> list[tuple[str, float]]:
+    """Recency-weighted similarity ranking.
+
+    Ages are measured against the freshest item in the corpus, never against the
+    wall clock: a wall-clock reference makes the score (and therefore the order
+    of equally scored items) depend on when the benchmark happened to run.
+    Freshness ordering is preserved: the newest item gets recency 1.0 and older
+    items decay with the same half-life as before.
+    """
     query_embedding = semantic.embed(query)
     query_tokens = semantic.tokens(query)
-    now = datetime.now(UTC)
+    reference = max((item.timestamp for item in items if item.timestamp is not None), default=None)
     scored = []
     for item in items:
         similarity = semantic.similarity(query_embedding, item.embedding)
         coverage = len(query_tokens & semantic.tokens(item.content)) / len(query_tokens) if query_tokens else 0.0
         base = similarity + 0.5 * coverage
-        if item.timestamp is not None:
-            age_minutes = max(0.0, (now - item.timestamp).total_seconds() / 60.0)
+        if item.timestamp is not None and reference is not None:
+            age_minutes = max(0.0, (reference - item.timestamp).total_seconds() / 60.0)
             recency = 1.0 / (1.0 + age_minutes / 1440.0)
         else:
             recency = 0.0
@@ -565,6 +591,8 @@ def run_benchmark(
             "Latency measured in a single process; no network or model downloads involved.",
             "Memory measured as psutil RSS of the benchmark process only, per-variant baseline isolated.",
             "Nearest-rank percentiles require at least MIN_SAMPLES observations, otherwise INSUFFICIENT.",
+            "Temporal scores use the freshest corpus item as their reference clock, never the wall clock; "
+            "rows without a timestamp share BENCHMARK_EPOCH and are therefore equally fresh.",
             "Token counts and cost are unmeasured; no provider API is invoked.",
         ],
     }

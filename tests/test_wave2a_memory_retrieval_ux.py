@@ -228,14 +228,14 @@ def test_remember_supersede_manage_and_retrieve_memory_merge(tmp_path: Path) -> 
     res_proj = retrieve_memory_impl(context, query="caching", scope="project", top_k=5)
     assert res_proj.ok, res_proj.error
     assert res_proj.data["memories"][0]["id"] == mem_id
-    assert res_proj.data["similar_workflows"][0]["id"] == mem_id
+    assert mem_id not in {item["id"] for item in res_proj.data["similar_workflows"]}
     assert all("embedding" not in item for item in res_proj.data["similar_workflows"])
 
     # Global scope returns only global durable memory.
     res_global = retrieve_memory_impl(context, query="caching", scope="global", top_k=5)
     assert res_global.ok
     assert [m["id"] for m in res_global.data["memories"]] == [g1.data["id"]]
-    assert [w["id"] for w in res_global.data["similar_workflows"]] == [g1.data["id"]]
+    assert res_global.data["similar_workflows"] == []
 
     # Supersede m1 -> old memory excluded by default, visible with include_superseded=True.
     m2 = supersede_memory_impl(
@@ -273,6 +273,203 @@ def test_remember_supersede_manage_and_retrieve_memory_merge(tmp_path: Path) -> 
     # Missing memory returns not_found.
     missing = manage_memory_impl(context, memory_id="nonexistent-id", action="pin")
     assert not missing.ok and missing.error_code == "not_found"
+
+
+def test_retrieve_memory_workflows_exclude_durable_hits_and_expose_core_fields(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "t-cache", "goal": "Implement caching layer"},
+    ).ok
+    saved = remember_impl(
+        context,
+        kind="decision",
+        title="Caching strategy for query results",
+        content="Use bounded LRU caching with TTL invalidation.",
+        importance=4,
+    )
+    assert saved.ok, saved.error
+    durable_id = saved.data["id"]
+
+    result = retrieve_memory_impl(context, query="caching", scope="project", top_k=10)
+    assert result.ok, result.error
+    memory_ids = {item["id"] for item in result.data["memories"]}
+    assert durable_id in memory_ids
+
+    workflow_ids = {item["id"] for item in result.data["similar_workflows"]}
+    assert workflow_ids.isdisjoint(memory_ids)
+    assert "workflow:t-cache" in workflow_ids
+    for item in result.data["similar_workflows"]:
+        assert isinstance(item["kind"], str) and item["kind"]
+        assert isinstance(item["title"], str) and item["title"]
+        assert item["scope"] == "project"
+        assert isinstance(item["importance"], int) and 1 <= item["importance"] <= 5
+        assert isinstance(item["status"], str) and item["status"]
+
+
+def test_retrieve_memory_ignores_stopword_and_single_char_only_overlap(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    relevant = remember_impl(
+        context,
+        kind="fact",
+        title="calc.py add bug",
+        content="The add function in calc returns the wrong value.",
+    )
+    unrelated = remember_impl(
+        context,
+        kind="fact",
+        title="Deleted tasks remained claimable in queue",
+        content="Scheduler skips rows that are a deleted and is of no interest to the worker.",
+    )
+    assert relevant.ok, relevant.error
+    assert unrelated.ok, unrelated.error
+
+    res = retrieve_memory_impl(context, query="calc.py add bug a - b", top_k=5)
+    assert res.ok, res.error
+    ids = [item["id"] for item in res.data["memories"]]
+    assert ids[:1] == [relevant.data["id"]]
+    assert unrelated.data["id"] not in ids
+
+
+def test_retrieve_memory_stopword_only_query_keeps_lexical_match(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="fact",
+        title="Queue state note",
+        content="The queue is empty and it is to be drained.",
+    )
+    assert saved.ok, saved.error
+
+    res = retrieve_memory_impl(context, query="the is to", top_k=5)
+    assert res.ok, res.error
+    assert saved.data["id"] in [item["id"] for item in res.data["memories"]]
+
+
+def test_retrieve_memory_scope_all_includes_global_while_project_does_not(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    project = remember_impl(
+        context,
+        kind="convention",
+        title="Project caching rule",
+        content="Project scope caching rule for cache_manager.py.",
+    )
+    global_memory = remember_impl(
+        context,
+        kind="preference",
+        title="Global caching rule",
+        content="Global scope caching rule across projects.",
+        scope="global",
+    )
+    assert project.ok, project.error
+    assert global_memory.ok, global_memory.error
+
+    all_res = retrieve_memory_impl(context, query="caching", scope="all", top_k=10)
+    assert all_res.ok, all_res.error
+    all_ids = {item["id"] for item in all_res.data["memories"]}
+    assert {project.data["id"], global_memory.data["id"]} <= all_ids
+
+    project_res = retrieve_memory_impl(context, query="caching", scope="project", top_k=10)
+    assert project_res.ok, project_res.error
+    project_ids = {item["id"] for item in project_res.data["memories"]}
+    assert project.data["id"] in project_ids
+    assert global_memory.data["id"] not in project_ids
+
+
+def test_retrieve_memory_scope_all_reports_empty_global_store(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="convention",
+        title="Project recovery rule",
+        content="Recovery worker must flush pending writes before shutdown.",
+    )
+    assert saved.ok, saved.error
+
+    result = retrieve_memory_impl(context, query="recovery", scope="all", top_k=10)
+    assert result.ok, result.error
+    assert [item["id"] for item in result.data["memories"]] == [saved.data["id"]]
+
+    search = result.data["search"]
+    assert search["requested_scope"] == "all"
+    assert search["scopes_searched"] == ["project", "global"]
+    assert search["matched"] == {"project": 1, "global": 0}
+    assert search["stored_active"] == {"project": 1, "global": 0}
+
+
+def test_retrieve_memory_reports_lexical_miss_with_stored_counts(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="gotcha",
+        title="Observability zero limit fell back to 5000",
+        content="A zero limit silently fell back to 5000 in the observability query.",
+    )
+    assert saved.ok, saved.error
+
+    miss = retrieve_memory_impl(context, query="recovery", scope="project", top_k=5)
+    assert miss.ok, miss.error
+    assert miss.data["memories"] == []
+    assert miss.data["search"] == {
+        "requested_scope": "project",
+        "scopes_searched": ["project"],
+        "matched": {"project": 0},
+        "stored_active": {"project": 1},
+    }
+
+    hit = retrieve_memory_impl(context, query="observability", scope="project", top_k=5)
+    assert hit.ok, hit.error
+    assert [item["id"] for item in hit.data["memories"]] == [saved.data["id"]]
+
+
+def test_stored_active_counts_exclude_expired_active_memories(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    active = context.repository.memories.create_memory(
+        context.project_path,
+        kind="convention",
+        title="Active recovery rule",
+        content="Recovery worker must flush pending writes before shutdown.",
+    )
+    context.repository.memories.create_memory(
+        context.project_path,
+        kind="fact",
+        title="Expired recovery fact",
+        content="Recovery worker timeout is 30 seconds.",
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    global_expired = context.repository.memories.create_memory(
+        context.project_path,
+        kind="decision",
+        title="Old global recovery decision",
+        content="Recovery worker retried forever.",
+        scope="global",
+        expires_at=datetime.now(UTC) - timedelta(minutes=5),
+    )
+    context.repository.memories.supersede_memory(
+        context.project_path,
+        old_memory_id=global_expired["id"],
+        title="New global recovery decision",
+        content="Recovery worker retries twice.",
+    )
+
+    listed = context.repository.memories.list_memories(context.project_path, scope="project")
+    assert [item["id"] for item in listed] == [active["id"]]
+
+    counts = context.repository.memories
+    assert counts.count_memories_by_scope(context.project_path, scope="all") == {
+        "project": 1,
+        "global": 1,
+    }
+    assert counts.count_memories_by_scope(context.project_path, scope="global", status="superseded") == {"global": 1}
+    assert counts.count_memories_by_scope(context.project_path, scope="all", status=None) == {
+        "project": 2,
+        "global": 2,
+    }
+
+    result = retrieve_memory_impl(context, query="recovery", scope="all", top_k=10)
+    assert result.ok, result.error
+    assert result.data["search"]["stored_active"] == {"project": 1, "global": 1}
 
 
 def test_get_file_history_combines_sources_and_handles_missing_symbol_index(
@@ -448,6 +645,38 @@ def test_context_pack_excludes_audit_window_fallback_signals_and_max_tokens(tmp_
     ):
         assert required_key in trimmed
     assert len(json.dumps(trimmed, default=str)) < len(json.dumps(pack, default=str))
+
+
+def test_get_file_history_graph_cached_until_new_event(tmp_path: Path, monkeypatch) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context, type="file_modified", payload={"change_kind": "edit"}, file_path="src/service.py"
+    ).ok
+
+    calls = 0
+    real_capture = memory_tools.capture_knowledge_graph
+
+    def counting_capture(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(memory_tools, "capture_knowledge_graph", counting_capture)
+
+    first = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert first.ok, first.error
+    second = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert second.ok, second.error
+    assert calls == 1, calls
+    assert first.data["relations"] == second.data["relations"]
+
+    assert save_event_impl(
+        context, type="file_modified", payload={"change_kind": "edit"}, file_path="src/service.py"
+    ).ok
+
+    third = get_file_history_impl(context, path="src/service.py", limit=25, include_symbols=True)
+    assert third.ok, third.error
+    assert calls == 2, calls
 
 
 # ---------------------------------------------------------------------------

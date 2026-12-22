@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ from allbrain.models.schemas import (
     _coerce_bool,
     _coerce_iso_datetime,
 )
-from allbrain.security.quarantine import scan_prompt_injection
+from allbrain.security.quarantine import classify_memory_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -39,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+
+# ``get_file_history_impl`` ignores these self-generated tool audit events when
+# computing the graph watermark, so capturing and auditing one history call does
+# not invalidate the cache for the next identical call.
+_GRAPH_CACHE_WATERMARK_IGNORED_TYPES = frozenset({"tool_call", "tool_call_outcome"})
+_GRAPH_CACHE_LOCK = threading.RLock()
 
 
 class RememberInput(BaseInputModel):
@@ -264,18 +271,12 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         "title": kwargs.get("title", ""),
         "rationale": kwargs.get("rationale"),
     }
-    injection_matches = scan_prompt_injection(raw_payload)
-    quarantined = bool(injection_matches)
-    if injection_matches:
-        logger.warning(
-            "security_event",
-            extra={
-                "event": "prompt_injection_detected",
-                "matched_patterns": injection_matches,
-                "tool": "remember",
-                "action": "quarantined",
-            },
-        )
+    quarantined = classify_memory_payload(
+        title=raw_payload["title"],
+        content=raw_payload["content"],
+        rationale=raw_payload["rationale"],
+        tool_name="remember",
+    )
     created = context.repository.memories.create_memory(
         context.project_path,
         kind=data.kind,
@@ -307,6 +308,11 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = SupersedeMemoryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
+    raw_payload = {
+        "content": kwargs.get("content", ""),
+        "title": kwargs.get("title", ""),
+        "rationale": kwargs.get("rationale"),
+    }
     created = context.repository.memories.supersede_memory(
         context.project_path,
         old_memory_id=data.old_memory_id,
@@ -318,7 +324,19 @@ def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         importance=data.importance,
         pinned=data.pinned,
         agent_id=context.agent_name,
+        raw_title=raw_payload["title"],
+        raw_content=raw_payload["content"],
+        raw_rationale=raw_payload["rationale"],
     )
+    if created["status"] == "quarantined":
+        event_id = _emit_memory_side_effects(
+            context,
+            record=created,
+            session_id=bound_session_id,
+            quarantined=True,
+        )
+        if event_id is not None:
+            created["event_id"] = event_id
     audit_tool_call(
         context,
         tool_name="supersede_memory",
@@ -349,6 +367,26 @@ def manage_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=updated)
 
 
+def _file_history_graph_watermark(context: BrainContext) -> tuple[str | None, str | None]:
+    latest = context.repository.list_events(
+        project_path=context.project_path,
+        exclude_types=_GRAPH_CACHE_WATERMARK_IGNORED_TYPES,
+        limit=1,
+    )
+    return (context.project_path, latest[0].id if latest else None)
+
+
+def _file_history_graph(context: BrainContext) -> dict[str, Any]:
+    key = _file_history_graph_watermark(context)
+    with _GRAPH_CACHE_LOCK:
+        cache = getattr(context, "_file_history_graph_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        graph = capture_knowledge_graph(context, limit=500, full_history=True)
+        context.__dict__["_file_history_graph_cache"] = (key, graph)
+        return graph
+
+
 @handle_tool_errors
 def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = FileHistoryInput.model_validate(kwargs)
@@ -372,7 +410,7 @@ def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         context.project_path,
         path_prefix=norm_path,
     )
-    graph = capture_knowledge_graph(context, limit=500, full_history=True)
+    graph = _file_history_graph(context)
     relations = [edge for edge in (graph.get("relations") or []) if _edge_mentions_path(edge, norm_path)]
     symbols = _extract_symbols_if_available(context, norm_path) if data.include_symbols else None
     audit_tool_call(
@@ -470,10 +508,26 @@ def _search_durable_memories(
     )
 
 
-def _durable_as_workflow_hit(hit: dict[str, Any]) -> dict[str, Any]:
-    entry = dict(hit)
-    source_id = entry.get("source_event_id")
-    entry["source_event_ids"] = [source_id] if isinstance(source_id, str) and source_id else []
+def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
+    entry = dict(item)
+    tags = item.get("tags")
+    tag_map = tags if isinstance(tags, dict) else {}
+    content = item.get("content")
+    title = content.split(";", 1)[0].strip() if isinstance(content, str) else ""
+    score = item.get("importance_score")
+    importance = int(round(float(score) * 5)) if isinstance(score, (int, float)) else 3
+    entry["kind"] = str(tag_map.get("kind") or "workflow")
+    entry["title"] = title or str(tag_map.get("task_id") or item.get("id") or "workflow")
+    source_project = tag_map.get("project")
+    source_scope = item.get("scope")
+    if isinstance(source_project, str) and source_project:
+        entry["scope"] = "project"
+    elif isinstance(source_scope, str) and source_scope:
+        entry["scope"] = source_scope
+    else:
+        entry["scope"] = "project"
+    entry["importance"] = max(1, min(5, importance))
+    entry["status"] = str(tag_map.get("status") or "active")
     return entry
 
 
@@ -530,7 +584,13 @@ def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[
     if not isinstance(query, str) or not query:
         raise UserInputError("query is required")
     _, limit = observability_project_and_limit(context, kwargs)
-    top_k = int(kwargs.get("top_k", 5) or 5)
+    top_k_raw = kwargs.get("top_k", 5)
+    if top_k_raw is None:
+        top_k_raw = 5
+    try:
+        top_k = int(top_k_raw)
+    except (TypeError, ValueError) as exc:
+        raise UserInputError("top_k must be between 1 and 50") from exc
     if top_k < 1 or top_k > 50:
         raise UserInputError("top_k must be between 1 and 50")
     scope = str(kwargs.get("scope", "project") or "project")
@@ -557,25 +617,72 @@ def _merge_workflow_results(
     event_workflows: list[dict[str, object]],
     top_k: int,
 ) -> list[dict[str, object]]:
+    durable_ids = {str(hit["id"]) for hit in durable_hits}
+    durable_keys = {(str(hit["id"]), str(hit.get("project") or hit.get("project_path") or "")) for hit in durable_hits}
+    durable_source_ids = {
+        hit["source_event_id"]
+        for hit in durable_hits
+        if isinstance(hit.get("source_event_id"), str) and hit["source_event_id"]
+    }
     merged: list[dict[str, object]] = []
     seen_keys: set[tuple[str, str]] = set()
-    for hit in durable_hits:
-        project_key = str(hit.get("project") or hit.get("project_path") or "")
-        seen_keys.add((str(hit["id"]), project_key))
-        merged.append(_durable_as_workflow_hit(hit))
     for item in event_workflows:
         tags = item.get("tags")
-        project_key = str(tags.get("project") or "") if isinstance(tags, dict) else ""
-        item_key = (str(item.get("id") or ""), project_key)
+        tag_map = tags if isinstance(tags, dict) else {}
+        project_key = str(tag_map.get("project") or "")
+        item_id = str(item.get("id") or "")
+        item_key = (item_id, project_key)
+        if item_id in durable_ids and (not project_key or item_key in durable_keys):
+            continue
         if item_key in seen_keys:
             continue
+        sources = item.get("source_event_ids")
+        if isinstance(sources, (list, tuple)) and any(str(source) in durable_source_ids for source in sources):
+            continue
         seen_keys.add(item_key)
-        merged.append(item)
+        merged.append(_normalize_event_workflow(item))
+        if len(merged) >= top_k:
+            break
     return merged[:top_k]
+
+
+def _search_diagnostics(
+    context: BrainContext,
+    *,
+    scope: str,
+    all_projects: bool,
+    durable_hits: list[dict[str, Any]],
+) -> dict[str, object]:
+    scopes = ["project", "global"] if scope == "all" else [scope]
+    matched = {name: 0 for name in scopes}
+    for hit in durable_hits:
+        hit_scope = str(hit.get("scope") or "")
+        if hit_scope in matched:
+            matched[hit_scope] += 1
+    diagnostics: dict[str, object] = {
+        "requested_scope": scope,
+        "scopes_searched": scopes,
+        "matched": matched,
+    }
+    if all_projects and scope != "global":
+        diagnostics["all_projects"] = True
+    else:
+        diagnostics["stored_active"] = context.repository.memories.count_memories_by_scope(
+            context.project_path, scope=scope
+        )
+    return diagnostics
 
 
 @handle_tool_errors
 def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
+    """Search durable memories and event-derived workflows.
+
+    Durable records are returned only in ``memories``; ``similar_workflows``
+    contains event-derived workflows. ``search`` reports which scopes were
+    searched, how many records matched per scope, and how many active records
+    are stored per scope so an empty result set can be interpreted correctly.
+    ``outcome_hints`` covers both sources once per record.
+    """
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
     durable_hits = _search_durable_memories(
@@ -607,10 +714,16 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         "memories": durable_hits,
         "similar_workflows": merged_workflows,
         "failure_patterns": failure_patterns,
+        "search": _search_diagnostics(
+            context,
+            scope=opts["scope"],
+            all_projects=opts["all_projects"],
+            durable_hits=durable_hits,
+        ),
     }
     if backend == "dense":
         result["retrieval_backend"] = backend
-    hints = _outcome_hints(merged_workflows)
+    hints = _outcome_hints(_outcome_hint_candidates(durable_hits, merged_workflows))
     if hints:
         result["outcome_hints"] = hints
     tool_args: dict[str, Any] = {
@@ -630,18 +743,45 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=result)
 
 
+def _outcome_hint_candidates(
+    durable_hits: list[dict[str, Any]],
+    workflows: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*durable_hits, *workflows]:
+        tags = item.get("tags")
+        tag_map = tags if isinstance(tags, dict) else {}
+        project = item.get("project") or item.get("project_path") or tag_map.get("project") or ""
+        key = (str(item.get("id") or ""), str(project))
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(item)
+    return candidates
+
+
 def _outcome_hints(workflows: list[dict[str, object]]) -> list[dict[str, object]]:
     hints: list[dict[str, object]] = []
     for item in workflows:
         tags = item.get("tags")
-        if not isinstance(tags, dict) or tags.get("kind") != "workflow":
+        project: object = None
+        if isinstance(tags, dict):
+            if tags.get("kind") != "workflow":
+                continue
+            fields = tags.get("outcome_fields")
+            present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
+            project = tags.get("project")
+        elif isinstance(tags, list):
+            present = {str(tag) for tag in tags if str(tag) in _OUTCOME_HINT_FIELDS}
+            if not present:
+                continue
+            project = item.get("project") or item.get("project_path")
+        else:
             continue
-        fields = tags.get("outcome_fields")
-        present = {field for field in fields.split(",") if field} if isinstance(fields, str) else set()
         missing = [field for field in _OUTCOME_HINT_FIELDS if field not in present]
         if missing:
             hint: dict[str, object] = {"id": str(item.get("id")), "missing_fields": missing}
-            project = tags.get("project")
             if isinstance(project, str) and project:
                 hint["project"] = project
             hints.append(hint)
@@ -770,7 +910,11 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         include_embeddings: bool = False,
         include_superseded: bool = False,
     ) -> dict[str, Any]:
-        """Search durable memories first, merged with event-derived workflows, sessions, and failure patterns."""
+        """Search durable memories first, merged with event-derived workflows, sessions, and failure patterns.
+
+        Durable records appear only in ``memories``; ``similar_workflows`` holds event-derived
+        items. ``outcome_hints`` covers durable and workflow records without duplicates.
+        """
         return retrieve_memory_impl(
             context,
             query=query,

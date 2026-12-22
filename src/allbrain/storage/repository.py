@@ -77,8 +77,8 @@ class BrainRepository:
     def count_snapshots(self, *, project_path: str | Path | None) -> int:
         return self.projects.count_snapshots(project_path=project_path)
 
-    def queue_state_counts(self) -> dict[str, int]:
-        return self.projects.queue_state_counts()
+    def queue_state_counts(self, project_path: str | Path | None = None) -> dict[str, int]:
+        return self.projects.queue_state_counts(project_path=project_path)
 
     # -- sessions ---------------------------------------------------------
 
@@ -132,8 +132,13 @@ class BrainRepository:
         *,
         project_path: str | Path | None,
         stale_before: datetime,
+        hook_stale_before: datetime | None = None,
     ) -> list[Session]:
-        return self.sessions.reconcile_stale_sessions(project_path=project_path, stale_before=stale_before)
+        return self.sessions.reconcile_stale_sessions(
+            project_path=project_path,
+            stale_before=stale_before,
+            hook_stale_before=hook_stale_before,
+        )
 
     def cleanup_empty_sessions(
         self,

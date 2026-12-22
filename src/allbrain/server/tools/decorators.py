@@ -19,12 +19,16 @@ try:
 except ImportError:  # pragma: no cover - isolated stub imports in unit tests
     RateLimitError = None  # type: ignore[assignment,misc]
 
-try:
-    from fastmcp.exceptions import ToolError
-except ImportError:  # pragma: no cover - FastMCP always present at runtime
-    ToolError = None  # type: ignore[assignment]
-
 logger = logging.getLogger(__name__)
+
+
+def _tool_error(message: str) -> Exception | None:
+    """Build FastMCP's ToolError; fastmcp is imported lazily because only error paths need it."""
+    try:
+        from fastmcp.exceptions import ToolError
+    except ImportError:  # pragma: no cover - FastMCP always present at runtime
+        return None
+    return ToolError(message)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -121,8 +125,9 @@ def handle_tool_errors_mcp(func: Callable[..., Any]) -> Callable[..., Any]:
             if mapped is not None:
                 return mapped
             logger.exception("Tool failed: %s", getattr(func, "__name__", "?"))
-            if ToolError is not None:
-                raise ToolError("Internal server error") from None
+            tool_error = _tool_error("Internal server error")
+            if tool_error is not None:
+                raise tool_error from None
             raise
 
     if _is_coroutine(func):
@@ -136,8 +141,9 @@ def handle_tool_errors_mcp(func: Callable[..., Any]) -> Callable[..., Any]:
                 if mapped is not None:
                     return mapped
                 logger.exception("Tool failed: %s", getattr(func, "__name__", "?"))
-                if ToolError is not None:
-                    raise ToolError("Internal server error") from None
+                tool_error = _tool_error("Internal server error")
+                if tool_error is not None:
+                    raise tool_error from None
                 raise
 
         return async_wrapper

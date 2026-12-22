@@ -210,7 +210,7 @@ class PredictiveFailureManager:
     def _run_coevolution(self, fault_type: str, stats: Any, events: list[dict[str, Any]]) -> None:
         if self._coupling_matrix is None or self._dynamics is None or stats is None:
             return
-        state = self._dynamics.step(CoEvolutionState(), policy_update=int(time.time() * 1000) % 2 == 0)
+        state = self._dynamics.step(CoEvolutionState(), policy_update=stats.total_uses % 2 == 0)
         events.append(
             {
                 "event_type": EventType.COEVOLUTION_STATE_UPDATED.value,

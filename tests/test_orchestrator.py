@@ -2,7 +2,7 @@ from pathlib import Path
 
 from allbrain.events import EventType
 from allbrain.server.tools.events import save_event_impl
-from allbrain.server.tools.orchestrator import orchestrate_project_impl
+from allbrain.server.tools.orchestrator import _align_orchestration_view, orchestrate_project_impl
 from allbrain.server.tools.snapshots import create_snapshot_impl
 from allbrain.server.tools.tasks import (
     add_task_dependency_impl,
@@ -62,6 +62,61 @@ def test_task_dependency_priority_queue_and_ownership_history_are_replayable(tmp
     assert task_b["ownership_history"] == ["codex", "claude"]
     assert graph.data["task_view"]["agent_queue"] == {"claude": ["task_b"]}
     assert {"from": "task_a", "to": "task_b", "edge_type": "depends_on"} in graph.data["task_graph"]["edges"]
+
+
+def test_align_orchestration_view_filters_queue_without_mutating_shared_task_view() -> None:
+    tasks = {
+        "task_valid": {
+            "task_id": "task_valid",
+            "goal": "Ship the valid task",
+            "status": "open",
+            "owner": "codex",
+            "priority": 3,
+        },
+        "task_empty": {
+            "task_id": "task_empty",
+            "goal": "   ",
+            "status": "open",
+            "owner": "codex",
+            "priority": 2,
+        },
+        "task_done": {
+            "task_id": "task_done",
+            "goal": "Already finished",
+            "status": "completed",
+            "owner": "codex",
+            "priority": 1,
+        },
+    }
+    shared_queue = {"codex": ["task_valid", "task_empty", "task_done"]}
+    task_view = {
+        "tasks": tasks,
+        "open_task_ids": ["task_valid", "task_empty"],
+        "completed_task_ids": ["task_done"],
+        "deleted_task_ids": [],
+        "agent_queue": shared_queue,
+    }
+    result = {
+        "task_view": task_view,
+        "global_view": {},
+        "assignment_view": {"agent_queue": dict(shared_queue)},
+        "decision_view": {
+            "next_step": "continue task task_valid",
+            "required_action": "continue",
+            "task_id": "task_valid",
+            "confidence": 1.0,
+        },
+    }
+
+    aligned = _align_orchestration_view(result)
+
+    # The input projection is shared with the reducer/snapshot caller and must
+    # keep its raw queue; filtering is an output concern only.
+    assert task_view["agent_queue"] == {"codex": ["task_valid", "task_empty", "task_done"]}
+    assert aligned["task_view"]["agent_queue"] == {"codex": ["task_valid"]}
+    assert aligned["assignment_view"]["agent_queue"] == {"codex": ["task_valid"]}
+    assert aligned["assignment_view"]["agent_queue_task_count"] == 1
+    assert aligned["assignment_view"]["agent_queue_invalid_task_count"] == 2
 
 
 def test_orchestrator_recommends_handoff_for_blocked_task(tmp_path: Path) -> None:

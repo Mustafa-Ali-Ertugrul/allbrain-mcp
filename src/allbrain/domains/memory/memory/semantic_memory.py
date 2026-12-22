@@ -79,8 +79,66 @@ _TURKISH_TRANSLATION = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
 _EXTENSION_STOPWORDS = frozenset(
     {"py", "js", "ts", "tsx", "jsx", "md", "json", "yml", "yaml", "toml", "txt", "db", "sql"}
 )
+# Function words that carry no retrieval signal. Used only to filter query tokens
+# for keyword scoring, so they cannot match memories on a trivial shared word.
+QUERY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "with",
+        "and",
+        "or",
+        "not",
+        "it",
+        "this",
+        "that",
+        "as",
+        "from",
+        "if",
+        "so",
+        "do",
+        "does",
+        "did",
+        "has",
+        "have",
+        "had",
+        # Turkish
+        "ve",
+        "bir",
+        "bu",
+        "da",
+        "de",
+        "ile",
+        "için",
+        "icin",
+    }
+)
 _CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def filter_query_tokens(tokens: list[str]) -> list[str]:
+    """Drop 1-char tokens and ``QUERY_STOPWORDS`` from query tokens.
+
+    If every token is filtered out, the original tokens are returned so that
+    stopword-only queries keep their lexical behaviour.
+    """
+    kept = [token for token in tokens if len(token) >= 2 and token not in QUERY_STOPWORDS]
+    return kept if kept else tokens
 
 
 def _split_code_identifier(raw: str) -> list[str]:

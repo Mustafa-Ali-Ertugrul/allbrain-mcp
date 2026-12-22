@@ -230,8 +230,15 @@ class TaskStateReducer:
     def _handle_task_updated(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
     ) -> None:
-        """Handle TASK_UPDATED event - update task goal, kind, or related_files."""
+        """Handle TASK_UPDATED event - update task goal, kind, or related_files.
+
+        An update on a completed task reopens it: status moves to "started", the
+        same state a task_started without a claim produces, so resume_project
+        lists it as open again with the new goal/next. Owner and history are kept.
+        """
         payload = event.payload
+        if task.get("status") == "completed":
+            task["status"] = "started"
         if "goal" in payload and payload["goal"] is not None:
             task["goal"] = payload["goal"]
         if "kind" in payload and payload["kind"] is not None:

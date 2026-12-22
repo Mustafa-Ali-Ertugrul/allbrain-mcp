@@ -8,7 +8,7 @@ from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
-from allbrain.server.constants import STALE_AFTER_SECONDS
+from allbrain.server.constants import CLAUDE_HOOK_STALE_AFTER_SECONDS, STALE_AFTER_SECONDS
 from allbrain.server.context import BrainContext
 
 logger = logging.getLogger(__name__)
@@ -113,9 +113,19 @@ def finalize_active_session(
         return closed
 
 
-def reconcile_stale_sessions(context: BrainContext, *, stale_after_seconds: int = STALE_AFTER_SECONDS) -> list[Session]:
-    cutoff = utc_now() - timedelta(seconds=stale_after_seconds)
-    reconciled = context.repository.reconcile_stale_sessions(project_path=context.project_path, stale_before=cutoff)
+def reconcile_stale_sessions(
+    context: BrainContext,
+    *,
+    stale_after_seconds: int = STALE_AFTER_SECONDS,
+    hook_stale_after_seconds: int = CLAUDE_HOOK_STALE_AFTER_SECONDS,
+) -> list[Session]:
+    """Close expired active sessions of this context's project only (never other projects)."""
+    now = utc_now()
+    reconciled = context.repository.reconcile_stale_sessions(
+        project_path=context.project_path,
+        stale_before=now - timedelta(seconds=stale_after_seconds),
+        hook_stale_before=now - timedelta(seconds=hook_stale_after_seconds),
+    )
     for session in reconciled:
         if session.status != "stale" or session.id is None:
             continue

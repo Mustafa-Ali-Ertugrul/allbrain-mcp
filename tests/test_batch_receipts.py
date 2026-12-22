@@ -463,81 +463,6 @@ def test_concurrent_keyed_writers_single_batch_wins(tmp_path: Path):
     assert receipt_count(engine_a) == 1
 
 
-def _keyed_batch_worker(db_path: str, project_path: str, key: str, result_queue, barrier=None) -> None:
-    engine = create_engine_for_path(db_path)
-    repo = BrainRepository(engine)
-    try:
-        context = make_context_from_repo(repo, Path(project_path), agent="codex")
-        if barrier is not None:
-            barrier.wait(timeout=30)
-        result = events.save_events_impl(
-            context,
-            events=[{"type": "task_started", "payload": {"task": f"e{n}"}} for n in range(4)],
-            batch_key=key,
-        )
-        if result.ok:
-            result_queue.put(("ok", [e["id"] for e in result.data["events"]], None))
-        else:
-            result_queue.put(("failed", None, result.error_code))
-    except Exception as exc:  # noqa: BLE001 - asserted in the parent process
-        result_queue.put(("raised", None, repr(exc)))
-    finally:
-        repo.close()
-        engine.dispose()
-
-
-def test_concurrent_keyed_writers_cross_process_single_batch(tmp_path: Path):
-    """Two real OS processes race one batch key on one SQLite file: a barrier
-    forces both writers to the claim at the same time, the unique constraint
-    decides the winner, the loser replays, exactly one batch of events is
-    stored."""
-    db_path = tmp_path / "cross.db"
-    engine = create_engine_for_path(db_path)
-    init_db(engine)
-    engine.dispose()
-
-    project_root = tmp_path / "project"
-    project_root.mkdir()
-    process_context = multiprocessing.get_context("spawn")
-    barrier = process_context.Barrier(2)
-    results = process_context.Queue()
-    processes = [
-        process_context.Process(
-            target=_keyed_batch_worker,
-            args=(str(db_path), str(project_root), "cross-key", results),
-            kwargs={"barrier": barrier},
-        )
-        for _ in range(2)
-    ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(timeout=60)
-        assert process.exitcode == 0
-
-    outcomes = [results.get(timeout=5) for _ in processes]
-    assert all(state == "ok" for state, _, _ in outcomes), outcomes
-    ids_a, ids_b = outcomes[0][1], outcomes[1][1]
-    assert ids_a == ids_b
-    assert len(ids_a) == 4
-
-    verify_engine = create_engine_for_path(db_path)
-    repo = BrainRepository(verify_engine)
-    try:
-        stored = repo.list_events(project_path=project_root, limit=100)
-        task_started = [e for e in stored if e.type == "task_started"]
-        assert [e.id for e in task_started] == ids_a
-        assert receipt_count(verify_engine) == 1
-        snapshot = receipt_snapshot(verify_engine, "cross-key")
-        assert snapshot is not None
-        assert snapshot["status"] == "completed"
-        assert snapshot["agent_id"] == "codex"
-        assert snapshot["event_ids"] == ids_a
-    finally:
-        repo.close()
-        verify_engine.dispose()
-
-
 def test_receipt_claim_unique_per_project_agent_key(tmp_path: Path):
     engine = create_engine_for_path(tmp_path / "claim.db")
     init_db(engine)
@@ -665,7 +590,7 @@ def test_project_id_none_raises_explicit_error(tmp_path: Path, monkeypatch: pyte
     from allbrain.models.entities import Project
 
     def fake_get_or_create_project(db, project_path):
-        project = Project(canonical_project_path=str(context.project_path), name="proj")
+        project = Project(canonical_project_path=str(context.project_path), key="proj", name="proj")
         project.id = None
         return project
 
@@ -759,9 +684,12 @@ async def test_keyed_batch_mcp_round_trip_idempotent(tmp_path: Path):
         assert second.data["ok"]
         assert [e["id"] for e in second.data["data"]["events"]] == ids
 
-        conflict = await client.call_tool("save_events", {"events": [item("other")], "batch_key": "mcp-key-1"})
-        assert not conflict.data["ok"]
-        assert conflict.data["error_code"] == "user_input_error"
+        conflict = await client.call_tool(
+            "save_events", {"events": [item("other")], "batch_key": "mcp-key-1"}, raise_on_error=False
+        )
+        assert conflict.is_error is True
+        assert not conflict.structured_content["ok"]
+        assert conflict.structured_content["error_code"] == "user_input_error"
 
     stored = context.repository.list_events(project_path=context.project_path, limit=100)
     assert len([e for e in stored if e.type == "task_started"]) == 2
@@ -775,6 +703,87 @@ async def test_keyed_batch_mcp_empty_key_rejected(tmp_path: Path):
 
     context = make_context(tmp_path)
     async with Client(create_mcp_server(context)) as client:
-        result = await client.call_tool("save_events", {"events": [item()], "batch_key": ""})
-    assert not result.data["ok"]
-    assert result.data["error_code"] == "validation_error"
+        result = await client.call_tool("save_events", {"events": [item()], "batch_key": ""}, raise_on_error=False)
+    assert result.is_error is True
+    assert not result.structured_content["ok"]
+    assert result.structured_content["error_code"] == "validation_error"
+
+
+def _keyed_batch_worker(db_path: str, project_path: str, key: str, result_queue, barrier=None) -> None:
+    engine = create_engine_for_path(db_path)
+    repo = BrainRepository(engine)
+    try:
+        context = make_context_from_repo(repo, Path(project_path), agent="codex")
+        if barrier is not None:
+            barrier.wait(timeout=30)
+        result = events.save_events_impl(
+            context,
+            events=[{"type": "task_started", "payload": {"task": f"e{n}"}} for n in range(4)],
+            batch_key=key,
+        )
+        if result.ok:
+            result_queue.put(("ok", [e["id"] for e in result.data["events"]], None))
+        else:
+            result_queue.put(("failed", None, result.error_code))
+    except Exception as exc:  # noqa: BLE001 - asserted in the parent process
+        result_queue.put(("raised", None, repr(exc)))
+    finally:
+        repo.close()
+        engine.dispose()
+
+
+def test_concurrent_keyed_writers_cross_process_single_batch(tmp_path: Path):
+    """Two real OS processes race one batch key on one SQLite file: a barrier
+    forces both writers to the claim at the same time, the unique constraint
+    decides the winner, the loser replays, exactly one batch of events is
+    stored.
+
+    Barrier and Queue are both created from the spawn context so the
+    synchronization primitives are portable across Windows (spawn-only) and
+    Linux CI (fork default + explicit spawn processes).
+    """
+    db_path = tmp_path / "cross.db"
+    engine = create_engine_for_path(db_path)
+    init_db(engine)
+    engine.dispose()
+
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    process_context = multiprocessing.get_context("spawn")
+    barrier = process_context.Barrier(2)
+    results = process_context.Queue()
+    processes = [
+        process_context.Process(
+            target=_keyed_batch_worker,
+            args=(str(db_path), str(project_root), "cross-key", results),
+            kwargs={"barrier": barrier},
+        )
+        for _ in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=60)
+        assert process.exitcode == 0
+
+    outcomes = [results.get(timeout=5) for _ in processes]
+    assert all(state == "ok" for state, _, _ in outcomes), outcomes
+    ids_a, ids_b = outcomes[0][1], outcomes[1][1]
+    assert ids_a == ids_b
+    assert len(ids_a) == 4
+
+    verify_engine = create_engine_for_path(db_path)
+    repo = BrainRepository(verify_engine)
+    try:
+        stored = repo.list_events(project_path=project_root, limit=100)
+        task_started = [e for e in stored if e.type == "task_started"]
+        assert [e.id for e in task_started] == ids_a
+        assert receipt_count(verify_engine) == 1
+        snapshot = receipt_snapshot(verify_engine, "cross-key")
+        assert snapshot is not None
+        assert snapshot["status"] == "completed"
+        assert snapshot["agent_id"] == "codex"
+        assert snapshot["event_ids"] == ids_a
+    finally:
+        repo.close()
+        verify_engine.dispose()
