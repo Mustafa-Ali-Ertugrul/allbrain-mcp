@@ -131,7 +131,7 @@ def v4_orm_single_session(rows: list[dict[str, Any]]) -> float:
 
 
 def v5_repo_per_call(rows: list[dict[str, Any]]) -> float:
-    from allbrain.models.entities import Project, Session
+    from allbrain.models.entities import Session
     from allbrain.storage import BrainRepository, create_engine_for_path, init_db
     from allbrain.storage.database import open_session
 
@@ -140,8 +140,8 @@ def v5_repo_per_call(rows: list[dict[str, Any]]) -> float:
     init_db(engine)
     repo = BrainRepository(engine)
     with open_session(engine) as s:
-        p = Project(canonical_project_path=str(tmp / "proj"), name="v5")
-        s.add(p)
+        # get_or_create derives the canonical key (post-0013 NOT NULL column).
+        p = repo.get_or_create_project(s, tmp / "proj")
         s.commit()
         s.refresh(p)
         sess = Session(project_id=p.id, agent_name="bench")
@@ -160,7 +160,7 @@ def v5_repo_per_call(rows: list[dict[str, Any]]) -> float:
 
 
 def v6_repo_plus_audit(rows: list[dict[str, Any]]) -> float:
-    from allbrain.models.entities import Project, Session
+    from allbrain.models.entities import Session
     from allbrain.storage import BrainRepository, create_engine_for_path, init_db
     from allbrain.storage.database import open_session
 
@@ -169,8 +169,8 @@ def v6_repo_plus_audit(rows: list[dict[str, Any]]) -> float:
     init_db(engine)
     repo = BrainRepository(engine)
     with open_session(engine) as s:
-        p = Project(canonical_project_path=str(tmp / "proj"), name="v6")
-        s.add(p)
+        # get_or_create derives the canonical key (post-0013 NOT NULL column).
+        p = repo.get_or_create_project(s, tmp / "proj")
         s.commit()
         s.refresh(p)
         sess = Session(project_id=p.id, agent_name="bench")

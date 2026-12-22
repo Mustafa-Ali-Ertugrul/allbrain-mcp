@@ -55,9 +55,20 @@ def test_impl_on_task_free_project_with_snapshot_returns_empty_schema(tmp_path: 
     assert data["task_view"]["completed_task_ids"] == []
     assert data["task_view"]["deleted_task_ids"] == []
     assert data["task_view"]["agent_queue"] == {}
-    assert data["assignment_view"] == {"agent_queue": {}}
+    assert data["assignment_view"] == {
+        "agent_queue": {},
+        "agent_queue_task_count": 0,
+        "agent_queue_invalid_task_count": 0,
+        "agent_queue_scope": "open_tasks_with_owner",
+    }
     assert data["handoff_view"] == {"handoffs": [], "count": 0}
-    assert data["task_graph"] == {"nodes": [], "edges": []}
+    assert data["task_graph"] == {
+        "nodes": [],
+        "edges": [],
+        "handoff_edges": [],
+        "dangling_edges": [],
+        "dangling_edge_count": 0,
+    }
     assert data["decision_view"]["required_action"] == "none"
     assert data["decision_view"]["next_step"] == "no active task"
     assert data["global_view"]["orchestrator_snapshot_used"] is True
@@ -86,7 +97,12 @@ def test_impl_on_project_with_tasks_still_returns_owned_queue(tmp_path: Path) ->
     result = orchestrate_project_impl(context, detail="full", include_git=False, use_snapshot=True)
     assert result.ok is True, result.error
     assert result.data["task_view"]["open_task_ids"] == [task_id]
-    assert result.data["assignment_view"] == {"agent_queue": {"codex": [task_id]}}
+    assert result.data["assignment_view"] == {
+        "agent_queue": {"codex": [task_id]},
+        "agent_queue_task_count": 1,
+        "agent_queue_invalid_task_count": 0,
+        "agent_queue_scope": "open_tasks_with_owner",
+    }
     assert result.data["decision_view"]["required_action"] == "continue"
 
 

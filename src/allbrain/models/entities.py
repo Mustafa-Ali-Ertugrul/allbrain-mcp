@@ -13,10 +13,15 @@ def utc_now() -> datetime:
 class Project(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     canonical_project_path: str = Field(index=True, unique=True)
+    key: str = Field(index=True, unique=True)
     name: str
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     next_event_position: int = Field(default=1)
+
+
+CLAUDE_HOOK_CLIENT_NAME = "claude-code-hook"
+"""client_name of the short-lived session row written by `allbrain hook --claude`."""
 
 
 class Session(SQLModel, table=True):
@@ -62,6 +67,7 @@ class Event(SQLModel, table=True):
     stream_position: int = Field(nullable=False)
     integrity_hash: str | None = Field(default=None, index=True)
     meta_json: str | None = Field(default=None)
+    status: str = Field(default="active", index=True)
 
 
 class SnapshotRecord(SQLModel, table=True):
@@ -157,6 +163,18 @@ class AgentMessageRecord(SQLModel, table=True):
     subject: str | None = None
     body: str
     requires_ack: bool = Field(default=False)
+    read_at: datetime | None = None
+    acked_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now, index=True)
+
+
+class AgentMessageReceiptRecord(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("message_id", "agent_id", name="uq_agentmessagereceipt_message_agent"),)
+
+    id: str = Field(primary_key=True)
+    project_id: int = Field(foreign_key="project.id", index=True)
+    message_id: str = Field(foreign_key="agentmessagerecord.id", index=True)
+    agent_id: str = Field(index=True)
     read_at: datetime | None = None
     acked_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now, index=True)

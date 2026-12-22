@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -287,10 +288,13 @@ def test_query_latency_includes_dense_corpus_encode(bench, monkeypatch, tmp_path
     import allbrain.domains.memory.memory.dense as dense
 
     burn = list(range(2_000_000))
+    encode_durations_ms: list[float] = []
 
     class SlowEncoder:
         def encode(self, texts):
+            start = time.perf_counter()
             _ = sum(burn)
+            encode_durations_ms.append((time.perf_counter() - start) * 1000)
             return [[0.1, 0.2] for _ in texts]
 
     original = dense.LocalSentenceEncoder
@@ -304,11 +308,19 @@ def test_query_latency_includes_dense_corpus_encode(bench, monkeypatch, tmp_path
     assert result.skipped is False
     assert result.metrics["re_encoding_ms_total"] >= 0
     assert len(result.latencies_ms) == 2
-    # Query latency must cover the dense corpus encode measured in the same call.
-    per_query = result.latencies_ms[0]
-    encode_per_query = result.metrics["re_encoding_ms_per_query"]
-    assert per_query >= encode_per_query - 10.0, (
-        f"query latency {per_query}ms does not include dense encode {encode_per_query}ms"
+    assert len(encode_durations_ms) == 2
+    # Each query latency must cover the dense corpus encode measured in the same
+    # call. Comparing against a cross-call average made the test depend on
+    # encode-duration jitter between calls (for example scheduling pauses under
+    # CPU contention) instead of on the timer semantics it is meant to protect.
+    for query_index, (query_latency_ms, encode_ms) in enumerate(
+        zip(result.latencies_ms, encode_durations_ms, strict=True)
+    ):
+        assert query_latency_ms >= encode_ms - 10.0, (
+            f"query {query_index} latency {query_latency_ms}ms does not include dense encode {encode_ms}ms"
+        )
+    assert result.metrics["re_encoding_ms_total"] >= sum(encode_durations_ms) - 1.0, (
+        "reported re-encoding total does not cover the measured encode durations"
     )
 
 
@@ -513,3 +525,41 @@ def test_relative_fixture_path_and_hash(bench, monkeypatch):
     report = bench.run_benchmark(fixture_path=FIXTURE, output_path=None, repeats=1)
     assert not Path(report["workload"]["fixture"]).is_absolute()
     assert report["workload"]["fixture"] == "benchmarks/holdout_cases.json"
+
+
+def test_build_items_stamps_one_deterministic_timestamp(bench):
+    """Build order must not fabricate a recency gradient.
+
+    Regression: stamping every item with its own datetime.now(UTC) put adjacent
+    items ~50us apart, so the temporal variant separated items whose retrieval
+    evidence was exactly equal using clock jitter.  That made rankings differ
+    between two same-seed runs (flaky on Windows py3.12, coarse clock ticks).
+    """
+    corpus = bench.load_fixture(FIXTURE)["corpus"]
+    items_a = bench.build_items(corpus)
+    items_b = bench.build_items(corpus)
+    assert len({item.timestamp for item in items_a}) == 1
+    assert [item.timestamp for item in items_a] == [item.timestamp for item in items_b]
+
+
+def test_build_items_honors_fixture_timestamps(bench):
+    corpus = [
+        {"id": "old-item", "content": "first content", "timestamp": "2024-05-01T00:00:00Z"},
+        {"id": "new-item", "content": "second content", "timestamp": "2024-06-01T12:30:00+00:00"},
+        {"id": "untimed-item", "content": "third content"},
+    ]
+    items = bench.build_items(corpus)
+    assert items[0].timestamp == datetime(2024, 5, 1, tzinfo=UTC)
+    assert items[1].timestamp == datetime(2024, 6, 1, 12, 30, tzinfo=UTC)
+    assert items[2].timestamp is not None
+
+
+def test_temporal_rank_is_reproducible_across_repeated_calls(bench):
+    """Temporal scores must not read the wall clock, or rankings can drift run to run."""
+    holdout = bench.load_fixture(FIXTURE)
+    items = bench.build_items(holdout["corpus"])
+    semantic = bench.SemanticMemory()
+    query = holdout["queries"][4]["text"]
+    first = bench._temporal_rank(semantic, query, items, 5)
+    second = bench._temporal_rank(semantic, query, items, 5)
+    assert first == second

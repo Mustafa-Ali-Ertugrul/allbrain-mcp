@@ -956,11 +956,17 @@ class AllBrainClient:
     async def _call(self, tool_name: str, arguments: dict[str, Any], *, allow_none: bool = False) -> Any:
         if self._client is None:
             raise AllBrainProtocolError("Client is not connected; use 'async with' or await connect()")
-        result = await self._client.call_tool(tool_name, arguments)
+        # raise_on_error=False: since 8306977 AllBrain sets isError=true on ok=false
+        # results. fastmcp's default would raise ToolError before we see the envelope.
+        result = await self._client.call_tool(tool_name, arguments, raise_on_error=False)
         if result.is_error:
-            raise AllBrainProtocolError(f"MCP tool '{tool_name}' failed: {result.content}")
+            body = getattr(result, "structured_content", None)
+            if not (isinstance(body, dict) and body.get("ok") is False):
+                raise AllBrainProtocolError(f"MCP tool '{tool_name}' failed: {result.content}")
+        else:
+            body = result.data
         try:
-            envelope = ToolEnvelope[Any].model_validate(result.data)
+            envelope = ToolEnvelope[Any].model_validate(body)
         except ValidationError as exc:
             raise AllBrainProtocolError(f"MCP tool '{tool_name}' returned an invalid AllBrain envelope") from exc
         if not envelope.ok:

@@ -15,10 +15,13 @@ Quarantine state is derived at read time:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from allbrain.security._prompt_rules import PROMPT_INJECTION_PATTERNS
+
+logger = logging.getLogger(__name__)
 
 _META_KEY = "_meta"
 _QUARANTINE_KEY = "quarantined"
@@ -35,6 +38,28 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     """
     text = json.dumps(payload, default=str)
     return [p.pattern for p in PROMPT_INJECTION_PATTERNS if p.search(text)]
+
+
+def classify_memory_payload(*, title: str, content: str, rationale: str | None, tool_name: str) -> bool:
+    """Classify a durable-memory write for prompt-injection quarantine."""
+    injection_matches = scan_prompt_injection(
+        {
+            "content": content,
+            "title": title,
+            "rationale": rationale,
+        }
+    )
+    if injection_matches:
+        logger.warning(
+            "security_event",
+            extra={
+                "event": "prompt_injection_detected",
+                "matched_patterns": injection_matches,
+                "tool": tool_name,
+                "action": "quarantined",
+            },
+        )
+    return bool(injection_matches)
 
 
 def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:

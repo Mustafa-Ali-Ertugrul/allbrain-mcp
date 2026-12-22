@@ -97,7 +97,7 @@ def _shutdown(engine: Engine | None, repository: BrainRepository | None, db_path
 
 
 def _remove_db_files(db_path: Path, errors: list[BaseException]) -> None:
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("", "-wal", "-shm", ".init-lock"):
         target = Path(str(db_path) + suffix)
         try:
             if target.exists():

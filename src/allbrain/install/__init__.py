@@ -688,6 +688,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--db-path and --isolate cannot be combined")
     repo = package_repo_root()
     project = (args.project or repo).resolve()
+    # Default to portable (relative) paths when installing into the repo itself,
+    # so checked-in configs stay machine-independent.
     portable = bool(getattr(args, "portable", False)) or (project == repo)
     flags = [client for client in CLIENTS if getattr(args, f"select_{client.replace('-', '_')}")]
     selected = list(dict.fromkeys([*args.clients, *flags]))

@@ -40,7 +40,11 @@ class ReasoningStep:
             options.limit,
         )
         state.world_payload = payload
-        state.emitted.extend(events)
+        track_events = getattr(state, "track_events", None)
+        if track_events is not None:
+            track_events(events)
+        else:
+            state.emitted.extend(events)
         if payload is None:
             return True
         state.world_simulation = payload["simulation"]
@@ -75,12 +79,12 @@ class ReasoningStep:
                 options.regret_threshold,
                 options.counterfactual_limit,
             )
-            state.emitted.extend(events)
+            state.track_events(events)
         if options.enable_scenarios:
             state.scenarios, state.last_event_id, events = services.simulation.scenario_step(
                 state.bus, action, state.last_event_id, options.scenarios_limit
             )
-            state.emitted.extend(events)
+            state.track_events(events)
         if options.enable_foresight:
             state.foresight, state.last_event_id, events = services.simulation.foresight_step(
                 state.bus,
@@ -89,23 +93,47 @@ class ReasoningStep:
                 options.foresight_limit,
                 options.max_horizon,
             )
-            state.emitted.extend(events)
+            state.track_events(events)
 
     def _run_reflection(self, state: PipelineRunState, services: PipelineServices) -> None:
         options = state.options
-        if options.enable_meta_reasoning and state.foresight is not None:
-            state.meta_reasoning, state.last_event_id, events = self._meta_reasoning(state, services)
-            state.emitted.extend(events)
-        if options.enable_uncertainty and state.meta_reasoning is not None:
-            state.uncertainty, state.last_event_id, events = self._uncertainty(state, services)
-            state.emitted.extend(events)
-        if options.enable_information_seeking and state.uncertainty is not None:
-            gaps = state.uncertainty.get("uncertainty", {}).get("knowledge_gaps", [])
-            if gaps:
-                state.information_seeking, state.last_event_id, events = self._information_seeking(
-                    state, services, gaps
+        if options.enable_meta_reasoning:
+            if state.foresight is not None:
+                state.meta_reasoning, state.last_event_id, events = self._meta_reasoning(state, services)
+                state.track_events(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "meta_reasoning",
+                        "skipped_because": "foresight unavailable (enable_foresight is required)",
+                    }
                 )
-                state.emitted.extend(events)
+        if options.enable_uncertainty:
+            if state.meta_reasoning is not None:
+                state.uncertainty, state.last_event_id, events = self._uncertainty(state, services)
+                state.track_events(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "uncertainty",
+                        "skipped_because": "meta_reasoning unavailable (enable_meta_reasoning is required)",
+                    }
+                )
+        if options.enable_information_seeking:
+            if state.uncertainty is not None:
+                gaps = state.uncertainty.get("uncertainty", {}).get("knowledge_gaps", [])
+                if gaps:
+                    state.information_seeking, state.last_event_id, events = self._information_seeking(
+                        state, services, gaps
+                    )
+                    state.track_events(events)
+            else:
+                state.skipped_stages.append(
+                    {
+                        "stage": "information_seeking",
+                        "skipped_because": "uncertainty unavailable (enable_uncertainty is required)",
+                    }
+                )
 
     @staticmethod
     def _meta_reasoning(
@@ -143,7 +171,7 @@ class ReasoningStep:
             horizon_risk=float(payload.get("horizon_risk", best.cumulative_risk) or 0.0),
             plans=all_plans,
         )
-        started = state.bus.publish(
+        started = state.publish(
             type=EventType.META_REASONING_STARTED.value,
             payload={
                 "action": payload.get("action", "unknown"),
@@ -155,13 +183,13 @@ class ReasoningStep:
         explanation = services.meta_reasoning.explain(best, candidates, analysis)
         explained_payload = explanation.model_dump(mode="json")
         explained_payload["foresight_analysis_id"] = str(analysis_id)
-        explained = state.bus.publish(
+        explained = state.publish(
             type=EventType.DECISION_EXPLAINED.value,
             payload=explained_payload,
             caused_by=started.id,
             impact_score=explanation.confidence.confidence,
         )
-        completed = state.bus.publish(
+        completed = state.publish(
             type=EventType.META_REASONING_COMPLETED.value,
             payload={
                 "foresight_analysis_id": str(analysis_id),
@@ -213,7 +241,7 @@ class ReasoningStep:
             analysis_id=analysis_id,
             belief=None,
         )
-        estimated = state.bus.publish(
+        estimated = state.publish(
             type=EventType.UNCERTAINTY_ESTIMATED.value,
             payload=estimate.model_dump(mode="json"),
             caused_by=state.last_event_id,
@@ -221,7 +249,7 @@ class ReasoningStep:
         )
         gap_event = None
         if estimate.knowledge_gaps:
-            gap_event = state.bus.publish(
+            gap_event = state.publish(
                 type=EventType.KNOWLEDGE_GAP_DETECTED.value,
                 payload={
                     "analysis_id": analysis_id,
@@ -231,7 +259,7 @@ class ReasoningStep:
                 },
                 caused_by=estimated.id,
             )
-        calibrated = state.bus.publish(
+        calibrated = state.publish(
             type=EventType.CONFIDENCE_CALIBRATED.value,
             payload={
                 "analysis_id": analysis_id,
@@ -265,7 +293,7 @@ class ReasoningStep:
         caused_by = state.last_event_id
         last_need_id = caused_by
         for need in plan.needs:
-            event = state.bus.publish(
+            event = state.publish(
                 type=EventType.INFORMATION_NEED_DETECTED.value,
                 payload={
                     "analysis_id": str(plan.analysis_id),
@@ -282,7 +310,7 @@ class ReasoningStep:
             last_need_id = event.id
         caused_by = last_need_id
         if plan.selected_action is not None:
-            gain = state.bus.publish(
+            gain = state.publish(
                 type=EventType.INFORMATION_GAIN_ESTIMATED.value,
                 payload={
                     "analysis_id": str(plan.analysis_id),
@@ -299,7 +327,7 @@ class ReasoningStep:
             )
             events.append(gain)
             caused_by = gain.id
-        selected = state.bus.publish(
+        selected = state.publish(
             type=EventType.INFORMATION_ACTION_SELECTED.value,
             payload=plan.model_dump(mode="json"),
             caused_by=caused_by,

@@ -32,9 +32,61 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
-from allbrain.server.tools.projections import slim_orchestrate_view
+from allbrain.server.tools.projections import (
+    aligned_decision_view,
+    canonical_open_task_ids,
+    count_invalid_open_tasks,
+    filter_agent_queue,
+    slim_orchestrate_view,
+    split_dangling_edges,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _align_orchestration_view(result: dict[str, Any], metrics: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Make one canonical open-task answer across every orchestration subview."""
+    task_view = result.get("task_view") if isinstance(result.get("task_view"), dict) else {}
+    open_ids = canonical_open_task_ids(task_view)
+
+    global_view = result.get("global_view") if isinstance(result.get("global_view"), dict) else {}
+    global_view["open_tasks"] = list(open_ids)
+    global_view["open_task_count"] = len(open_ids)
+    global_view["invalid_open_task_count"] = count_invalid_open_tasks(task_view)
+
+    # The owned queue is a worker-facing surface, so it must carry the same
+    # validity predicate as next_step. The historical open-task totals above
+    # stay untouched; queue filtering is reported on its own counter.
+    assignment_view = result.get("assignment_view") if isinstance(result.get("assignment_view"), dict) else {}
+    queue_invalid_count = 0
+    if isinstance(task_view.get("agent_queue"), dict):
+        filtered_queue, queue_invalid_count = filter_agent_queue(task_view)
+        assignment_view["agent_queue"] = filtered_queue
+        # task_view can be shared with the reducer/snapshot caller, so rebuild
+        # the output projection instead of rewriting the shared queue in place.
+        task_view = {**task_view, "agent_queue": filtered_queue}
+        result["task_view"] = task_view
+    agent_queue = assignment_view.get("agent_queue") if isinstance(assignment_view.get("agent_queue"), dict) else {}
+    assignment_view["agent_queue_task_count"] = sum(
+        len(task_ids) for task_ids in agent_queue.values() if isinstance(task_ids, list)
+    )
+    assignment_view["agent_queue_invalid_task_count"] = queue_invalid_count
+    assignment_view["agent_queue_scope"] = "open_tasks_with_owner"
+    result["assignment_view"] = assignment_view
+
+    decision_view = aligned_decision_view(
+        result.get("decision_view") if isinstance(result.get("decision_view"), dict) else {},
+        task_view,
+        metrics,
+    )
+    result["decision_view"] = decision_view
+    global_view["next_step"] = decision_view["next_step"]
+    result["global_view"] = global_view
+
+    graph = result.get("task_graph")
+    if isinstance(graph, dict):
+        result["task_graph"] = split_dangling_edges(graph)
+    return result
 
 
 @handle_tool_errors
@@ -79,6 +131,7 @@ def orchestrate_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult
         raise UserInputError(base.error or "resume failed")
     engine = OrchestratedResumeEngine()
     result = engine.build_from_task_state(task_state=task_state, base=base.data, metrics=metrics)
+    result = _align_orchestration_view(result, metrics=metrics)
     result["global_view"]["orchestrator_snapshot_used"] = bool(data.use_snapshot)
     audit_tool_call(
         context,
@@ -148,8 +201,9 @@ def _register_orchestrate_project_tool(mcp, context: BrainContext) -> None:
 
         The tool reads project state (snapshots and event replay) and returns an
         orchestration view without mutating tasks or agents. readOnlyHint
-        describes this intent; it does not promise the lifecycle never writes
-        telemetry, since the call still appends an audit tool_call event.
+        describes this intent. An audit tool_call event is appended only when
+        central audit is disabled; the default server enables central audit,
+        so the call then writes nothing.
 
         Args:
             limit: Max events to process (default 10000).

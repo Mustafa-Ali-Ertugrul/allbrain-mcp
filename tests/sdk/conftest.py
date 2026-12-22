@@ -9,11 +9,13 @@ class FakeMCPClient:
     def __init__(self, responses: list[object] | None = None) -> None:
         self.responses = responses or []
         self.calls: list[tuple[str, dict[str, object]]] = []
+        self.call_kwargs: list[dict[str, object]] = []
         self.resource_calls: list[str] = []
         self.prompt_calls: list[tuple[str, dict[str, object]]] = []
 
-    async def call_tool(self, name: str, arguments: dict[str, object]):
+    async def call_tool(self, name: str, arguments: dict[str, object], **kwargs: object):
         self.calls.append((name, arguments))
+        self.call_kwargs.append(kwargs)
         return self.responses.pop(0)
 
     async def list_resources(self):

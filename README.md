@@ -36,7 +36,48 @@ AllBrain gives every agent a shared workbench. Each tool call is recorded in an 
 - **Conflict detection** — automatic surface of conflicting state updates
 - **Decision pipelines** — counterfactual reasoning, scenario planning, foresight
 - **Deterministic replay** — rebuild project state from raw events
-- **53 tools** in full profile across 18 domain modules (start with 3, enable more as needed)
+- **74 tools** in full profile (start with 3, enable more as needed)
+
+## Why AllBrain (differentiators)
+
+AllBrain emphasizes an event-sourced, local-first workbench for coding agents:
+
+| Differentiator | What it means | Why it matters |
+|---|---|---|
+| **Event-sourced architecture** | Append-only events with database-authoritative stream positions | Rebuild derived state and inspect its source history |
+| **Conflict detection between agents** | Detect conflicting recorded updates | Surface disagreements for review; does not prevent external file overwrites |
+| **Decision pipelines** | Counterfactual, scenario, foresight, meta-reasoning tools | Structured analysis helpers, not a guarantee of decision quality |
+| **Tool profiles (progressive disclosure)** | Start with 3 tools (`minimal`), scale to 74 (`full`) | Expose only the tools needed for a workflow |
+| **No external database required** | Default storage is a local SQLite file | No separate vector DB, graph DB, or hosted account needed |
+
+**Local-first by design.** Default operation needs no hosted service, account, or API keys. Your data stays in `~/.allbrain/allbrain.db` (or a project-local `.allbrain.db`). Python package dependencies are required; "no external database" does not mean "zero dependencies".
+
+## AllBrain vs the market
+
+Compare AllBrain with [Mem0](https://docs.mem0.ai/), [Zep](https://help.getzep.com/), [Graphiti](https://github.com/getzep/graphiti), [Letta](https://docs.letta.com/), and [Cognee](https://docs.cognee.ai/) against your own workload. Hosted products and their open-source components have different deployment options. Tool counts, prices, and feature availability change; no head-to-head benchmark is claimed here.
+
+**Best fit:** developer teams running multiple AI coding agents (Claude Code, Cursor, Codex, OpenCode, etc.) locally who need shared state, conflict detection, and audit trails — without cloud or vector DB setup.
+
+### Retrieval and temporal relations
+
+For bulk ingestion, `save_events(events=[...])` accepts the same per-event fields as `save_event`, preserving input order in one atomic transaction. The full profile exposes this tool. Batches contain 1–100 events and at most 1 MB of encoded input; individual payload limits still apply. Invalid input or storage failure rolls back the batch. An uncertain response must not be blindly retried: batch saves are not idempotent.
+
+`retrieve_memory` already builds its index on demand; calling `build_memory` first is unnecessary. Default retrieval uses normalized word overlap and hashed vectors, not a trained language model. SQLite FTS5 is lexical search, not a semantic embedding model.
+
+For optional dense retrieval, install `allbrain-agent-runtime[semantic]`, provision a trusted Sentence Transformers model directory yourself, then set:
+
+```text
+ALLBRAIN_MEMORY_BACKEND=dense
+ALLBRAIN_EMBEDDING_MODEL_PATH=/absolute/path/to/local/model
+```
+
+Models load locally with remote code disabled. AllBrain does not download a model automatically. Dense mode adds substantial optional dependencies and CPU/memory cost; ranking quality depends on the chosen model. Default `lexical` mode remains dependency-light. `get_context_pack` uses the selected retrieval backend too.
+
+Record explicit relationships using `save_event(type="knowledge_relation_asserted", payload={"subject": "allbrain", "predicate": "uses", "object": "sqlite", "valid_from": "2026-01-01T00:00:00Z", "valid_to": null})`. Query them with `query_knowledge_graph(entity="allbrain", as_of="2026-01-15T00:00:00Z")`. Validity is half-open: `[valid_from, valid_to)`. Relations retain source event IDs and agent attribution; no automatic entity extraction or factual verification is implied. Default queries scan a bounded latest-event window. `full_history=true` opts into a complete graph-event scan in one read snapshot with bounded keyset pages; this is not a materialized graph index and can use memory proportional to relevant history. Quarantined, unpromoted records are excluded. The context pack includes the current visible relation graph and accepts the same opt-in.
+
+Retract an assertion without deleting history using `save_event(type="knowledge_relation_retracted", payload={"source_event_id": "<assertion-id>", "valid_from": "2026-02-01T00:00:00Z"})`; the source must be an assertion in the same project. Assertions default to `cardinality="many"`; explicitly set `cardinality="one"` for single-valued facts. Concurrent differing values conflict only when both assertions are single-valued. Graph/context/conflict responses retain source evidence and report the exact knowledge-relation pair count, a 1,000-pair output limit, and truncation metadata. Conflicts require manual review; no automatic truth resolution.
+
+Verification evidence, MCP load measurements, and limitations: [initial verification](docs/memory-graph-verification.md), [follow-up verification](docs/memory-followup-verification.md), [real local encoder benchmark](docs/semantic-memory-benchmark.md), [ten-session coding pilot](docs/agent-memory-pilot.md). Synthetic fixtures and the uncontrolled pilot do not establish general effectiveness.
 
 ## 30-second demo
 
@@ -83,7 +124,11 @@ This configures Codex to start AllBrain automatically. Replace `--codex` with th
 | Antigravity | `--antigravity` |
 | Claude Desktop | `--claude-desktop` |
 
-Use `--all` to configure every supported client at once.
+Use `--all` to configure every supported client at once. Clients share
+`~/.allbrain/allbrain.db` by default; pass `--db-path <file>` to put every
+selected client on another shared database. The installer warns when clients
+it is not configuring already use a different database, because separate
+files mean separate memory.
 
 ### Verify it works
 
@@ -91,7 +136,18 @@ Use `--all` to configure every supported client at once.
 uvx allbrain-agent-runtime install --codex --verify
 ```
 
-The `--verify` flag starts the server, saves a test event, reads it back, and confirms shared memory is working.
+The `--verify` flag starts the server with the same launcher written to the
+client config, saves a test event, reads that event back by id, and fails if
+any tool returns `ok: false`. With `--isolate`, each selected client's database
+is checked separately. `allbrain verify --db-path <file> --agent <name>` runs
+the same check against a chosen database. Verification is not read-only: it
+creates a session, a test event tagged `source="verify"`, tool audit events,
+and normal session summaries. Server startup also performs normal stale-session
+reconciliation. Use a temporary project and database for an isolated test.
+
+`allbrain restart --all` preserves the shared database already used by configured
+clients. If those clients disagree, it refuses before stopping any servers;
+pass `--db-path <file>` to choose the database explicitly. No history is merged.
 
 ### Tool profiles
 
@@ -100,11 +156,13 @@ Start with `--tool-profile minimal` (3 tools) and expand when needed:
 | Profile | Tools | Use when |
 |---|---|---|
 | `minimal` | save_event, list_events, resume_project | Getting started |
-| `memory` | minimal + retrieve_memory | Need recall |
-| `collaboration` | memory + task/conflict/resolution tools | Multi-agent handoff |
+| `memory` | minimal + retrieve_memory, get_context_pack, query_knowledge_graph, list_quarantined_memories, promote_memory | Need recall and source-linked relations |
+| `collaboration` | memory + create_task, get_task_graph, orchestrate_project, detect_conflicts, resolve_conflicts | Multi-agent handoff |
 | `reasoning` | memory + decision pipeline tools | Planning and analysis |
+| `coding` | get_context_pack, remember, supersede_memory, manage_memory, retrieve_memory, get_file_history, get_event, list_events, save_event, save_events, query_knowledge_graph, upsert_relation, git_info, create_task, update_task, claim_task, complete_task, handoff_task, get_task_graph, claim_paths, release_paths, list_locks, preview_claimable_tasks, renew_task_lease, fail_task, send_message, read_inbox | Coding work with file history, path locks and task handoff |
+| `research` | reasoning + observe_world, simulate_action, rank_alternatives, explain_decision, estimate_confidence, detect_knowledge_gaps, recommend_policy | Exploration, simulation and policy analysis |
 | `core` | save_event, list_events, retrieve_memory, git_info, create_task, get_task_graph, orchestrate_project, run_decision_pipeline, create_snapshot, resume_project, get_context_pack | Essential workflow + context pack |
-| `full` | 53 tools | Complete surface across all 18 tool modules |
+| `full` | 74 tools | Complete tool surface |
 
 ```shell
 uv run allbrain start --project . --agent my-agent --tool-profile memory
@@ -160,11 +218,64 @@ list_events()
 
 Switch to another client, call `list_events()` again — the same event appears.
 
+## Recalling past work
+
+Start a task with one focused context call:
+
+```text
+get_context_pack(query="csv parser encoding", window_hours=168)
+```
+
+The pack combines project resume, recent sessions, memory hits, and recent
+events. Memory hits are the `retrieve_memory` payload, so `outcome_hints` can
+appear under the pack's `memory` object. Call `retrieve_memory` separately only
+when the pack is not enough; `build_memory` is not a prerequisite because
+retrieval builds the index on demand. Use `list_events` with type, session, or date filters as evidence, not
+as a general history scan.
+
+When a task finishes, record what future work needs:
+
+```text
+save_event(
+    type="task_completed",
+    payload={
+        "task_id": "task_csv",
+        "root_cause": "cp1254 decoding raised UnicodeDecodeError",
+        "solution": "decode utf-8-sig with cp1254 fallback",
+        "verification": "pytest tests/test_csv.py passed",
+        "open_issues": ["Windows-only fallback remains untested"],
+    },
+)
+```
+
+These outcome fields, the latest `task_updated.done` progress note from the
+current attempt, task goals, and session summaries are what `retrieve_memory`
+can find later. `open_issues` is read from the closing outcome event
+(`task_completed`, `task_failed`, or an agent execution outcome), not from
+`task_updated`. If a matching workflow lacks `root_cause`, `solution`, or
+`verification`, the response includes `outcome_hints` with the workflow id and
+missing fields (at most three workflows; `all_projects` hints also carry
+`project`). Recall indexes only the latest summary per session, ranks fuller
+query coverage first, and prefers a workflow over a goal or session when
+coverage is equal. Session file and tool inventories stay in the displayed
+content but do not count toward `match_coverage`; a file-only query can still
+return the session with `match_coverage=0`. `score` remains the cosine
+similarity and is not the sort key, so read the list order rather than sorting
+by `score`.
+
+Recall requires at least one shared normalized word; it does not expand
+synonyms or translate queries. The event limit selects the latest visible
+records, not complete task histories. Increase it when earlier task context
+is missing. Quarantined content is excluded until a valid same-project
+promotion is recorded. Stored session summaries with hidden source events
+are withheld conservatively, including older summaries created before
+source filtering was added.
+
 ## Tool count and supported clients
 
 > **Note:** Glama evaluates the balanced 11-tool `core` profile. The full profile remains available for local development.
 
-- 53 tools in the full MCP profile across 18 server tool implementation modules (`src/allbrain/server/tools/`)
+- 74 tools in the full MCP profile (`src/allbrain/server/tools/`)
 - Default profile (`full`) registers all tools
 - `minimal` profile: 3 tools (`save_event`, `list_events`, `resume_project`)
 - `core` profile: 11 tools (essential workflow + reasoning + context pack)
@@ -181,9 +292,9 @@ Switch to another client, call `list_events()` again — the same event appears.
 * **Event hash-chain (§A2):** Lightweight tamper-evidence via chained payload hashes.
 
 ### Runtime changes
-* Full tool surface: **53 tools** (`promote_event`, `review_quarantined` added)
+* Full tool surface: **74 tools**, including `query_knowledge_graph` and `save_events`
 * `list_events` default limit raised to **1000**
-* CI matrix: **Python 3.12 & 3.13**, coverage gate **85%**
+* CI matrix: **Python 3.12 & 3.13**, coverage gate **84%**
 
 ## What's New in v1.0.0
 
@@ -231,9 +342,9 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 
 ## Status
 
-- 3,110 passed tests, 5 skipped tests (100% green)
-- 53 tools in full profile
+- Latest complete local suite: 3,592 passed, 5 skipped; 81 warnings
+- 74 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)
-- Coverage: 86.54% (enforced threshold 85%)
+- Coverage: 86.54% (enforced threshold 84%)
 - Released under [MIT](LICENSE) · all releases are reproducible from the tagged source

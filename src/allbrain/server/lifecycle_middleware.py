@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
+from contextvars import ContextVar
 from time import perf_counter
 from typing import Any
 
@@ -107,6 +108,9 @@ _TRACE_LABEL_KEYS = ("run_id", "subagent_id", "parent_run_id")
 _TRACE_LABEL_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
 
 
+_trace_labels: ContextVar[dict[str, str] | None] = ContextVar("allbrain_trace_labels", default=None)
+
+
 def _extract_trace_labels(meta: Any) -> dict[str, str]:
     if isinstance(meta, Mapping):
         mapping = meta
@@ -143,7 +147,7 @@ def _rate_limit_response(context: MiddlewareContext[Any], exc: BaseException) ->
         error_code="rate_limited",
     ).model_dump(mode="json")
     if isinstance(context.fastmcp_context, FastMCPContext):
-        return FastMCPToolResult(structured_content=payload)
+        return FastMCPToolResult(structured_content=payload, is_error=True)
     return payload
 
 
@@ -208,13 +212,19 @@ class AllBrainMiddleware(Middleware):
         call_id = str(uuid7())
         started = perf_counter()
         trace_labels = _extract_trace_labels(_call_request_meta(context))
-        audited_start = _maybe_record_start(
-            self.brain,
-            session,
-            call_id=call_id,
-            tool_name=tool_name,
-            tool_args=tool_args,
-        )
+        label_token = _trace_labels.set(trace_labels) if trace_labels else None
+        audited_start = _should_audit_start(tool_name, tool_args)
+        if tool_name in _READ_ONLY_TOOLS and audited_start:
+            # Read-only tools still write their forensic started row when the
+            # arguments trigger prompt-injection detection; write tools never
+            # write a started row (the single combined outcome row suffices).
+            audited_start = _maybe_record_start(
+                self.brain,
+                session,
+                call_id=call_id,
+                tool_name=tool_name,
+                tool_args=tool_args,
+            )
         call_token = tool_call_id.set(call_id)
         try:
             result = await call_next(context)
@@ -230,12 +240,15 @@ class AllBrainMiddleware(Middleware):
                 error_type=type(exc).__name__,
                 error=None if tool_name == "save_events" else str(exc),
                 trace_labels=trace_labels,
+                tool_args=tool_args,
             )
             if _is_rate_limit_error(exc):
                 return _rate_limit_response(context, exc)
             raise
         finally:
             tool_call_id.reset(call_token)
+            if label_token is not None:
+                _trace_labels.reset(label_token)
         ok, error = _result_outcome(result)
         _maybe_record_outcome(
             self.brain,
@@ -248,8 +261,11 @@ class AllBrainMiddleware(Middleware):
             error_type=None if ok else "tool_error",
             error=None if tool_name == "save_events" else error,
             trace_labels=trace_labels,
+            tool_args=tool_args,
         )
         _post_call_maintenance(self.brain, session, tool_name=tool_name)
+        if not ok:
+            _flag_mcp_error(result)
         # Auto-snapshot is owned by write-tool paths (maybe_auto_snapshot after
         # append_event), not middleware — avoids double checks on every call.
         return result
@@ -296,6 +312,7 @@ def _maybe_record_outcome(
     error_type: str | None,
     error: str | None,
     trace_labels: dict[str, str] | None = None,
+    tool_args: dict[str, Any] | None = None,
 ) -> None:
     should_audit = _should_audit_outcome(tool_name, audited_start=audited_start, ok=ok, error=error)
     force_trace = bool(trace_labels) and tool_name in _READ_ONLY_TOOLS and not audited_start
@@ -312,9 +329,39 @@ def _maybe_record_outcome(
             error_type=error_type,
             error=error,
             trace_labels=trace_labels,
+            # Write tools that lost their separate start row keep their args in
+            # the combined row. save_events was never start-audited (its impl
+            # audits transactionally), so its outcome shape stays unchanged.
+            tool_args=tool_args if (audited_start and tool_name not in _READ_ONLY_TOOLS) else None,
         )
     except Exception:
         logger.debug("audit write failed (tool_call_outcome)", exc_info=True)
+
+
+def _record_trace_outcome(
+    context: BrainContext,
+    session: Any,
+    *,
+    call_id: str,
+    tool_name: str,
+    ok: bool,
+    duration_ms: int,
+    trace_labels: dict[str, str],
+) -> None:
+    payload: dict[str, Any] = {
+        "call_id": call_id,
+        "tool_name": tool_name,
+        "ok": bool(ok),
+        "duration_ms": max(0, int(duration_ms)),
+        "trace_labels": dict(trace_labels),
+    }
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=session.id or 0,
+        type=EventType.TOOL_CALL_OUTCOME.value,
+        source="allbrain",
+        payload=payload,
+    )
 
 
 def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str) -> None:
@@ -340,13 +387,18 @@ def _record_outcome(
     error_type: str | None,
     error: str | None,
     trace_labels: dict[str, str] | None = None,
+    tool_args: dict[str, Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "call_id": call_id,
         "tool_name": tool_name,
-        "ok": ok,
-        "duration_ms": max(0, duration_ms),
+        "ok": bool(ok),
+        "duration_ms": max(0, int(duration_ms)),
     }
+    # One combined audit row per call: the write tool's arguments (redacted like
+    # the old started row) live here so nothing from the removed start row is lost.
+    if tool_args is not None:
+        payload["tool_args"] = _sanitize_tool_args(tool_name, tool_args)
     if trace_labels:
         payload["trace_labels"] = dict(trace_labels)
     if error_type:
@@ -368,6 +420,27 @@ def _record_outcome(
         agent_id=context.agent_name,
         branch=context.agent_name,
     )
+
+
+def _sanitize_tool_args(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
+    """Redact tool args for the combined audit row (mirrors the started-audit shape).
+
+    save_event's raw payload body is never written to the audit log; only its
+    keys are, so call correlation via call_id is preserved without leaking
+    user content.
+    """
+    if tool_name == "save_event":
+        audit_args: dict[str, Any] = {k: v for k, v in tool_args.items() if k != "payload"}
+        raw_payload = tool_args.get("payload")
+        if isinstance(raw_payload, dict):
+            audit_args["payload_keys"] = sorted(str(k) for k in raw_payload)
+    else:
+        audit_args = dict(tool_args)
+    injection_hits = scan_prompt_injection(audit_args)
+    sanitized = sanitize_input_value(sanitize_payload(audit_args))
+    if injection_hits:
+        return mark_quarantined(sanitized)
+    return sanitized
 
 
 def _client_info(message: Any) -> tuple[str | None, str | None]:
@@ -398,6 +471,17 @@ def _call_request_meta(context: MiddlewareContext[Any]) -> Any:
         if request_context is not None:
             return request_context.meta
     return None
+
+
+def _flag_mcp_error(result: Any) -> None:
+    """Mark an ``ok=false`` tool result as MCP ``isError`` without touching its content.
+
+    The JSON envelope stays in ``content`` byte-for-byte; only the
+    ``CallToolResult.isError`` flag changes, so clients that check only
+    ``isError`` see the rejection.
+    """
+    if isinstance(result, FastMCPToolResult):
+        result.is_error = True
 
 
 def _result_outcome(result: Any) -> tuple[bool, str | None]:
