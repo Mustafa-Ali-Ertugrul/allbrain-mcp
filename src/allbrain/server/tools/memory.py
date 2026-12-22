@@ -25,6 +25,7 @@ from allbrain.models.schemas import (
     _coerce_bool,
     _coerce_iso_datetime,
 )
+from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.security.quarantine import classify_memory_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
@@ -391,9 +392,9 @@ def _file_history_graph(context: BrainContext) -> dict[str, Any]:
 def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = FileHistoryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    norm_path = _normalize_rel_path(data.path)
-    if not norm_path:
-        raise UserInputError("path must be non-empty")
+    norm_path = validate_relative_project_path(data.path)
+    if _safe_project_file(context.project_path, norm_path) is None:
+        raise UserInputError("path resolves outside project root")
     events = context.repository.list_visible_events(
         project_path=context.project_path,
         file_path=norm_path,

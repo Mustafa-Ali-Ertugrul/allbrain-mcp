@@ -1313,18 +1313,22 @@ def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | N
 
 
 def _candidate_lock_paths(target_file: str, project_path: str | Path) -> list[str]:
+    from allbrain.models.schemas import UserInputError
     from allbrain.storage.collab_repository import _normalize_lock_path
 
     candidates: list[str] = []
-    norm_raw = _normalize_lock_path(target_file)
-    if norm_raw:
-        candidates.append(norm_raw)
     try:
         rel = Path(target_file).resolve().relative_to(Path(project_path).resolve()).as_posix()
         norm_rel = _normalize_lock_path(rel)
-        if norm_rel and norm_rel not in candidates:
+        if norm_rel:
             candidates.append(norm_rel)
-    except (OSError, ValueError):
+    except (OSError, ValueError, UserInputError):
+        pass
+    try:
+        norm_raw = _normalize_lock_path(target_file)
+        if norm_raw and norm_raw not in candidates:
+            candidates.append(norm_raw)
+    except UserInputError:
         pass
     return candidates
 

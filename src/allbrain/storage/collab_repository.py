@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fnmatch
-import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +24,7 @@ from allbrain.models.entities import (
     utc_now,
 )
 from allbrain.models.schemas import EventRead, UserInputError
+from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
@@ -36,7 +36,6 @@ from allbrain.storage.session_repository import SessionRepository
 
 VALID_APPROVAL_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
 VALID_APPROVAL_STATUSES: frozenset[str] = frozenset({"pending", "approved", "rejected"})
-_MULTI_SLASH_RE = re.compile(r"/+")
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -52,13 +51,7 @@ def _iso_or_none(dt: datetime | None) -> str | None:
 
 
 def _normalize_lock_path(path: str) -> str:
-    cleaned = path.strip().replace("\\", "/")
-    cleaned = _MULTI_SLASH_RE.sub("/", cleaned)
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if cleaned not in {"/", "*"}:
-        cleaned = cleaned.rstrip("/")
-    return cleaned
+    return validate_relative_project_path(path)
 
 
 def _strip_glob_suffix(path: str) -> str:
@@ -407,10 +400,10 @@ class CollabRepository:
     ) -> dict[str, Any]:
         if not force and owner_agent is None and not paths and not lock_ids:
             raise UserInputError("provide owner_agent, paths, lock_ids, or force=True")
+        norm_paths = {_normalize_lock_path(str(p)) for p in paths} if paths is not None else None
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return {"released": [], "released_count": 0}
-        norm_paths = {_normalize_lock_path(p) for p in paths if str(p).strip()} if paths is not None else None
         id_set = set(lock_ids) if lock_ids is not None else None
         clean_owner = owner_agent.strip() if owner_agent is not None else None
 
@@ -439,10 +432,10 @@ class CollabRepository:
         *,
         path_prefix: str | None = None,
     ) -> list[dict[str, Any]]:
+        norm_prefix = _normalize_lock_path(path_prefix) if path_prefix else None
         project = self.projects.get_project_by_path(project_path)
         if project is None:
             return []
-        norm_prefix = _normalize_lock_path(path_prefix) if path_prefix else None
         now = utc_now()
         with open_session(self.engine) as db:
             rows = db.exec(
