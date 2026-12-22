@@ -108,7 +108,7 @@ def find_project_root(project_path: str | Path | None) -> Path:
     start = (Path.cwd() if project_path is None else Path(project_path)).expanduser().resolve(strict=False)
     for candidate in (start, *start.parents):
         if (candidate / ".git").exists():
-            return candidate
+            return candidate if path_is_allowed(candidate) else start
     return start
 
 
