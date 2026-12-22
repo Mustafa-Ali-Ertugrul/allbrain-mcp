@@ -1313,22 +1313,29 @@ def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | N
 
 
 def _candidate_lock_paths(target_file: str, project_path: str | Path, base_dir: str | Path | None = None) -> list[str]:
+    from allbrain.models.schemas import UserInputError
     from allbrain.storage.collab_repository import _normalize_lock_path
 
+    if not target_file or not target_file.strip():
+        return []
     candidates: list[str] = []
-    norm_raw = _normalize_lock_path(target_file)
-    if norm_raw:
-        candidates.append(norm_raw)
     try:
-        raw = Path(target_file)
-        base = Path(base_dir) if base_dir is not None else Path.cwd()
+        raw = Path(target_file).expanduser()
+        base = Path(base_dir).expanduser() if base_dir is not None else Path.cwd()
         absolute = raw if raw.is_absolute() else base / raw
         rel = absolute.resolve().relative_to(Path(project_path).resolve()).as_posix()
         norm_rel = _normalize_lock_path(rel)
-        if norm_rel and norm_rel not in candidates:
+        if norm_rel:
             candidates.append(norm_rel)
-    except (OSError, ValueError):
+    except (OSError, ValueError, UserInputError):
         pass
+    if base_dir is None:
+        try:
+            norm_raw = _normalize_lock_path(target_file)
+            if norm_raw and norm_raw not in candidates:
+                candidates.append(norm_raw)
+        except UserInputError:
+            pass
     return candidates
 
 
@@ -1401,6 +1408,7 @@ def _hook_pre_edit(
     project_path: str | Path,
     agent: str,
     target_file: str | None,
+    base_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not target_file:
         return {
@@ -1412,7 +1420,7 @@ def _hook_pre_edit(
             "conflicts": [],
         }, 0
 
-    conflicts = _lock_conflicts(repo, project_path, agent, target_file)
+    conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     if conflicts:
         return {
             "event": "pre-edit",
@@ -2153,8 +2161,12 @@ def hook(
         cwd = payload.get("cwd") if claude else None
         project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
     hook_cwd = project
+    hook_base_dir: Path | None = None
     with suppress(OSError):
-        project = find_project_root(project)
+        resolved_cwd = hook_cwd.expanduser().resolve(strict=False)
+        project = find_project_root(hook_cwd)
+        if resolved_cwd != project:
+            hook_base_dir = hook_cwd
     target_file = _extract_hook_file(file, payload)
     if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
         _run_claude_hook(normalized, project, agent, payload, db_path, database_url, target_file, hook_cwd)
@@ -2169,7 +2181,7 @@ def hook(
         if normalized == "session-start":
             result = _hook_session_start(repo, project_path, agent)
         elif normalized == "pre-edit":
-            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file)
+            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file, hook_base_dir)
         elif normalized == "post-tool":
             result = _hook_post_tool(repo, project_path, agent, target_file, payload)
         else:

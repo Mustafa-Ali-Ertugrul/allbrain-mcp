@@ -399,7 +399,7 @@ def _client_target(
     if name == "gemini":
         return project / ".gemini" / "settings.json", "mcpServers", server, None
     if name == "antigravity":
-        return home_config(".gemini", "antigravity", "mcp_config.json"), "mcpServers", server, None
+        return home_config(".gemini", "config", "mcp_config.json"), "mcpServers", server, None
     if name == "vscode":
         return project / ".vscode" / "mcp.json", "servers", {"type": "stdio", **server}, None
     if name == "cursor":
@@ -812,12 +812,11 @@ def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = T
     if name == "gemini":
         return remove_server(project / ".gemini" / "settings.json", "mcpServers", dry_run, force=force)
     if name == "antigravity":
-        return remove_server(
-            home_config(".gemini", "antigravity", "mcp_config.json"),
-            "mcpServers",
-            dry_run,
-            force=force,
-        )
+        active = home_config(".gemini", "config", "mcp_config.json")
+        legacy = home_config(".gemini", "antigravity", "mcp_config.json")
+        removed_active = remove_server(active, "mcpServers", dry_run, force=force)
+        removed_legacy = remove_server(legacy, "mcpServers", dry_run, force=force) if legacy.exists() else False
+        return bool(removed_active or removed_legacy)
     if name == "vscode":
         return remove_server(project / ".vscode" / "mcp.json", "servers", dry_run, force=force)
     if name == "cursor":

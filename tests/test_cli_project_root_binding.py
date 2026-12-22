@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from allbrain.cli import main as cli_main
@@ -238,3 +239,227 @@ def test_outside_git_repo_keeps_original_path(tmp_path: Path) -> None:
     )
     assert dry.exit_code == 0, dry.output
     assert Path(json.loads(dry.output)["target_project_path"]).resolve() == plain.resolve()
+
+
+def _seed_locks(db_file: Path, project: Path, owner: str, paths: list[str]) -> None:
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        repo.collab.claim_paths(project, paths=paths, owner_agent=owner, task_id="t-lock")
+    finally:
+        repo.close()
+
+
+def _claude_pre_edit(db_file: Path, project_arg: Path, target_file: str, *, sid: str = "s1") -> Any:
+    payload = {
+        "session_id": sid,
+        "cwd": str(project_arg),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": target_file},
+    }
+    return runner.invoke(
+        cli_main.app,
+        ["hook", "pre-edit", "--claude", "--project", str(project_arg), "--db-path", str(db_file)],
+        input=json.dumps(payload),
+    )
+
+
+def _plain_pre_edit(db_file: Path, project_arg: Path, target_file: str, *, agent: str = "claude-code") -> Any:
+    return runner.invoke(
+        cli_main.app,
+        [
+            "hook",
+            "pre-edit",
+            "--project",
+            str(project_arg),
+            "--agent",
+            agent,
+            "--file",
+            target_file,
+            "--db-path",
+            str(db_file),
+        ],
+    )
+
+
+def test_claude_pre_edit_subfolder_absolute_path_denies_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/pkg/app.py"])
+
+    res = _claude_pre_edit(db_file, sub, str(sub / "app.py"))
+
+    assert res.exit_code == 0, res.output
+    assert "lock check failed" not in res.stderr
+    hso = json.loads(res.stdout)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny"
+    assert '"codex"' in hso["permissionDecisionReason"]
+
+
+def test_claude_pre_edit_subfolder_relative_path_denies_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/pkg/app.py"])
+
+    res = _claude_pre_edit(db_file, sub, "app.py")
+
+    assert res.exit_code == 0, res.output
+    assert "lock check failed" not in res.stderr
+    hso = json.loads(res.stdout)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny"
+    assert '"src/pkg/app.py"' in hso["permissionDecisionReason"]
+
+
+def test_claude_pre_edit_subfolder_parent_relative_inside_repo_denies_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/other.py"])
+
+    res = _claude_pre_edit(db_file, sub, "../other.py")
+
+    assert res.exit_code == 0, res.output
+    assert "lock check failed" not in res.stderr
+    hso = json.loads(res.stdout)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny"
+    assert '"src/other.py"' in hso["permissionDecisionReason"]
+
+
+def test_claude_pre_edit_subfolder_outside_repo_allows_without_crash(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["*"])
+
+    for target in (str(tmp_path / "outside.py"), "../../../outside.py", "~/outside.py"):
+        res = _claude_pre_edit(db_file, sub, target)
+        assert res.exit_code == 0, res.output
+        assert "lock check failed" not in res.stderr
+        assert json.loads(res.stdout) == {}
+
+
+def test_claude_pre_edit_subfolder_app_does_not_collide_with_root_app_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["app.py"])
+
+    res_sub = _claude_pre_edit(db_file, sub, "app.py")
+    assert res_sub.exit_code == 0, res_sub.output
+    assert "lock check failed" not in res_sub.stderr
+    assert json.loads(res_sub.stdout) == {}
+
+    res_root = _claude_pre_edit(db_file, sub, "../../app.py")
+    assert res_root.exit_code == 0, res_root.output
+    assert json.loads(res_root.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_plain_pre_edit_subfolder_absolute_path_conflicts_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/pkg/app.py"])
+
+    res = _plain_pre_edit(db_file, sub, str(sub / "app.py"))
+
+    assert res.exit_code == 2, res.output
+    data = json.loads(res.stdout)
+    assert data["conflict"] is True
+    assert data["allowed"] is False
+    assert data["conflicts"][0]["owner_agent"] == "codex"
+
+
+def test_plain_pre_edit_subfolder_relative_path_conflicts_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/pkg/app.py"])
+
+    res = _plain_pre_edit(db_file, sub, "app.py")
+
+    assert res.exit_code == 2, res.output
+    data = json.loads(res.stdout)
+    assert data["conflict"] is True
+    assert data["allowed"] is False
+    assert data["conflicts"][0]["path_pattern"] == "src/pkg/app.py"
+
+
+def test_plain_pre_edit_subfolder_parent_relative_inside_repo_conflicts_root_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/other.py"])
+
+    res = _plain_pre_edit(db_file, sub, "../other.py")
+
+    assert res.exit_code == 2, res.output
+    data = json.loads(res.stdout)
+    assert data["conflict"] is True
+    assert data["allowed"] is False
+    assert data["conflicts"][0]["path_pattern"] == "src/other.py"
+
+
+def test_plain_pre_edit_subfolder_outside_repo_allows_without_crash(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["*"])
+
+    for target in (str(tmp_path / "outside.py"), "../../../outside.py", "~/outside.py"):
+        res = _plain_pre_edit(db_file, sub, target)
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.stdout)
+        assert data["conflict"] is False
+        assert data["allowed"] is True
+        assert data["conflicts"] == []
+
+
+def test_plain_pre_edit_subfolder_app_does_not_collide_with_root_app_lock(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["app.py"])
+
+    res_sub = _plain_pre_edit(db_file, sub, "app.py")
+    assert res_sub.exit_code == 0, res_sub.output
+    data = json.loads(res_sub.stdout)
+    assert data["conflict"] is False
+    assert data["allowed"] is True
+
+    res_root = _plain_pre_edit(db_file, sub, "../../app.py")
+    assert res_root.exit_code == 2, res_root.output
+    assert json.loads(res_root.stdout)["conflict"] is True
+
+
+def test_plain_pre_edit_with_project_at_root_supports_cwd_and_root_relative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _seed_locks(db_file, root, "codex", ["src/pkg/app.py"])
+
+    # cwd-relative from parent of repo
+    monkeypatch.chdir(tmp_path)
+    res_parent = _plain_pre_edit(db_file, root, "repo/src/pkg/app.py")
+    assert res_parent.exit_code == 2, res_parent.output
+    assert json.loads(res_parent.stdout)["conflict"] is True
+
+    # cwd-relative from subfolder while --project points at root
+    monkeypatch.chdir(sub)
+    res_sub_cwd = _plain_pre_edit(db_file, root, "app.py")
+    assert res_sub_cwd.exit_code == 2, res_sub_cwd.output
+    assert json.loads(res_sub_cwd.stdout)["conflict"] is True
+
+    # root-relative from unrelated cwd while --project points at root
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+    res_root_rel = _plain_pre_edit(db_file, root, "src/pkg/app.py")
+    assert res_root_rel.exit_code == 2, res_root_rel.output
+    assert json.loads(res_root_rel.stdout)["conflict"] is True
+
+
+def test_candidate_lock_paths_explicit_base_dir_excludes_raw_candidate(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+
+    assert cli_main._candidate_lock_paths("app.py", root, base_dir=sub) == ["src/pkg/app.py"]
+    assert cli_main._candidate_lock_paths("../other.py", root, base_dir=sub) == ["src/other.py"]
+    assert cli_main._candidate_lock_paths(str(sub / "app.py"), root, base_dir=sub) == ["src/pkg/app.py"]
+    assert cli_main._candidate_lock_paths(str(tmp_path / "outside.py"), root, base_dir=sub) == []
+    assert cli_main._candidate_lock_paths("../../../outside.py", root, base_dir=sub) == []
+    assert cli_main._candidate_lock_paths("~/outside.py", root, base_dir=sub) == []
+    assert cli_main._candidate_lock_paths("src/pkg/app.py", root, base_dir=None) == ["src/pkg/app.py"]

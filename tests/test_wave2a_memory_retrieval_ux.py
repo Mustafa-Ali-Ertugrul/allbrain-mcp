@@ -529,8 +529,9 @@ def test_get_file_history_combines_sources_and_handles_missing_symbol_index(
     outside.write_text("def leak():\n    return 'secret'\n", encoding="utf-8")
     monkeypatch.setattr(memory_tools.importlib, "import_module", real_import_module)
     traversal = get_file_history_impl(context, path="../secret.py", include_symbols=True)
-    assert traversal.ok
-    assert traversal.data["symbols"] is None
+    assert traversal.ok is False
+    assert traversal.error_code == "user_input_error"
+    assert traversal.data is None
 
 
 # ---------------------------------------------------------------------------
