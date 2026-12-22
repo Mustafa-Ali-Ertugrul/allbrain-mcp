@@ -241,9 +241,11 @@ macOS/Linux: ~/.config/opencode/opencode.json
 Antigravity reads its MCP servers from:
 
 ```text
-Windows: %USERPROFILE%\.gemini\antigravity\mcp_config.json
-macOS/Linux: ~/.gemini/antigravity/mcp_config.json
+Windows: %USERPROFILE%\.gemini\config\mcp_config.json
+macOS/Linux: ~/.gemini/config/mcp_config.json
 ```
+
+(Legacy installs used `.gemini/antigravity/mcp_config.json`; `allbrain doctor` checks both as a fallback and `allbrain uninstall` cleans up both.)
 
 On Windows, the installer safely adds the `allbrain` entry while preserving existing MCP servers:
 

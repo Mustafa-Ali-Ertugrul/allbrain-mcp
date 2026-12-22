@@ -24,8 +24,10 @@ Open `opencode.json` (project-local `opencode.json` or global at `~/.config/open
 
 Open the MCP config file:
 
-- **Windows**: `%USERPROFILE%\.gemini\antigravity\mcp_config.json`
-- **macOS/Linux**: `~/.gemini/antigravity/mcp_config.json`
+- **Windows**: `%USERPROFILE%\.gemini\config\mcp_config.json`
+- **macOS/Linux**: `~/.gemini/config/mcp_config.json`
+
+Also check legacy `%USERPROFILE%\.gemini\antigravity\mcp_config.json` (`~/.gemini/antigravity/mcp_config.json`) if present; `allbrain uninstall` cleans up both paths automatically.
 
 Remove the `allbrain` entry from `mcpServers`.
 

@@ -21,6 +21,8 @@ from allbrain.security._prompt_rules import (
 _MASK = "[REDACTED]"
 _DEPTH_LIMIT_MASK = "[REDACTED_DEPTH_LIMIT]"
 _BACKTICK_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_MULTI_SLASH_RE = re.compile(r"/+")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _get_max_input_guard_depth() -> int:
@@ -114,3 +116,27 @@ def sanitize_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
 def _sanitize_payload_fields_impl(payload: dict[str, Any], *, depth: int, max_depth: int | None = None) -> Any:
     resolved_depth = _get_max_input_guard_depth() if max_depth is None else max_depth
     return _sanitize_guard_value(payload, depth=depth, max_depth=resolved_depth)
+
+
+def validate_relative_project_path(path: str) -> str:
+    """Validate and normalize a project-relative path or glob lock pattern (fail-closed)."""
+    from allbrain.models.schemas import UserInputError
+
+    if not isinstance(path, str) or "\x00" in path:
+        raise UserInputError("path must be a valid non-empty relative path without null bytes")
+    stripped = path.strip()
+    if not stripped:
+        raise UserInputError("path must be non-empty")
+    cleaned = stripped.replace("\\", "/")
+    cleaned = _MULTI_SLASH_RE.sub("/", cleaned)
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned not in {"*", "."}:
+        cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        raise UserInputError("path must be non-empty")
+    if cleaned.startswith("/") or _WINDOWS_DRIVE_RE.match(cleaned) or cleaned == "~" or cleaned.startswith("~/"):
+        raise UserInputError("path must be relative to the project root")
+    if ".." in cleaned.split("/"):
+        raise UserInputError("path must not contain '..' traversal segments")
+    return cleaned

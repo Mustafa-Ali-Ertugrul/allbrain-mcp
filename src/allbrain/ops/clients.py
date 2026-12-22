@@ -38,7 +38,10 @@ def client_config_locations(name: str, project: Path) -> list[tuple[Path, str]]:
     if name == "gemini":
         return [(project / ".gemini" / "settings.json", "mcpServers")]
     if name == "antigravity":
-        return [(home_config(".gemini", "antigravity", "mcp_config.json"), "mcpServers")]
+        return [
+            (home_config(".gemini", "config", "mcp_config.json"), "mcpServers"),
+            (home_config(".gemini", "antigravity", "mcp_config.json"), "mcpServers"),
+        ]
     if name == "vscode":
         return [(project / ".vscode" / "mcp.json", "servers")]
     if name == "cursor":
