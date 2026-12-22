@@ -13,7 +13,7 @@ INFRASTRUCTURE_PREFIXES = ("allbrain.server", "allbrain.storage")
 
 def _imports(path: Path) -> tuple[list[tuple[int, str]], ast.Module] | None:
     try:
-        source = path.read_text(encoding="utf-8")
+        source = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         print(f"ERROR: Failed to read {path}: {exc}", file=sys.stderr)
         return None

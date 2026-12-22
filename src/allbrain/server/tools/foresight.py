@@ -181,14 +181,21 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(ok=True, data=plan.model_dump(mode="json"))
 
 
+_EVENT_ENVELOPE_FIELDS = frozenset({"analysis_id", "plan_id", "run_id"})
+
+
+def _plan_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in _EVENT_ENVELOPE_FIELDS}
+
+
 def _lookup_foresight_plan(
     context: BrainContext, plan_id: str, bound_session_id: int, project_path: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    events = context.repository.list_events(project_path=context.project_path, limit=5000)
+    events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
     plan_payload: dict[str, Any] | None = None
     for event in events:
         if event.type == EventType.FORESIGHT_EVALUATED.value and event.payload.get("plan_id") == plan_id:
-            plan_payload = {k: v for k, v in event.payload.items() if k not in ("analysis_id", "plan_id")}
+            plan_payload = _plan_fields(event.payload)
             break
     if plan_payload is None:
         return None, None
@@ -201,7 +208,7 @@ def _lookup_foresight_plan(
                 and ev.payload.get("analysis_id") == analysis_id
                 and ev.payload.get("plan_id") != plan_id
             ):
-                candidates.append({k: v for k, v in ev.payload.items() if k not in ("analysis_id", "plan_id")})
+                candidates.append(_plan_fields(ev.payload))
     return plan_payload, {"analysis_id": analysis_id, "candidates": candidates} if analysis_id else None
 
 
@@ -242,7 +249,7 @@ def estimate_confidence_impl(context: BrainContext, **kwargs: Any) -> ToolResult
 
     selected_plan = FuturePlan.model_validate(plan_payload)
     try:
-        events = context.repository.list_events(project_path=context.project_path, limit=5000)
+        events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
         historical = observed_success_rate(events)
     except Exception:
         historical = 0.7

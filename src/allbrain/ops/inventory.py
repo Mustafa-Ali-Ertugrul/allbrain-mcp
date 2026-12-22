@@ -72,11 +72,20 @@ def verify_inventory_against_server(client: Any) -> dict[str, Any]:
     """
     import asyncio
 
-    async def _collect() -> tuple[set[str], set[str], set[str]]:
-        resources = {str(r.uri) for r in await client.list_resources()}
-        templates = {str(t.uri_template) for t in await client.list_resource_templates()}
-        prompts = {p.name for p in await client.list_prompts()}
+    async def _fetch(c: Any) -> tuple[set[str], set[str], set[str]]:
+        resources = {str(r.uri) for r in await c.list_resources()}
+        templates = {
+            str(getattr(t, "uri_template", None) or getattr(t, "uriTemplate", ""))
+            for t in await c.list_resource_templates()
+        }
+        prompts = {p.name for p in await c.list_prompts()}
         return resources | templates, prompts, set()
+
+    async def _collect() -> tuple[set[str], set[str], set[str]]:
+        if hasattr(client, "__aenter__") and getattr(client, "_client", None) is None:
+            async with client as c:
+                return await _fetch(c)
+        return await _fetch(client)
 
     try:
         live_resources, live_prompts, _ = asyncio.run(_collect())

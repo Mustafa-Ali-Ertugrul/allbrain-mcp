@@ -1,11 +1,15 @@
 """Tests for allbrain.server.tools.git — error branches + register_tools."""
 
 from datetime import UTC, datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from git import Repo
+from git.exc import GitCommandError
 from pydantic import BaseModel, ValidationError
 
+from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.models.schemas import ToolResult, UserInputError
 from allbrain.server.context import BrainContext
 from allbrain.server.tools.git import (
@@ -15,6 +19,7 @@ from allbrain.server.tools.git import (
     get_work_summary_impl,
     register_tools,
 )
+from tests._helpers import make_context
 
 
 def _validation_error():
@@ -164,3 +169,173 @@ class TestRegisterTools:
         assert result["ok"] is True
         assert result["data"]["work_summary"] == {"commit_count": 3}
         mock_fn.assert_called_once_with(mock_context, limit=50, since=None, until=None)
+
+
+def _commit_file(repo: Repo, project_path: Path, name: str, content: str, message: str) -> None:
+    path = project_path / name
+    path.write_text(content, encoding="utf-8")
+    repo.index.add([name])
+    repo.index.commit(message)
+
+
+def _init_repo(project_path: Path) -> Repo:
+    repo = Repo.init(project_path)
+    repo.config_writer().set_value("user", "name", "Tester").set_value("user", "email", "tester@example.com").release()
+    _commit_file(repo, project_path, "tracked.txt", "one\n", "base work")
+    return repo
+
+
+def _stash_untracked_change(
+    repo: Repo,
+    project_path: Path,
+    *,
+    tracked_content: str = "two\n",
+    untracked_content: str = "stash-only\n",
+    message: str = "probe stash",
+) -> None:
+    tracked = project_path / "tracked.txt"
+    tracked.write_text(tracked_content, encoding="utf-8")
+    repo.index.add(["tracked.txt"])
+    (project_path / "untracked.txt").write_text(untracked_content, encoding="utf-8")
+    repo.git.stash("push", "--include-untracked", "-m", message)
+
+
+class TestGetWorkSummaryStashIsolation:
+    def test_stash_commits_are_excluded_from_metrics(self, tmp_path):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        repo = _init_repo(project_path)
+        _stash_untracked_change(repo, project_path)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["commit_count"] == 1
+        assert summary["work_commit_count"] == 1
+        assert summary["merge_commit_count"] == 0
+        assert summary["additions"] == 1
+        assert summary["deletions"] == 0
+        assert summary["files"] == ["tracked.txt"]
+        assert [commit["summary"] for commit in summary["commits"]] == ["base work"]
+        assert summary["stash_commit_count"] == 1
+        assert len(summary["stash_commits"]) == 1
+        assert summary["stash_exclusion_applied"] is True
+        assert summary["stash_exclusion_reason"] is None
+        stash_shas = {commit["sha"] for commit in summary["stash_commits"]}
+        assert {commit["sha"] for commit in summary["commits"]}.isdisjoint(stash_shas)
+        assert repo.active_branch.name in summary["branches"]
+
+    def test_multiple_stashes_report_one_commit_per_stash(self, tmp_path):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        repo = _init_repo(project_path)
+        _stash_untracked_change(repo, project_path)
+        _stash_untracked_change(
+            repo,
+            project_path,
+            tracked_content="three\n",
+            untracked_content="stash-only-2\n",
+            message="probe stash 2",
+        )
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["commit_count"] == 1
+        assert [commit["summary"] for commit in summary["commits"]] == ["base work"]
+        assert summary["stash_commit_count"] == 2
+        assert len(summary["stash_commits"]) == 2
+        stash_shas = {commit["sha"] for commit in summary["stash_commits"]}
+        assert len(stash_shas) == 2
+        assert {commit["sha"] for commit in summary["commits"]}.isdisjoint(stash_shas)
+
+    def test_stash_exclusion_failure_is_reported(self, tmp_path, monkeypatch):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        _init_repo(project_path)
+        _stash_untracked_change(Repo(project_path), project_path)
+        monkeypatch.setattr("allbrain.server.tools.git._work_summary_log", lambda *args, **kwargs: None)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["stash_exclusion_applied"] is False
+        assert summary["stash_exclusion_reason"] == "exclusion_failed"
+        assert summary["stash_commit_count"] == 1
+        stash_shas = {commit["sha"] for commit in summary["stash_commits"]}
+        assert stash_shas
+        assert {commit["sha"] for commit in summary["commits"]} & stash_shas
+        assert summary["commit_count"] > 1
+
+    def test_stash_list_failure_reports_unknown_count(self, tmp_path, monkeypatch):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        repo = _init_repo(project_path)
+        _stash_untracked_change(repo, project_path)
+        original_safe_git = GitBrain._safe_git
+
+        def _failing_safe_git(self, *args):
+            if args[:2] == ("stash", "list"):
+                raise GitCommandError("git stash list", 1)
+            return original_safe_git(self, *args)
+
+        monkeypatch.setattr(GitBrain, "_safe_git", _failing_safe_git)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["stash_exclusion_applied"] is False
+        assert summary["stash_exclusion_reason"] == "stash_list_unavailable"
+        assert summary["stash_commit_count"] is None
+        assert summary["stash_commits"] == []
+        assert summary["commit_count"] > 1
+
+    def test_stash_detail_failure_reports_unknown_count(self, tmp_path, monkeypatch):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        repo = _init_repo(project_path)
+        _stash_untracked_change(repo, project_path)
+        monkeypatch.setattr("allbrain.server.tools.git._stash_commit_details", lambda *args, **kwargs: None)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["stash_exclusion_applied"] is True
+        assert summary["stash_exclusion_reason"] is None
+        assert summary["stash_commit_count"] is None
+        assert summary["stash_commits"] == []
+
+    def test_clean_repo_reports_no_stash_commits(self, tmp_path):
+        context = make_context(tmp_path)
+        project_path = Path(context.project_path)
+        repo = _init_repo(project_path)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["commit_count"] == 1
+        assert summary["stash_commit_count"] == 0
+        assert summary["stash_commits"] == []
+        assert summary["stash_exclusion_applied"] is True
+        assert summary["stash_exclusion_reason"] is None
+        assert summary["branches"] == [repo.active_branch.name]
+
+    def test_non_repo_returns_empty_summary_with_stash_fields(self, tmp_path):
+        context = make_context(tmp_path)
+
+        result = get_work_summary_impl(context, limit=50)
+
+        assert result.ok, result.error
+        summary = result.data
+        assert summary["commit_count"] == 0
+        assert summary["stash_commit_count"] == 0
+        assert summary["stash_commits"] == []
+        assert summary["stash_exclusion_applied"] is True
+        assert summary["stash_exclusion_reason"] is None
+        assert summary["branches"] == []

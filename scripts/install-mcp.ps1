@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param(
     [switch]$All,
     [switch]$Codex,
@@ -14,11 +15,13 @@ param(
     [switch]$Isolate,
     [switch]$Verify,
     [switch]$DryRun,
-    [string]$Project
+    [switch]$Force,
+    [string]$Project,
+    [string]$DbPath
 )
 
-$python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $python) { throw "Python was not found on PATH." }
+$repo = Split-Path -Parent $PSScriptRoot
+$entry = Join-Path $PSScriptRoot 'install_mcp_clients.py'
 
 $clients = @()
 if ($Codex) { $clients += 'codex' }
@@ -33,12 +36,26 @@ if ($Windsurf) { $clients += 'windsurf' }
 if ($Zed) { $clients += 'zed' }
 if ($Kiro) { $clients += 'kiro' }
 
-$argsList = @((Join-Path $PSScriptRoot 'install_mcp_clients.py'))
-if (-not $All -and $clients.Count -gt 0) { $argsList += $clients }
+$argsList = @($entry)
+if ($All) { $argsList += '--all' }
+if ($clients.Count -gt 0) { $argsList += $clients }
 if ($Isolate) { $argsList += '--isolate' }
 if ($Verify) { $argsList += '--verify' }
 if ($DryRun) { $argsList += '--dry-run' }
+if ($Force) { $argsList += '--force' }
+if ($DbPath) { $argsList += @('--db-path', $DbPath) }
 if ($Project) { $argsList += @('--project', $Project) }
 
-& $python @argsList
-exit $LASTEXITCODE
+$uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
+if ($uv) {
+    & $uv run --project $repo python @argsList
+    exit $LASTEXITCODE
+}
+
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if ($python) {
+    & $python @argsList
+    exit $LASTEXITCODE
+}
+
+throw "Neither uv nor python was found on PATH. Install uv: https://docs.astral.sh/uv/"

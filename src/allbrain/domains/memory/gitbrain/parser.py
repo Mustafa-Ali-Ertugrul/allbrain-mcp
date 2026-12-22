@@ -80,31 +80,92 @@ def _normalize_renamed_path(raw_path: str) -> str:
 
 
 class GitBrain:
+    _MAX_DIFF_CHARS: int = 50 * 1024
+    _DIFF_TRUNCATED_MARKER: str = "\n... [diff truncated]"
+
     def __init__(self, project_path: str | Path):
         self.project_path = canonicalize_project_path(project_path)
         self.repo = self._open_repo()
 
+    def close(self) -> None:
+        """Release underlying GitPython repo handles cleanly."""
+        if self.repo is not None:
+            with contextlib.suppress(Exception):
+                self.repo.close()
+
+    def __enter__(self) -> GitBrain:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     # ---- public API -------------------------------------------------------
 
-    def build_git_context(self) -> dict[str, Any]:
-        if self.repo is None:
-            return self._empty_context()
+    def build_git_context(self, include_diff: bool = True, paths: list[str] | None = None) -> dict[str, Any]:
+        """Build the git context dict.
 
-        files = self._changed_files()
-        status = self._sanitized_status()
-        diff = self._sanitized_diff()
-        return {
+        ``include_diff=False`` omits the (up to 50 KB) raw diff string and reports
+        only compact file lists plus ``dirty_count``. ``paths`` restricts status,
+        file lists, and the diff to the given repo-relative pathspecs.
+        """
+        if self.repo is None:
+            empty = {**self._empty_context(), "head": None, "dirty_count": 0}
+            if not include_diff:
+                empty.pop("diff", None)
+                empty["diff_truncated"] = False
+            return empty
+
+        specs = self._pathspecs(paths)
+        files = self._changed_files(specs)
+        status = self._sanitized_status(specs)
+        diff = self._sanitized_diff(specs) if include_diff else ""
+        context: dict[str, Any] = {
             "is_repo": True,
             "branch": self._sanitized_branch(),
+            "head": self._short_head(),
             "status": status,
-            "diff": diff,
             "files": files,
+            "dirty_count": len(files),
             "recent_changes": self.get_recent_changes(),
             "normalized": self._normalize(status=status, diff=diff, files=files),
         }
+        if include_diff:
+            context["diff"] = diff
+        else:
+            context["diff_truncated"] = False
+        return context
 
-    def get_status(self) -> dict[str, Any]:
-        return self.build_git_context()
+    def get_status(self, include_diff: bool = True, paths: list[str] | None = None) -> dict[str, Any]:
+        return self.build_git_context(include_diff=include_diff, paths=paths)
+
+    def get_diff(self, paths: list[str] | None = None) -> dict[str, Any]:
+        """Return the sanitized unstaged working-tree diff, capped at ``_MAX_DIFF_CHARS``."""
+        specs = self._pathspecs(paths)
+        if self.repo is None:
+            return {"is_repo": False, "diff": "", "diff_truncated": False, "files": []}
+        diff = self._sanitized_diff(specs)
+        return {
+            "is_repo": True,
+            "diff": diff,
+            "diff_truncated": diff.endswith(self._DIFF_TRUNCATED_MARKER),
+            "files": self._changed_files(specs),
+        }
+
+    @staticmethod
+    def _pathspecs(paths: list[str] | None) -> list[str]:
+        """Convert caller paths to literal git pathspecs (no glob/magic expansion)."""
+        specs: list[str] = []
+        for raw in paths or []:
+            cleaned = str(raw).strip().replace("\\", "/")
+            if cleaned:
+                specs.append(f":(literal){cleaned}")
+        return specs
+
+    def _short_head(self) -> str | None:
+        try:
+            return self._safe_git("rev-parse", "--short", "--verify", "HEAD").strip() or None
+        except (GitCommandError, TypeError, ValueError):
+            return None
 
     def get_recent_changes(self, limit: int = 10) -> list[dict[str, str]]:
         if self.repo is None:
@@ -277,8 +338,8 @@ class GitBrain:
         if self.repo is None:
             return {"is_repo": False, "head": None, "branch": None, "files": {}}
         try:
-            head = self.repo.head.commit.hexsha
-        except (TypeError, ValueError):
+            head = self._safe_git("rev-parse", "--verify", "HEAD").strip() or None
+        except (GitCommandError, TypeError, ValueError):
             head = None
         fingerprints: dict[str, str] = {}
         for relative in self._changed_files():
@@ -317,7 +378,9 @@ class GitBrain:
         after_head = after.get("head")
         if self.repo is not None and before_head and after_head and before_head != after_head:
             try:
-                committed = self._safe_git("diff", "--name-only", before_head, after_head).splitlines()
+                committed = self._safe_git(
+                    "diff", "--no-ext-diff", "--no-textconv", "--name-only", before_head, after_head
+                ).splitlines()
                 committed_paths = {path.strip().replace("\\", "/") for path in committed if path.strip()}
                 paths.update(committed_paths)
             except GitCommandError:
@@ -335,14 +398,7 @@ class GitBrain:
             new = after_files.get(path)
             if old == new and path not in committed_paths:
                 continue
-            if path in committed_paths and path not in before_files and path not in after_files:
-                kind = "modified"
-            elif path not in before_files:
-                kind = "modified" if path in tracked_paths else "added"
-            elif path not in after_files or new == "missing":
-                kind = "deleted"
-            else:
-                kind = "modified"
+            kind = _classify_path_change(path, before_files, after_files, committed_paths, tracked_paths)
             if old != new or before_head != after_head:
                 changes.append({"path": path, "change_kind": kind})
         return changes
@@ -369,6 +425,8 @@ class GitBrain:
         "filter.lfs.smudge=",
         "-c",
         "filter.lfs.clean=",
+        "-c",
+        "diff.external=",
     ]
 
     # Hard env overrides — strip global/system config and block interactive prompts.
@@ -486,50 +544,57 @@ class GitBrain:
         if self.repo is None:
             return None
         try:
-            return sanitize_text(self.repo.active_branch.name)
-        except TypeError:
+            branch = self._safe_git("symbolic-ref", "--quiet", "--short", "HEAD").strip()
+            return sanitize_text(branch) if branch else None
+        except (GitCommandError, TypeError, ValueError):
             return None
 
-    def _sanitized_status(self) -> str:
+    def _sanitized_status(self, specs: list[str] | None = None) -> str:
         if self.repo is None:
             return ""
         try:
-            raw = self._safe_git("status", "--short")
+            raw = self._safe_git("status", "--short", *(["--", *specs] if specs else []))
             return sanitize_text(raw)
         except GitCommandError:
             return ""
 
-    def _sanitized_diff(self) -> str:
+    def _sanitized_diff(self, specs: list[str] | None = None) -> str:
         if self.repo is None:
             return ""
+        tail = ["--", *specs] if specs else []
         try:
-            raw = self._safe_git("diff")
-            return sanitize_text(raw)
+            raw = self._safe_git("diff", "--no-ext-diff", "--no-textconv", *tail)
+            truncated = len(raw) > self._MAX_DIFF_CHARS
+            if truncated:
+                raw = raw[: self._MAX_DIFF_CHARS]
+            sanitized = sanitize_text(raw)
+            if truncated:
+                return f"{sanitized}{self._DIFF_TRUNCATED_MARKER}"
+            return sanitized
         except GitCommandError:
             return ""
 
-    def _changed_files(self) -> list[str]:
+    def _changed_files(self, specs: list[str] | None = None) -> list[str]:
         if self.repo is None:
             return []
         files: set[str] = set()
-        try:
-            # Use sandboxed _safe_git instead of GitPython high-level methods
-            # (repo.index.diff / repo.untracked_files) to ensure all git calls
-            # go through the config override sandbox.
-            for line in self._safe_git("diff", "--name-only").splitlines():
-                p = line.strip()
-                if p:
-                    files.add(p.replace("\\", "/"))
-            for line in self._safe_git("diff", "--name-only", "HEAD").splitlines():
-                p = line.strip()
-                if p:
-                    files.add(p.replace("\\", "/"))
-            for line in self._safe_git("ls-files", "--others", "--exclude-standard").splitlines():
-                p = line.strip()
-                if p:
-                    files.add(p.replace("\\", "/"))
-        except GitCommandError:
-            pass
+        tail = ("--", *specs) if specs else ()
+        # Run each query in its own try/except so an unborn HEAD (`git diff HEAD`
+        # in a fresh 0-commit repo) does not prevent `git ls-files --others`
+        # from returning untracked files.
+        commands: tuple[tuple[str, ...], ...] = (
+            ("diff", "--no-ext-diff", "--no-textconv", "--name-only", *tail),
+            ("diff", "--no-ext-diff", "--no-textconv", "--name-only", "HEAD", *tail),
+            ("ls-files", "--others", "--exclude-standard", *tail),
+        )
+        for cmd in commands:
+            try:
+                for line in self._safe_git(*cmd).splitlines():
+                    p = line.strip()
+                    if p:
+                        files.add(p.replace("\\", "/"))
+            except GitCommandError:
+                continue
         return sorted(file for file in files if file)
 
     # ---- context normalisation (no git calls) -----------------------------
@@ -537,13 +602,13 @@ class GitBrain:
     def _normalize(self, *, status: str, diff: str, files: list[str]) -> dict[str, Any]:
         lowered = f"{status}\n{diff}".lower()
         intent = "unknown"
-        if "test" in lowered or any("test" in file.lower() for file in files):
-            intent = "test"
-        if "refactor" in lowered:
-            intent = "refactor"
         if "fix" in lowered or "bug" in lowered:
             intent = "fix"
-        if "docs" in lowered or any(file.lower().endswith((".md", ".rst")) for file in files):
+        elif "refactor" in lowered:
+            intent = "refactor"
+        elif "test" in lowered or any("test" in file.lower() for file in files):
+            intent = "test"
+        elif "docs" in lowered or any(file.lower().endswith((".md", ".rst")) for file in files):
             intent = "docs"
 
         risk = "low"
@@ -553,3 +618,21 @@ class GitBrain:
             risk = "medium"
 
         return {"intent": intent, "risk": risk, "files": files}
+
+
+def _classify_path_change(
+    path: str,
+    before_files: dict[str, str],
+    after_files: dict[str, str],
+    committed_paths: set[str],
+    tracked_paths: set[str],
+) -> str:
+    """Classify a single changed path between two fingerprints."""
+    new = after_files.get(path)
+    if path in committed_paths and path not in after_files:
+        return "deleted" if (tracked_paths and path not in tracked_paths) else "modified"
+    if path not in before_files:
+        return "modified" if path in tracked_paths else "added"
+    if path not in after_files or new == "missing":
+        return "deleted"
+    return "modified"

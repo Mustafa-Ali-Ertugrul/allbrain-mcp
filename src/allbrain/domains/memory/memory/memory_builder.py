@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
+from allbrain.domains.memory.memory.memory_domain_items import _file_modification_items
+from allbrain.domains.memory.memory.memory_helpers import build_session_items
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
@@ -14,12 +16,17 @@ class MemoryBuilder:
         items: list[MemoryItem] = []
         events_by_task: dict[str, list[EventRead]] = defaultdict(list)
         for event in canonical_event_sort(events):
+            if event.type in {EventType.TOOL_CALL.value, EventType.TOOL_CALL_OUTCOME.value}:
+                continue
             task_id = event.payload.get("task_id")
             if isinstance(task_id, str) and task_id:
                 events_by_task[task_id].append(event)
 
         for task_id, task_events in sorted(events_by_task.items()):
-            summary = self._task_summary(task_id, task_events)
+            outcome_event = self._outcome_event(task_events)
+            done = self._latest_done(task_events, task_events[-1].session_id)
+            outcome, outcome_fields = self._outcome(outcome_event)
+            summary = self._task_summary(task_id, task_events, done=done, outcome=outcome)
             items.append(
                 semantic.make_item(
                     id=f"workflow:{task_id}",
@@ -29,6 +36,9 @@ class MemoryBuilder:
                         "task_id": task_id,
                         "status": self._status(task_events),
                         "agent": self._last_agent(task_events) or "unknown",
+                        "has_done": "true" if done else "false",
+                        "outcome_fields": ",".join(outcome_fields),
+                        **({"outcome_event_id": outcome_event.id} if outcome_event else {}),
                     },
                     timestamp=task_events[-1].created_at,
                     importance_score=self._importance(task_events),
@@ -66,6 +76,8 @@ class MemoryBuilder:
                 )
         items.extend(self._session_items(events, semantic))
         items.extend(self._goal_items(events, semantic))
+        items.extend(_file_modification_items(events, semantic))
+        items.extend(self._knowledge_items(events, semantic))
         items.extend(self._collaboration_items(events, semantic))
         items.extend(self._organizational_items(events, semantic))
         items.extend(self._governance_items(events, semantic))
@@ -73,34 +85,7 @@ class MemoryBuilder:
         return items
 
     def _session_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
-        items: list[MemoryItem] = []
-        for event in canonical_event_sort(events):
-            if event.type != EventType.SESSION_SUMMARY.value:
-                continue
-            payload = event.payload
-            session_id = str(payload.get("session_id") or event.session_id)
-            goals = "; ".join(str(value) for value in payload.get("goals", []) if value)
-            files = ", ".join(str(value) for value in payload.get("files", []) if value)
-            tools = ", ".join(str(value) for value in payload.get("tools", []) if value)
-            errors = "; ".join(str(value) for value in payload.get("errors", []) if value)
-            status = str(payload.get("status") or "unknown")
-            agent = str(payload.get("agent") or event.agent_id or "unknown")
-            content = (
-                f"session {session_id}: status={status}; agent={agent}; "
-                f"goals={goals or 'none'}; files={files or 'none'}; "
-                f"tools={tools or 'none'}; errors={errors or 'none'}"
-            )
-            items.append(
-                semantic.make_item(
-                    id=f"session:{session_id}",
-                    content=content,
-                    tags={"kind": "session", "session_id": session_id, "status": status, "agent": agent},
-                    timestamp=event.created_at,
-                    importance_score=0.8 if errors else 0.65,
-                    source_event_ids=[event.id],
-                )
-            )
-        return items
+        return build_session_items(events, semantic)
 
     def _goal_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
         items: list[MemoryItem] = []
@@ -122,20 +107,64 @@ class MemoryBuilder:
             )
         return items
 
-    def _task_summary(self, task_id: str, events: list[EventRead]) -> str:
+    def _knowledge_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
+        items: list[MemoryItem] = []
+        for event in canonical_event_sort(events):
+            if event.payload.get("memory_id"):
+                continue
+            built = _build_knowledge_item(event, semantic)
+            if built is not None:
+                items.append(built)
+        return items
+
+    def _task_summary(self, task_id: str, events: list[EventRead], *, done: str | None, outcome: str) -> str:
         goal = next((event.payload.get("goal") for event in events if event.payload.get("goal")), task_id)
         status = self._status(events)
         agents = ", ".join(dict.fromkeys(agent for event in events if (agent := _agent(event))))
-        failure = self._failure_reason(events)
-        return f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
+        outcome_event = self._outcome_event(events)
+        failure = self._failure_reason([outcome_event]) if outcome_event and status == "failed" else None
+        summary = f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
+        if done:
+            summary = f"{summary}; done={done}"
+        return f"{summary}; {outcome}" if outcome else summary
+
+    def _outcome_event(self, events: list[EventRead]) -> EventRead | None:
+        for event in reversed(events):
+            if event.type in _OUTCOME_EVENT_TYPES:
+                return event
+            if event.type in _TASK_STATES:
+                return None
+        return None
+
+    def _latest_done(self, events: list[EventRead], session_id: int | None) -> str | None:
+        """Return the latest done note from the current attempt's session."""
+        for event in reversed(events):
+            if event.type in _ATTEMPT_START_EVENTS:
+                return None
+            if session_id is not None and event.session_id != session_id:
+                continue
+            if event.type == EventType.TASK_UPDATED.value:
+                done = event.payload.get("done")
+                if isinstance(done, str) and done.strip():
+                    return done[:400].strip()
+        return None
+
+    def _outcome(self, event: EventRead | None) -> tuple[str, list[str]]:
+        if event is None:
+            return "", []
+        parts: list[str] = []
+        fields: list[str] = []
+        for key in _OUTCOME_FIELDS:
+            formatted = _format_outcome_value(event.payload.get(key))
+            if formatted is not None:
+                parts.append(f"{key}={formatted}")
+                fields.append(key)
+        return "; ".join(parts), fields
 
     def _status(self, events: list[EventRead]) -> str:
-        if any(event.type == EventType.TASK_COMPLETED.value for event in events):
-            return "success"
-        if any(event.type in {EventType.TASK_FAILED.value, EventType.AGENT_EXECUTION_FAILED.value} for event in events):
-            return "failed"
-        if any(event.type == EventType.TASK_BLOCKED.value for event in events):
-            return "blocked"
+        for event in reversed(events):
+            if event.type in _TASK_STATES:
+                return _TASK_STATES[event.type]
         return "active"
 
     def _importance(self, events: list[EventRead]) -> float:
@@ -368,6 +397,44 @@ class MemoryBuilder:
         return items
 
 
+_TASK_STATES = {
+    EventType.TASK_CREATED.value: "active",
+    EventType.TASK_ASSIGNED.value: "active",
+    EventType.TASK_STARTED.value: "active",
+    EventType.TASK_REQUEUED.value: "active",
+    EventType.AGENT_EXECUTION_STARTED.value: "active",
+    EventType.AGENT_EXECUTION_COMPLETED.value: "active",
+    EventType.TASK_COMPLETED.value: "success",
+    EventType.TASK_FAILED.value: "failed",
+    EventType.AGENT_EXECUTION_FAILED.value: "failed",
+    EventType.TASK_BLOCKED.value: "blocked",
+}
+_OUTCOME_EVENT_TYPES = {
+    EventType.TASK_COMPLETED.value,
+    EventType.TASK_FAILED.value,
+    EventType.AGENT_EXECUTION_COMPLETED.value,
+    EventType.AGENT_EXECUTION_FAILED.value,
+}
+_ATTEMPT_START_EVENTS = {
+    EventType.TASK_CREATED.value,
+    EventType.TASK_ASSIGNED.value,
+    EventType.TASK_STARTED.value,
+    EventType.TASK_REQUEUED.value,
+    EventType.AGENT_EXECUTION_STARTED.value,
+}
+_OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result", "open_issues")
+
+
+def _format_outcome_value(value: object) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+    elif isinstance(value, (list, tuple)):
+        text = " | ".join(item.strip() for item in value if isinstance(item, str) and item.strip())
+    else:
+        return None
+    return text[:400] if text else None
+
+
 def _agent(event: EventRead) -> str | None:
     value = (
         event.payload.get("agent_id")
@@ -376,3 +443,123 @@ def _agent(event: EventRead) -> str | None:
         or event.agent_id
     )
     return value if isinstance(value, str) and value else None
+
+
+def _first_text(payload: dict[str, object], *keys: str) -> str | None:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:400]
+    return None
+
+
+def _build_knowledge_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    etype = event.type
+    if etype == EventType.FINAL_DECISION_RECORDED.value:
+        return _decision_event_item(event, semantic)
+    if etype == EventType.EVIDENCE_RECORDED.value:
+        return _evidence_event_item(event, semantic)
+    if etype == EventType.SEMANTIC_CONCEPT_CREATED.value:
+        return _concept_event_item(event, semantic)
+    if etype == EventType.RECOMMENDATION_REJECTED.value:
+        return _rejected_recommendation_item(event, semantic)
+    if etype == EventType.FAILURE.value and not event.payload.get("task_id"):
+        return _standalone_failure_item(event, semantic)
+    return None
+
+
+def _decision_event_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    if isinstance(event.payload.get("run_id"), str):
+        return None
+    title = _first_text(event.payload, "decision", "title", "action", "summary")
+    reason = _first_text(event.payload, "rationale", "reason", "description")
+    if not title and not reason:
+        return None
+    parts = [f"decision: {title}" if title else "decision"]
+    if reason:
+        parts.append(f"rationale={reason}")
+    return semantic.make_item(
+        id=f"decision:{event.id}",
+        content="; ".join(parts),
+        tags={"kind": "decision", "agent": _agent(event) or "unknown"},
+        timestamp=event.created_at,
+        importance_score=0.85,
+        source_event_ids=[event.id],
+    )
+
+
+def _evidence_event_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    summary = _first_text(event.payload, "summary", "claim", "evidence", "description", "content", "context_key")
+    if not summary:
+        return None
+    source = _first_text(event.payload, "source", "context_key")
+    content = f"evidence: {summary}" + (f"; source={source}" if source and source != summary else "")
+    return semantic.make_item(
+        id=f"evidence:{event.id}",
+        content=content,
+        tags={"kind": "fact", "event_type": EventType.EVIDENCE_RECORDED.value, "agent": _agent(event) or "unknown"},
+        timestamp=event.created_at,
+        importance_score=0.75,
+        source_event_ids=[event.id],
+    )
+
+
+def _concept_event_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    name = _first_text(event.payload, "name", "concept", "title", "concept_id")
+    desc = _first_text(event.payload, "description", "summary", "definition", "content")
+    if not name and not desc:
+        return None
+    parts = [f"concept: {name or 'unnamed'}"]
+    if desc:
+        parts.append(desc)
+    concept_key = _first_text(event.payload, "concept_id") or event.id
+    return semantic.make_item(
+        id=f"concept:{concept_key}",
+        content="; ".join(parts),
+        tags={
+            "kind": "fact",
+            "event_type": EventType.SEMANTIC_CONCEPT_CREATED.value,
+            "agent": _agent(event) or "unknown",
+        },
+        timestamp=event.created_at,
+        importance_score=0.75,
+        source_event_ids=[event.id],
+    )
+
+
+def _rejected_recommendation_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    subject = _first_text(event.payload, "subject", "title", "recommendation", "recommendation_id")
+    reason = _first_text(event.payload, "reason", "rationale", "summary", "description")
+    if not subject and not reason:
+        return None
+    parts = [f"rejected alternative: {subject or 'recommendation'}"]
+    if reason:
+        parts.append(f"reason={reason}")
+    rec_key = _first_text(event.payload, "recommendation_id") or event.id
+    return semantic.make_item(
+        id=f"rejected_alternative:{rec_key}",
+        content="; ".join(parts),
+        tags={"kind": "rejected_alternative", "agent": _agent(event) or "unknown"},
+        timestamp=event.created_at,
+        importance_score=0.8,
+        source_event_ids=[event.id],
+    )
+
+
+def _standalone_failure_item(event: EventRead, semantic: SemanticMemory) -> MemoryItem | None:
+    reason = _first_text(event.payload, "reason", "error", "message", "root_cause", "summary", "description")
+    if not reason:
+        return None
+    root_cause = _first_text(event.payload, "root_cause")
+    agent = _agent(event) or "unknown"
+    content = f"failure pattern agent={agent} reason={reason}"
+    if root_cause and root_cause != reason:
+        content = f"{content}; root_cause={root_cause}"
+    return semantic.make_item(
+        id=f"failure:{event.id}",
+        content=content,
+        tags={"kind": "failure_pattern", "agent": agent, "reason": reason},
+        timestamp=event.created_at,
+        importance_score=0.85,
+        source_event_ids=[event.id],
+    )

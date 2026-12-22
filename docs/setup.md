@@ -57,6 +57,18 @@ uv run allbrain start --project . --agent setup-test
 
 The server waits for MCP messages over stdio. Seeing it remain open is expected. Press `Ctrl+C` after the check.
 
+### Allowed project roots
+
+The server rejects any project path outside `ALLBRAIN_ALLOWED_PROJECT_ROOTS`. When the variable is unset, the only allowed root is your home directory, so a clone or project elsewhere is rejected with `PathTraversalError`. Set it before the first start, separating multiple roots with `;` on Windows and `:` on macOS/Linux:
+
+```powershell
+$env:ALLBRAIN_ALLOWED_PROJECT_ROOTS = "$HOME;C:\work"
+```
+
+```bash
+export ALLBRAIN_ALLOWED_PROJECT_ROOTS="$HOME:/srv/work"
+```
+
 ## Automatic setup
 
 ### Windows

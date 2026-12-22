@@ -79,7 +79,7 @@ def test_open_write_session_commits_on_clean_exit(tmp_path: Path) -> None:
     init_db(engine)
 
     with open_write_session(engine) as db:
-        db.add(Project(canonical_project_path=str(tmp_path), name="test-project"))
+        db.add(Project(canonical_project_path=str(tmp_path), key=str(tmp_path), name="test-project"))
 
     from sqlmodel import select
 
@@ -102,7 +102,7 @@ def test_open_write_session_rolls_back_on_exception(tmp_path: Path) -> None:
 
     with pytest.raises(BodyError):
         with open_write_session(engine) as db:
-            db.add(Project(canonical_project_path="/will-not-survive", name="doomed"))
+            db.add(Project(canonical_project_path="/will-not-survive", key="/will-not-survive", name="doomed"))
             raise BodyError("simulated failure")
 
     from sqlmodel import select

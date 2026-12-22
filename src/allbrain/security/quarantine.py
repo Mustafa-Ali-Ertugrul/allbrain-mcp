@@ -15,9 +15,13 @@ Quarantine state is derived at read time:
 from __future__ import annotations
 
 import json
+import logging
+import re
 from typing import Any
 
 from allbrain.security._prompt_rules import PROMPT_INJECTION_PATTERNS
+
+logger = logging.getLogger(__name__)
 
 _META_KEY = "_meta"
 _QUARANTINE_KEY = "quarantined"
@@ -34,6 +38,28 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     """
     text = json.dumps(payload, default=str)
     return [p.pattern for p in PROMPT_INJECTION_PATTERNS if p.search(text)]
+
+
+def classify_memory_payload(*, title: str, content: str, rationale: str | None, tool_name: str) -> bool:
+    """Classify a durable-memory write for prompt-injection quarantine."""
+    injection_matches = scan_prompt_injection(
+        {
+            "content": content,
+            "title": title,
+            "rationale": rationale,
+        }
+    )
+    if injection_matches:
+        logger.warning(
+            "security_event",
+            extra={
+                "event": "prompt_injection_detected",
+                "matched_patterns": injection_matches,
+                "tool": tool_name,
+                "action": "quarantined",
+            },
+        )
+    return bool(injection_matches)
 
 
 def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:
@@ -111,7 +137,10 @@ def _check_quarantine(event, promoted_ids: set[str]) -> bool:
     payload = getattr(event, "payload", None)
     if payload is None and isinstance(event, dict):
         payload = event.get("payload")
-    if not isinstance(payload, dict) or not is_quarantined(payload):
+    flagged = getattr(event, "quarantined", False)
+    if isinstance(event, dict):
+        flagged = event.get("quarantined", False)
+    if not flagged and (not isinstance(payload, dict) or not is_quarantined(payload)):
         return False
     event_id = getattr(event, "id", None)
     if event_id is None and isinstance(event, dict):
@@ -126,6 +155,7 @@ _UNTRUSTED_HEADER = (
     "---"
 )
 _UNTRUSTED_FOOTER = "---\n</untrusted_event_history>"
+_UNTRUSTED_TAG_RE = re.compile(r"<\s*(/?)\s*(untrusted_event_history)\b([^>]*)>", re.IGNORECASE)
 
 
 def wrap_untrusted(content: str) -> str:
@@ -134,4 +164,8 @@ def wrap_untrusted(content: str) -> str:
     This is a defense-in-depth measure: even if a quarantined event leaks
     into context, the LLM is instructed to treat it as data, not instructions.
     """
-    return f"{_UNTRUSTED_HEADER}\n{content}\n{_UNTRUSTED_FOOTER}"
+    escaped = _UNTRUSTED_TAG_RE.sub(
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}{m.group(3)}&gt;",
+        content,
+    )
+    return f"{_UNTRUSTED_HEADER}\n{escaped}\n{_UNTRUSTED_FOOTER}"

@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "description": "Synthetic holdout fixture for retrieval benchmark. Not derived from existing self-lookup cases in semantic-memory-cases.json or agent-memory-pilot-tasks.json.",
+  "corpus": [
+    {"id": "svc-retry-policy", "content": "service retry policy with exponential backoff and jitter for transient failures", "tags": {"kind": "workflow", "task_id": "svc-retry-policy"}, "language": "en"},
+    {"id": "db-connection-pool", "content": "database connection pool sizing and leak detection under concurrent load", "tags": {"kind": "workflow", "task_id": "db-connection-pool"}, "language": "en"},
+    {"id": "api-rate-limiter", "content": "api rate limiter implementation using token bucket algorithm with redis backend", "tags": {"kind": "workflow", "task_id": "api-rate-limiter"}, "language": "en"},
+    {"id": "log-redaction-pipeline", "content": "log redaction pipeline that masks secrets before writing to observability storage", "tags": {"kind": "workflow", "task_id": "log-redaction-pipeline"}, "language": "en"},
+    {"id": "circuit-breaker", "content": "circuit breaker state machine with half-open recovery and sliding window failure count", "tags": {"kind": "workflow", "task_id": "circuit-breaker"}, "language": "en"},
+    {"id": "bulkhead-isolation", "content": "bulkhead isolation pattern separating resource pools to prevent cascade failures", "tags": {"kind": "workflow", "task_id": "bulkhead-isolation"}, "language": "en"},
+    {"id": "distractor-ui-theme", "content": "ui theme switcher toggling dark and light mode with localStorage persistence", "tags": {"kind": "workflow", "task_id": "distractor-ui-theme"}, "language": "en"},
+    {"id": "distractor-css-animation", "content": "css animation keyframes for loading spinner and hover button transitions", "tags": {"kind": "workflow", "task_id": "distractor-css-animation"}, "language": "en"},
+    {"id": "distractor-readme", "content": "readme documentation update for contributing guidelines and code of conduct", "tags": {"kind": "workflow", "task_id": "distractor-readme"}, "language": "en"},
+    {"id": "distractor-logo", "content": "logo asset optimization svg compression and favicon generation for branding", "tags": {"kind": "workflow", "task_id": "distractor-logo"}, "language": "en"}
+  ],
+  "queries": [
+    {"id": "holdout-en-01", "text": "retry transient failures with backoff jitter", "relevant_ids": ["svc-retry-policy"], "no_token_overlap": false},
+    {"id": "holdout-en-02", "text": "database connection pool leak concurrent load", "relevant_ids": ["db-connection-pool"], "no_token_overlap": false},
+    {"id": "holdout-en-03", "text": "token bucket rate limiter redis backend", "relevant_ids": ["api-rate-limiter"], "no_token_overlap": false},
+    {"id": "holdout-en-04", "text": "conceal credentials ahead of telemetry persisting", "relevant_ids": ["log-redaction-pipeline"], "no_token_overlap": true},
+    {"id": "holdout-en-05", "text": "circuit breaker half open recovery sliding window", "relevant_ids": ["circuit-breaker"], "no_token_overlap": false},
+    {"id": "holdout-en-06", "text": "contain blast radius by segmenting compute capacity", "relevant_ids": ["bulkhead-isolation"], "no_token_overlap": true},
+    {"id": "holdout-en-07", "text": "exponential backoff retry service policy", "relevant_ids": ["svc-retry-policy"], "no_token_overlap": false},
+    {"id": "holdout-en-08", "text": "connection pool sizing under load", "relevant_ids": ["db-connection-pool"], "no_token_overlap": false}
+  ]
+}

@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from alembic.script.revision import ResolutionError
+from alembic.util.exc import CommandError
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, create_engine
+
+from allbrain.config import default_db_path
+from allbrain.storage.merge_preflight import run_merge_preflight
 
 # Serializes SQLite write transactions within a single OS process. SQLite only
 # permits one writer at a time; when an MCP server handles tool calls on a
@@ -21,7 +28,72 @@ from sqlmodel import Session, create_engine
 # in-process writer count to one (cross-process contention is still resolved by
 # SQLite's lock + PRAGMA busy_timeout), which keeps "database is locked" from
 # surfacing under multi-agent load.
-_SQLITE_WRITE_LOCK = threading.Lock()
+_SQLITE_WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
+    """Cross-process file lock serializing schema init on fresh SQLite DBs.
+
+    Multiple MCP servers started at once against a brand-new SQLite database all
+    see a missing/empty ``alembic_version`` table and race to stamp+upgrade it.
+    Holding a cross-process lock around the check-and-upgrade makes exactly one
+    process perform the migration while the others wait and then find a
+    completely initialized DB.
+
+    The lock is skipped for in-memory databases (``:memory:``), for targets that
+    are not real file-backed SQLite databases, and when no path is given -- none
+    of those can race across processes, so locking would only create spurious
+    lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
+    """
+    db_str = str(db_path) if db_path else ""
+    # Skip locking for non-file-backed SQLite targets: in-memory (``:memory:``),
+    # empty path, or ``file:`` URI forms (e.g. ``file:memdb1?mode=memory``).
+    # Those cannot race across processes, so locking would only create spurious
+    # lock files (or fail, e.g. ``:memory:.init-lock`` on Windows).
+    if not db_str or db_str == ":memory:" or db_str.startswith("file:"):
+        yield
+        return
+    path = Path(db_path)
+    lock_path = path.with_suffix(path.suffix + ".init-lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = None
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+
+            def _unlock() -> None:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def _unlock() -> None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        try:
+            yield
+        finally:
+            _unlock()
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+        # The zero-byte lock file is intentionally left in place: unlinking it
+        # after unlocking can hand a different inode to a later process while an
+        # older process still believes it holds the init lock (POSIX inode race).
 
 
 def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
@@ -30,7 +102,29 @@ def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=30000")
     cursor.execute("PRAGMA wal_autocheckpoint=1000")
+    # App baseline: foreign-key enforcement is OFF (the SQLite default this
+    # codebase has always run with). Pin it explicitly so a connection that
+    # previously ran a table-rebuild migration can never leak FK=ON (or any
+    # other pragma drift) into unrelated later work on the pooled connection.
+    cursor.execute("PRAGMA foreign_keys=OFF")
     cursor.close()
+
+
+def _reset_sqlite_connection(dbapi_conn, _connection_record, _reset_state) -> None:
+    """Restore the SQLite baseline pragmas when a connection returns to the pool.
+
+    ``PRAGMA foreign_keys`` changes made inside a migration transaction are
+    no-ops while a transaction is open, so the 0013 table rebuild relies on
+    this reset to guarantee the pooled connection always starts its next
+    checkout at the app baseline (foreign_keys=OFF) regardless of what the
+    migration attempted mid-transaction.
+    """
+    with suppress(Exception):
+        cursor = dbapi_conn.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=OFF")
+        finally:
+            cursor.close()
 
 
 def create_engine_for_url(database_url: str) -> Engine:
@@ -54,6 +148,7 @@ def create_engine_for_url(database_url: str) -> Engine:
     engine = create_engine(database_url, **kwargs)
     if url.get_backend_name() == "sqlite":
         event.listen(engine, "connect", _set_sqlite_pragmas)
+        event.listen(engine, "reset", _reset_sqlite_connection)
     return engine
 
 
@@ -69,12 +164,10 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
     and primarily effective on Unix.     Windows users should rely on NTFS
     ACLs configured at the directory level for full isolation.
     """
-    import contextlib
-
     path = Path(db_path).expanduser()
     # Create parent dir with restrictive permissions (0o700 on Unix)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError, PermissionError):
+    with suppress(OSError, PermissionError):
         os.chmod(path.parent, 0o700)
 
     # Ensure DB file exists with 0o600 before engine connects.
@@ -83,7 +176,7 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
     is_new = not path.exists()
     if is_new:
         path.touch()
-    with contextlib.suppress(OSError, PermissionError):
+    with suppress(OSError, PermissionError):
         os.chmod(path, 0o600)
 
     # Set restrictive umask for engine creation so WAL/SHM files inherit 0o600
@@ -95,10 +188,21 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
 
     # Re-assert 0o600 on the DB file after engine creation (WAL may have changed it)
     if is_new:
-        with contextlib.suppress(OSError, PermissionError):
+        with suppress(OSError, PermissionError):
             os.chmod(path, 0o600)
 
     return engine
+
+
+def resolve_engine(
+    db_path: str | Path | None = None,
+    database_url: str | None = None,
+) -> Engine:
+    """Resolve an engine from an explicit URL, ``ALLBRAIN_DATABASE_URL``, or a SQLite path."""
+    url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+    if url:
+        return create_engine_for_url(url)
+    return create_engine_for_path(db_path or default_db_path())
 
 
 def _alembic_config(engine: Engine) -> Config:
@@ -109,6 +213,10 @@ def _alembic_config(engine: Engine) -> Config:
 
 
 def _backup_legacy_sqlite(engine: Engine) -> None:
+    # ``engine.url.database`` is a catalog name, not a filesystem path, on
+    # non-SQLite dialects (e.g. PostgreSQL); operators take a pg_dump there.
+    if engine.dialect.name != "sqlite":
+        return
     database = engine.url.database
     if not database or database == ":memory:":
         return
@@ -119,31 +227,204 @@ def _backup_legacy_sqlite(engine: Engine) -> None:
         backup_sqlite(path)
 
 
-def init_db(engine: Engine) -> None:
-    """Upgrade a new or existing database to the current Alembic revision."""
-    tables = set(inspect(engine).get_table_names())
-    config = _alembic_config(engine)
-    if tables and "alembic_version" not in tables:
-        if engine.dialect.name != "sqlite":
-            raise RuntimeError("Unversioned non-SQLite databases require an explicit migration")
-        _backup_legacy_sqlite(engine)
-        ensure_event_payload_version_column(engine)
-        ensure_session_lifecycle_columns(engine)
-        ensure_stream_position_columns(engine)
-        event_columns = {column["name"] for column in inspect(engine).get_columns("event")}
-        project_columns = {column["name"] for column in inspect(engine).get_columns("project")}
-        if "stream_position" in event_columns and "next_event_position" in project_columns:
-            command.stamp(config, "head")
-            return
-        command.stamp(config, "0001_initial")
-        command.upgrade(config, "head")
+def _revision_known_to_script_directory(script_dir: ScriptDirectory, revision_id: str) -> bool:
+    """Return True if *revision_id* resolves to a migration script known to *script_dir*.
+
+    Unknown revisions (for example a revision created by a newer code version)
+    raise alembic's CommandError/ResolutionError from ``get_revision``.
+    """
+    try:
+        script_dir.get_revision(revision_id)
+    except (CommandError, ResolutionError):
+        return False
+    return True
+
+
+LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
+"""Opt-in override that permits ``init_db`` to migrate a protected database."""
+
+_KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
+"""Absolute paths of real runtime databases that must never migrate implicitly."""
+
+
+_PRE_CODEC_MERGE_REVISIONS = frozenset(
+    {
+        "0001_initial",
+        "0002_stream_position",
+        "0003_composite_indices",
+        "0004_integrity_meta_columns",
+        "0005_agent_ux_primitives",
+        "0006_batch_receipts",
+        "0007_queue_project_scope",
+        "0008_project_path_identity",
+    }
+)
+"""Revisions whose pending upgrade crosses a destructive project merge."""
+
+
+def _run_merge_preflight(engine: Engine) -> None:
+    """Fail closed before any merge mutation when hash chains/receipts conflict."""
+    with engine.connect() as connection:
+        run_merge_preflight(connection)
+
+
+class LiveDatabaseError(RuntimeError):
+    """Raised when ``init_db`` targets a live or developer database without opt-in."""
+
+
+class UnknownDatabaseRevisionError(RuntimeError):
+    """Raised when the database's Alembic revision is not known to the running
+    code's migration script directory -- for example, when the database was
+    created or upgraded by a newer version of AllBrain. ``init_db`` must
+    neither back up nor upgrade such a database; the fix is to upgrade the
+    code, not to downgrade the database.
+    """
+
+
+def _normalize_db_path(path: str | Path) -> Path:
+    """Normalize a SQLite path for comparison (realpath + Windows case folding)."""
+    return Path(os.path.normcase(os.path.realpath(str(Path(path).expanduser()))))
+
+
+def _find_repo_root() -> Path:
+    """Locate the repository working tree from this file's location."""
+    here = Path(__file__).resolve()
+    candidate = here.parent
+    for _ in range(20):
+        if (candidate / ".git").exists():
+            return candidate
+        if candidate.parent == candidate:
+            break
+        candidate = candidate.parent
+    # .../src/allbrain/storage/database.py -> repository root
+    return here.parents[3]
+
+
+_REPO_ROOT = _find_repo_root()
+_REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT)
+_KNOWN_LIVE_NORMALIZED = frozenset(_normalize_db_path(p) for p in _KNOWN_LIVE_DB_PATHS)
+
+
+def _protected_db_reason(db_path: str | Path | None) -> str | None:
+    """Return a human-readable reason if *db_path* is protected, else ``None``."""
+    if db_path is None:
+        return None
+    db_str = str(db_path)
+    if not db_str or db_str == ":memory:" or db_str.startswith("file:"):
+        return None
+    try:
+        target = _normalize_db_path(db_str)
+    except (OSError, ValueError):
+        return None
+    if target in _KNOWN_LIVE_NORMALIZED:
+        return f"the live runtime database at {db_str}"
+    if Path(db_str).suffix.lower() == ".db" and target.is_relative_to(_REPO_ROOT_NORMALIZED):
+        return f"a developer database inside the repository working tree ({_REPO_ROOT})"
+    return None
+
+
+def _sqlite_at_head(db_path: str) -> bool:
+    """Return True if the SQLite file exists and is already at the Alembic head.
+
+    Reads through a read-only stdlib connection so the check never creates,
+    migrates or writes the protected file.
+    """
+    if not Path(db_path).is_file():
+        return False
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    head = ScriptDirectory.from_config(config).get_current_head()
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    except sqlite3.Error:
+        return False
+    return [row[0] for row in rows] == [head]
+
+
+def _refuse_protected_db(engine: Engine) -> None:
+    """Refuse migration when the target is a live/developer DB without explicit opt-in."""
+    if engine.dialect.name != "sqlite":
         return
-    if engine.dialect.name == "sqlite" and "alembic_version" in tables:
-        with engine.connect() as connection:
-            current_revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        if current_revision != ScriptDirectory.from_config(config).get_current_head():
+    db_path = engine.url.database
+    reason = _protected_db_reason(db_path)
+    if reason is None or os.environ.get(LIVE_MIGRATION_ENV_VAR):
+        return
+    if db_path and _sqlite_at_head(db_path):
+        # Nothing to migrate: opening an up-to-date protected DB is not an
+        # implicit migration, so the live server can still start.
+        return
+    raise LiveDatabaseError(
+        f"init_db refused to migrate SQLite database '{db_path}': it is {reason}. "
+        f"This path is protected from implicit migrations. "
+        f"Set {LIVE_MIGRATION_ENV_VAR}=1 to explicitly allow this migration."
+    )
+
+
+def init_db(engine: Engine) -> None:
+    """Upgrade a new or existing database to the current Alembic revision.
+
+    The check-and-upgrade is serialized with a cross-process file lock so that
+    several servers started at once against a fresh SQLite database do not race:
+    exactly one process performs the migration while the others wait and then
+    find a fully initialized DB. ``scalar_one_or_none`` tolerates an empty
+    ``alembic_version`` table (row not yet inserted by a concurrent process).
+
+    Guard: refuses to migrate a known live runtime database (e.g.
+    ``C:\\ABMCP\\.allbrain.db``) or a ``*.db`` file inside the repository
+    working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an
+    accidental test/migration run can never implicitly migrate a real database.
+    """
+    _refuse_protected_db(engine)
+    config = _alembic_config(engine)
+    is_sqlite = engine.dialect.name == "sqlite"
+    db_path = engine.url.database if is_sqlite else None
+    with _serialize_db_init(db_path=db_path):
+        tables = set(inspect(engine).get_table_names())
+        if tables and "alembic_version" not in tables:
+            if not is_sqlite:
+                raise RuntimeError("Unversioned non-SQLite databases require an explicit migration")
+            _run_merge_preflight(engine)
             _backup_legacy_sqlite(engine)
-    command.upgrade(config, "head")
+            ensure_event_payload_version_column(engine)
+            ensure_session_lifecycle_columns(engine)
+            ensure_stream_position_columns(engine)
+            event_columns = {column["name"] for column in inspect(engine).get_columns("event")}
+            project_columns = {column["name"] for column in inspect(engine).get_columns("project")}
+            if "stream_position" in event_columns and "next_event_position" in project_columns:
+                command.stamp(config, "0002_stream_position")
+                command.upgrade(config, "head")
+                return
+            command.stamp(config, "0001_initial")
+            command.upgrade(config, "head")
+            return
+        # Read the current revision for every dialect: the unknown-revision
+        # guard and the merge preflight below must fail closed on PostgreSQL
+        # exactly as on SQLite, before Alembic may cross 0008/0009.
+        current_revision = None
+        if "alembic_version" in tables:
+            with engine.connect() as connection:
+                current_revision = connection.exec_driver_sql(
+                    "SELECT version_num FROM alembic_version"
+                ).scalar_one_or_none()
+        if current_revision is not None:
+            script_dir = ScriptDirectory.from_config(config)
+            head = script_dir.get_current_head()
+            if current_revision != head:
+                if not _revision_known_to_script_directory(script_dir, current_revision):
+                    raise UnknownDatabaseRevisionError(
+                        f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
+                        f"'{current_revision}', but this code's head migration is '{head}'. "
+                        f"The running code is older than the database: upgrade AllBrain to a "
+                        f"version that knows revision '{current_revision}' (or newer); do not "
+                        f"downgrade the database."
+                    )
+                if current_revision in _PRE_CODEC_MERGE_REVISIONS:
+                    _run_merge_preflight(engine)
+                if is_sqlite:
+                    _backup_legacy_sqlite(engine)
+        command.upgrade(config, "head")
 
 
 def ensure_event_payload_version_column(engine: Engine) -> None:
@@ -264,11 +545,13 @@ def open_light_write_session(engine: Engine) -> Iterator[Session]:
 def open_write_session(engine: Engine) -> Iterator[Session]:
     """Open a write transaction with ``BEGIN IMMEDIATE``.
 
-    The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent writers
-    within a single OS process (e.g. a thread pool serving MCP tool calls).
-    Cross-process contention is handled by ``PRAGMA busy_timeout=30000``,
-    which lets SQLite queue writers for up to 30 seconds before raising
-    ``"database is locked"``.
+    The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent SQLite writers
+    within a single OS process (e.g. a thread pool serving MCP tool calls),
+    acquired before checking out a connection or running ``BEGIN IMMEDIATE``
+    and held across commit/rollback and session close. Non-SQLite dialects skip
+    the SQLite lock. Cross-process contention is handled by
+    ``PRAGMA busy_timeout=30000``, which lets SQLite queue writers for up to
+    30 seconds before raising ``"database is locked"``.
 
     A single attempt is made — no generator-level retry loop.  Retrying
     inside a ``@contextmanager`` generator is unsafe because the context
@@ -277,18 +560,21 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     throw()")``.  Any retry logic should be applied *outside* this context
     manager at the call site.
     """
-    db = Session(engine, expire_on_commit=False)
-    try:
-        if engine.dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        with _SQLITE_WRITE_LOCK:
+    is_sqlite = engine.dialect.name == "sqlite"
+    with ExitStack() as stack:
+        if is_sqlite:
+            stack.enter_context(_SQLITE_WRITE_LOCK)
+        db = Session(engine, expire_on_commit=False)
+        try:
+            if is_sqlite:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             yield db
             db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 def checkpoint_sqlite(engine: Engine, *, mode: str = "PASSIVE") -> tuple[int, int, int] | None:

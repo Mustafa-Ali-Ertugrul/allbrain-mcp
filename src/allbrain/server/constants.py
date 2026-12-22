@@ -9,7 +9,17 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 """Interval for session heartbeat checks."""
 
 STALE_AFTER_SECONDS = 600
-"""Session marked as stale if no heartbeat for this duration."""
+"""Session marked as stale if no heartbeat for this duration.
+
+600 s is 20 heartbeat intervals: long enough to ride out GC pauses, host
+sleep and slow disks, short enough that a hard-killed MCP server row is closed
+on the next server start in its project.
+"""
+
+CLAUDE_HOOK_STALE_AFTER_SECONDS = 1800
+"""Claude hook rows are heartbeated by every Claude hook call (Stop, PreToolUse,
+PostToolUse, SessionStart). A row with no hook call for this long belongs to a
+dead or idle-for-good session; 30 min leaves room for one long tool call."""
 
 SESSION_CLEANUP_INTERVAL_SECONDS = int(os.environ.get("ALLBRAIN_SESSION_CLEANUP_INTERVAL_SECONDS", "1800"))
 """How often the background cleanup loop runs (default 30 minutes).
@@ -20,12 +30,30 @@ EMPTY_SESSION_TTL_HOURS = int(os.environ.get("ALLBRAIN_EMPTY_SESSION_TTL_HOURS",
 Empty sessions carry no semantic data — a shorter TTL reduces table bloat
 without history loss.  Set to ``24``+ for audit-heavy deployments."""
 
+STALE_SESSION_CLOSE_TTL_SECONDS = int(os.environ.get("ALLBRAIN_STALE_SESSION_CLOSE_TTL_SECONDS", "604800"))
+"""Long-stale sessions (status=stale beyond this TTL) are transitioned to closed
+by the proactive reaper (default 7 days)."""
+
 # Queue management
 DEFAULT_LEASE_TTL_SECONDS = 120
 """Default time-to-live for queue item leases."""
 
 LEASE_RECOVER_BATCH_SIZE = 100
 """Number of expired leases to recover in a single batch."""
+
+LEASE_EXPIRY_GRACE_SECONDS = int(os.environ.get("ALLBRAIN_LEASE_EXPIRY_GRACE_SECONDS", "60"))
+"""Grace buffer before the reaper reclaims an expired lease/lock.
+
+A lease past its TTL is reclaimed only after this buffer has elapsed, so clock
+skew or a still-live worker does not lose its lease (and its item) mid-write.
+"""
+
+WORKER_LIVENESS_SECONDS = int(os.environ.get("ALLBRAIN_WORKER_LIVENESS_SECONDS", "300"))
+"""A worker with a heartbeat record newer than this is considered live.
+
+Leases of live workers are fenced from reclamation even after expiry; the
+heartbeat must go stale before the reaper reclaims the lease.
+"""
 
 # Snapshot trigger
 DEFAULT_AUTO_SNAPSHOT_THRESHOLD = 50

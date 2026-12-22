@@ -8,7 +8,7 @@ from allbrain.domains.memory.gitbrain.parser import GitBrain
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
-from allbrain.server.constants import STALE_AFTER_SECONDS
+from allbrain.server.constants import CLAUDE_HOOK_STALE_AFTER_SECONDS, STALE_AFTER_SECONDS
 from allbrain.server.context import BrainContext
 
 logger = logging.getLogger(__name__)
@@ -24,6 +24,8 @@ def ensure_session_started(context: BrainContext) -> Session:
     if need_init:
         try:
             git_baseline = GitBrain(context.project_path).build_fingerprint()
+            real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
+            effective_branch = str(real_branch) if real_branch else None
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session.id or 0,
@@ -38,7 +40,7 @@ def ensure_session_started(context: BrainContext) -> Session:
                     "git": git_baseline,
                 },
                 agent_id=context.agent_name,
-                branch=context.agent_name,
+                branch=effective_branch,
             )
             with context._session_lock:
                 context.git_baseline = git_baseline
@@ -85,7 +87,10 @@ def finalize_active_session(
                 reason=reason,
                 git=final_fingerprint,
                 ended_at=ended_at,
+                promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
             )
+            summary_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
+            effective_summary_branch = str(summary_branch) if summary_branch else None
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session.id,
@@ -93,7 +98,7 @@ def finalize_active_session(
                 source="allbrain",
                 payload=summary,
                 agent_id=context.agent_name,
-                branch=context.agent_name,
+                branch=effective_summary_branch,
                 importance=3,
             )
         closed = context.repository.close_session(session.id, status=status, reason=reason, ended_at=ended_at)
@@ -108,9 +113,19 @@ def finalize_active_session(
         return closed
 
 
-def reconcile_stale_sessions(context: BrainContext, *, stale_after_seconds: int = STALE_AFTER_SECONDS) -> list[Session]:
-    cutoff = utc_now() - timedelta(seconds=stale_after_seconds)
-    reconciled = context.repository.reconcile_stale_sessions(project_path=context.project_path, stale_before=cutoff)
+def reconcile_stale_sessions(
+    context: BrainContext,
+    *,
+    stale_after_seconds: int = STALE_AFTER_SECONDS,
+    hook_stale_after_seconds: int = CLAUDE_HOOK_STALE_AFTER_SECONDS,
+) -> list[Session]:
+    """Close expired active sessions of this context's project only (never other projects)."""
+    now = utc_now()
+    reconciled = context.repository.reconcile_stale_sessions(
+        project_path=context.project_path,
+        stale_before=now - timedelta(seconds=stale_after_seconds),
+        hook_stale_before=now - timedelta(seconds=hook_stale_after_seconds),
+    )
     for session in reconciled:
         if session.status != "stale" or session.id is None:
             continue
@@ -124,6 +139,9 @@ def reconcile_stale_sessions(context: BrainContext, *, stale_after_seconds: int 
             reason="heartbeat_expired",
             git={},
             ended_at=session.ended_at,
+            promoted_ids=context.repository.get_promoted_event_ids(
+                project_path=_project_path_for_session(context, session)
+            ),
         )
         project_path = _project_path_for_session(context, session)
         context.repository.append_event(
@@ -172,7 +190,8 @@ def record_git_changes(
 
     # Lock again for state mutation: write events + update baseline.
     with context._session_lock:
-        branch = final_fingerprint.get("branch") or context.agent_name
+        real_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
+        branch = str(real_branch) if real_branch else None
         fingerprints = dict(final_fingerprint.get("files") or {})
         for change in changes:
             path = change["path"]
@@ -198,7 +217,7 @@ def record_git_changes(
                 },
                 file_path=path,
                 agent_id=context.agent_name,
-                branch=str(branch),
+                branch=branch,
             )
             recorded.add(key)
         context.git_baseline = final_fingerprint

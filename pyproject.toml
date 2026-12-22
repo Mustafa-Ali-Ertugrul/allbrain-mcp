@@ -33,6 +33,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+semantic = [
+    "sentence-transformers>=5.1.1,<6.0",
+]
 postgres = [
     "psycopg[binary]>=3.2.0,<4.0",
 ]
@@ -113,6 +116,8 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM"]
 "__init__.py" = ["F401"]
 
 [tool.pyright]
+venvPath = "."
+venv = ".venv"
 include = [
     "src/allbrain/models",
     "src/allbrain/security",

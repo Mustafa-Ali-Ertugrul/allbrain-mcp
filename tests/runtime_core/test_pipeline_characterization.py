@@ -96,8 +96,10 @@ def test_happy_path_event_order_and_result_contract(tmp_path) -> None:
         "meta_reasoning",
         "uncertainty",
         "information_seeking",
+        "stages_skipped",
         "events",
     }
+    assert result["stages_skipped"] == []
     _assert_causal_references_precede(stored)
 
 

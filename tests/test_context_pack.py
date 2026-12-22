@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from sqlmodel import Session
+
+from allbrain.models.entities import Event
 from allbrain.models.schemas import ContextPackInput
 from allbrain.server.tools.context_pack import get_context_pack_impl
 from allbrain.server.tools.events import save_event_impl
@@ -39,8 +43,43 @@ def test_context_pack_happy_path(tmp_path: Path) -> None:
     assert "sessions" in pack
     assert "memory" in pack
     assert "recent_events" in pack
+    assert any(event["type"] == "file_modified" for event in pack["recent_events"])
     assert pack["sources"]["resume_ok"] is True
     assert pack["sources"]["memory_ok"] is True
+
+
+def test_context_pack_recent_events_are_newest_first(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    ids: list[str] = []
+    base = datetime.now(UTC) - timedelta(days=1)
+    for n in range(4):
+        result = save_event_impl(
+            context,
+            type="file_modified",
+            payload={"n": n},
+            file_path="src/service.py",
+        )
+        assert result.ok, result.error
+        ids.append(result.data["id"])
+    with Session(context.repository.engine) as db:
+        for n, event_id in enumerate(ids):
+            event = db.get(Event, event_id)
+            assert event is not None
+            event.created_at = base + timedelta(minutes=n)
+        db.commit()
+
+    result = get_context_pack_impl(
+        context,
+        include_git=False,
+        window_hours=24,
+        event_limit=2,
+    )
+    assert result.ok, result.error
+    pack = result.data
+    assert [e["id"] for e in pack["recent_events"]] == [ids[-1], ids[-2]]
+    assert len(pack["file_history"]) == 1
+    assert pack["file_history"][0]["latest_event_id"] == max(ids)
+    assert [e["id"] for e in pack["file_history"][0]["events"][:2]] == [ids[-1], ids[-2]]
 
 
 def test_context_pack_uses_explicit_query(tmp_path: Path) -> None:

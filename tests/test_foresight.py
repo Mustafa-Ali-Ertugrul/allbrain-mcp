@@ -22,7 +22,9 @@ from allbrain.domains.reasoning.foresight import (
 )
 from allbrain.events import EventType
 from allbrain.server.tools.foresight import (
+    estimate_confidence_impl,
     evaluate_plan_impl,
+    explain_decision_impl,
     generate_future_plans_impl,
 )
 from allbrain.server.tools.orchestrator import run_decision_pipeline_impl
@@ -176,6 +178,34 @@ def test_pipeline_foresight_output(tmp_path) -> None:
     assert result.data["foresight"]["template_version"] == FORESIGHT_TEMPLATE_VERSION
     assert result.data["foresight"]["plan_spread"] >= 0.0
     assert len(result.data["foresight"]["best_plan"]["step_states"]) >= 2
+
+
+def test_mcp_meta_reasoning_accepts_pipeline_plan_payloads(tmp_path) -> None:
+    context = make_context(tmp_path)
+
+    result = run_decision_pipeline_impl(
+        context,
+        objective=_objective(kind="deploy", expected_value=100, estimated_cost=10, confidence=0.9),
+        execute_mode="event_only",
+        enable_foresight=True,
+    )
+    assert result.ok
+
+    evaluated = [event for event in events(context) if event.type == EventType.FORESIGHT_EVALUATED.value]
+    selected = next(event for event in evaluated if event.payload.get("plan_id") == "plan_0")
+    analysis_id = selected.payload["analysis_id"]
+    assert any(
+        event.payload.get("analysis_id") == analysis_id and event.payload.get("plan_id") == "plan_1"
+        for event in evaluated
+    )
+
+    explained = explain_decision_impl(context, plan_id="plan_0")
+    assert explained.ok
+    assert explained.data["selected_option"]
+
+    estimated = estimate_confidence_impl(context, plan_id="plan_0")
+    assert estimated.ok
+    assert "confidence" in estimated.data
 
 
 def test_learning_receives_strategy_metrics(tmp_path) -> None:

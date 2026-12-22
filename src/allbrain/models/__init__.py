@@ -1,3 +1,4 @@
+from allbrain.models.batch_receipt import BatchReceiptRecord
 from allbrain.models.entities import Event, Project, Session, SnapshotRecord
 from allbrain.models.schemas import (
     ConflictInput,
@@ -14,6 +15,7 @@ from allbrain.models.schemas import (
 )
 
 __all__ = [
+    "BatchReceiptRecord",
     "Event",
     "CreateSnapshotInput",
     "ConflictInput",

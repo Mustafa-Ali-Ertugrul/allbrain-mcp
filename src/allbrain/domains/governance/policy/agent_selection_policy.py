@@ -15,7 +15,7 @@ class AgentSelectionPolicy:
         memory: MemoryRetriever,
     ) -> dict[str, Any]:
         query = " ".join(str(task.get(key, "")) for key in ["goal", "kind", "domain"])
-        similar = memory.retrieve_similar_workflows(query, top_k=3)
+        similar = memory.retrieve_workflow_experience(query, top_k=3)
         failure_patterns = memory.retrieve_failure_patterns(query, top_k=3)
         agents = sorted(set(metrics) | set(advanced_metrics.get("agents", {})))
         scored = [
@@ -52,7 +52,10 @@ class AgentSelectionPolicy:
         confidence = float(perf.get("confidence", 0.0) or 0.0)
         latency_score = max(0.0, min(1.0, 1 - float(adv.get("p95_latency_ms", 0) or 0) / 10_000))
         cost_score = max(0.0, min(1.0, 1 - float(adv.get("cost_per_success", 0.0) or 0.0)))
-        memory_bonus = 0.1 if any(item.get("tags", {}).get("agent") == agent_id for item in similar) else 0.0
+        has_experience = any(
+            isinstance(tags := item.get("tags"), dict) and tags.get("agent") == agent_id for item in similar
+        )
+        memory_bonus = 0.1 if has_experience else 0.0
         score = round(
             success_rate * 0.4 + confidence * 0.2 + latency_score * 0.15 + cost_score * 0.15 + memory_bonus, 6
         )
