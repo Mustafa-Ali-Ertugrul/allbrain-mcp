@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlmodel import Session as DbSession
 
 from allbrain.domains.analysis.graph import GraphQueryEngine, WorkflowGraphBuilder
 from allbrain.domains.memory.metrics import AdvancedMetrics, AgentRanking
-from allbrain.domains.memory.observability import SpanExporter, Tracer
+from allbrain.domains.memory.observability import DashboardDataBuilder, ObservabilityBuilder, SpanExporter, Tracer
 from allbrain.domains.memory.replay import EventReplayEngine, FailureAnalyzer
 from allbrain.events import EventType
 from allbrain.models.schemas import UserInputError
@@ -226,3 +228,64 @@ def test_get_system_metrics_rejects_zero_float_limit(tmp_path: Path) -> None:
     result = get_system_metrics_impl(context, limit=0.0)
     assert result.ok is False
     assert result.error_code == "user_input_error"
+
+
+def test_dashboard_metrics_separate_execution_latency_from_multiday_workflow_duration(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    created = save_event_impl(
+        context,
+        type=EventType.TASK_CREATED.value,
+        payload={"task_id": "wf_30d", "workflow_id": "wf_30d", "goal": "Long workflow"},
+    )
+    assert created.ok
+    created_id = created.data["id"]
+
+    with DbSession(context.repository.engine) as db:
+        from allbrain.models.entities import Event
+
+        row = db.get(Event, created_id)
+        assert row is not None
+        row.created_at = datetime.now(UTC) - timedelta(days=30)
+        db.add(row)
+        db.commit()
+
+    assert save_event_impl(
+        context,
+        type=EventType.AGENT_EXECUTION_COMPLETED.value,
+        payload={
+            "task_id": "wf_30d",
+            "workflow_id": "wf_30d",
+            "node_id": "n1",
+            "agent_id": "builder",
+            "duration_ms": 250,
+        },
+        agent_id="builder",
+    ).ok
+
+    all_events = events(context)
+    dashboard = DashboardDataBuilder().build(all_events)
+    obs = ObservabilityBuilder().build(all_events)["dashboard_metrics"]
+
+    thirty_days_ms = 30 * 86_400_000
+    for metrics in (dashboard, obs):
+        assert metrics["latency_p95_ms"] == 250
+        assert metrics["latency_p99_ms"] == 250
+        assert metrics["workflow_duration_p95_ms"] >= thirty_days_ms
+        assert metrics["workflow_duration_p99_ms"] >= thirty_days_ms
+
+
+def test_dashboard_metrics_zero_execution_latency_without_agent_execution_spans(tmp_path: Path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10_000)
+    assert save_event_impl(
+        context,
+        type=EventType.TASK_CREATED.value,
+        payload={"task_id": "wf_only", "workflow_id": "wf_only", "goal": "No execution yet"},
+    ).ok
+
+    all_events = events(context)
+    dashboard = DashboardDataBuilder().build(all_events)
+    obs = ObservabilityBuilder().build(all_events)["dashboard_metrics"]
+
+    for metrics in (dashboard, obs):
+        assert metrics["latency_p95_ms"] == 0
+        assert metrics["latency_p99_ms"] == 0
