@@ -189,7 +189,7 @@ def _save_demo_event(project: Path = Path("."), db_path: Path | None = None) -> 
     init_db(engine)
     repo = BrainRepository(engine)
     try:
-        project_path = project.expanduser().resolve()
+        project_path = find_project_root(project).resolve()
         session = repo.create_session(project_path, "cli-onboard")
         task_type = Prompt.ask("Event type", default="task_started")
         task_desc = Prompt.ask("Description", default="Set up AllBrain MCP")
@@ -272,7 +272,7 @@ def onboard(
     console.print("[bold]Step 3/4 - Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        _verify(package_repo_root(), project.resolve(), db_path=(db_path or None))
+        _verify(package_repo_root(), find_project_root(project), db_path=(db_path or None))
     console.print("[green][OK] Verification passed[/green]\n")
 
     # Step 4: first event
@@ -862,6 +862,7 @@ def doctor(
     if clients:
         _doctor_clients(project=project, json_output=json_output, db_path=db_path)
         return
+    project = find_project_root(project)
     if inventory or verify:
         _doctor_inventory(project=project, verify=verify, json_output=json_output)
         return
@@ -1312,23 +1313,36 @@ def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | N
     return None
 
 
+def _relative_lock_candidate(absolute: Path, project_root: Path, *, resolve: bool) -> str | None:
+    try:
+        if resolve:
+            rel = absolute.resolve().relative_to(project_root.resolve())
+        else:
+            lex_abs = Path(os.path.abspath(str(absolute)))
+            lex_root = Path(os.path.abspath(str(project_root)))
+            rel = lex_abs.relative_to(lex_root)
+        return rel.as_posix()
+    except (OSError, ValueError):
+        return None
+
+
 def _candidate_lock_paths(target_file: str, project_path: str | Path, base_dir: str | Path | None = None) -> list[str]:
     from allbrain.storage.collab_repository import _normalize_lock_path
 
+    base = Path(base_dir) if base_dir is not None else Path.cwd()
+    raw = Path(target_file)
+    absolute = raw if raw.is_absolute() else base / raw
+    project_root = Path(project_path)
     candidates: list[str] = []
-    norm_raw = _normalize_lock_path(target_file)
-    if norm_raw:
-        candidates.append(norm_raw)
-    try:
-        raw = Path(target_file)
-        base = Path(base_dir) if base_dir is not None else Path.cwd()
-        absolute = raw if raw.is_absolute() else base / raw
-        rel = absolute.resolve().relative_to(Path(project_path).resolve()).as_posix()
-        norm_rel = _normalize_lock_path(rel)
+    for resolve in (True, False):
+        rel = _relative_lock_candidate(absolute, project_root, resolve=resolve)
+        norm_rel = _normalize_lock_path(rel) if rel is not None else ""
         if norm_rel and norm_rel not in candidates:
             candidates.append(norm_rel)
-    except (OSError, ValueError):
-        pass
+    if not candidates:
+        norm_raw = _normalize_lock_path(target_file)
+        if norm_raw:
+            candidates.append(norm_raw)
     return candidates
 
 
@@ -1401,6 +1415,7 @@ def _hook_pre_edit(
     project_path: str | Path,
     agent: str,
     target_file: str | None,
+    base_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not target_file:
         return {
@@ -1412,7 +1427,7 @@ def _hook_pre_edit(
             "conflicts": [],
         }, 0
 
-    conflicts = _lock_conflicts(repo, project_path, agent, target_file)
+    conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     if conflicts:
         return {
             "event": "pre-edit",
@@ -1441,6 +1456,7 @@ def _hook_post_tool(
     *,
     session: Any = None,
     event_type: str | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     from allbrain.events import EventType
 
@@ -1449,8 +1465,9 @@ def _hook_post_tool(
     tool_name = str(payload.get("tool_name") or payload.get("tool") or "hook")
     ok = bool(payload.get("ok", True))
     event_payload: dict[str, Any] = {"tool_name": tool_name, "ok": ok}
-    if target_file:
-        event_payload["file_path"] = target_file
+    stored_file = _project_relative_path(target_file, project_path, base_dir) if target_file else target_file
+    if stored_file:
+        event_payload["file_path"] = stored_file
     if payload.get("summary"):
         event_payload["summary"] = str(payload["summary"])[:200]
     recorded = repo.append_event(
@@ -1458,7 +1475,7 @@ def _hook_post_tool(
         session_id=session.id or 0,
         type=event_type or EventType.TOOL_CALL_OUTCOME.value,
         source="hook",
-        file_path=target_file,
+        file_path=stored_file,
         agent_id=agent,
         payload=event_payload,
     )
@@ -2169,9 +2186,9 @@ def hook(
         if normalized == "session-start":
             result = _hook_session_start(repo, project_path, agent)
         elif normalized == "pre-edit":
-            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file)
+            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file, base_dir=hook_cwd)
         elif normalized == "post-tool":
-            result = _hook_post_tool(repo, project_path, agent, target_file, payload)
+            result = _hook_post_tool(repo, project_path, agent, target_file, payload, base_dir=hook_cwd)
         else:
             result = _hook_stop(repo, project_path, agent)
     finally:

@@ -57,6 +57,42 @@ def _seed_event(db_file: Path, project: Path) -> str:
         repo.close()
 
 
+def _plain_hook(
+    event: str,
+    project: Path,
+    db_file: Path,
+    *,
+    file: str | None = None,
+    agent: str = "claude-code",
+    json_input: dict[str, Any] | None = None,
+) -> Any:
+    args = [
+        "hook",
+        event,
+        "--project",
+        str(project),
+        "--agent",
+        agent,
+        "--db-path",
+        str(db_file),
+    ]
+    if file is not None:
+        args.extend(["--file", file])
+    if json_input is not None:
+        args.extend(["--json-input", json.dumps(json_input)])
+    return runner.invoke(cli_main.app, args)
+
+
+def _claim_lock(db_file: Path, project: Path, rel_file: str, owner: str = "codex") -> None:
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        repo.collab.claim_paths(project, paths=[rel_file], owner_agent=owner, task_id="t1")
+    finally:
+        repo.close()
+
+
 def test_claude_session_start_from_subfolder_binds_to_repo_root(tmp_path: Path) -> None:
     root, sub = _make_repo(tmp_path)
     db_file = tmp_path / "hooks.db"
@@ -238,3 +274,173 @@ def test_outside_git_repo_keeps_original_path(tmp_path: Path) -> None:
     )
     assert dry.exit_code == 0, dry.output
     assert Path(json.loads(dry.output)["target_project_path"]).resolve() == plain.resolve()
+
+
+def test_plain_pre_edit_from_subfolder_allows_same_name_file_in_subfolder(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _claim_lock(db_file, root, "a.py")
+
+    result = _plain_hook("pre-edit", sub, db_file, file="a.py")
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["allowed"] is True
+    assert data["conflict"] is False
+
+
+def test_plain_pre_edit_from_subfolder_denies_locked_subfolder_file(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _claim_lock(db_file, root, "src/pkg/a.py")
+
+    for target in ("a.py", str(sub / "a.py")):
+        result = _plain_hook("pre-edit", sub, db_file, file=target)
+        assert result.exit_code == 2, (target, result.output)
+        assert json.loads(result.output)["conflict"] is True
+
+
+def test_plain_pre_edit_root_file_lock_denies_root_edit(tmp_path: Path) -> None:
+    root, _sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    _claim_lock(db_file, root, "a.py")
+
+    result = _plain_hook("pre-edit", root, db_file, file="a.py")
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output)["conflict"] is True
+
+
+def test_plain_post_tool_from_subfolder_stores_repo_relative_paths(tmp_path: Path) -> None:
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "hooks.db"
+    outside = tmp_path / "outside.py"
+
+    for target in ("rel_file.py", str(sub / "abs_file.py")):
+        result = _plain_hook("post-tool", sub, db_file, file=target)
+        assert result.exit_code == 0, result.output
+
+    outside_result = _plain_hook("post-tool", root, db_file, file=str(outside))
+    assert outside_result.exit_code == 0, outside_result.output
+
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        events = repo.list_events(project_path=root, type="tool_call_outcome", limit=10)
+        paths = sorted(e.file_path or "" for e in events)
+        assert paths == sorted(["src/pkg/abs_file.py", "src/pkg/rel_file.py", str(outside)])
+        stored_payloads = sorted(str(e.payload.get("file_path")) for e in events)
+        assert stored_payloads == paths
+        assert repo.list_events(project_path=sub, type="tool_call_outcome", limit=10) == []
+    finally:
+        repo.close()
+
+
+def test_plain_pre_edit_resolution_independent_of_process_cwd(tmp_path: Path, monkeypatch: Any) -> None:
+    root, sub = _make_repo(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    db_file = tmp_path / "hooks.db"
+    _claim_lock(db_file, root, "a.py")
+    _claim_lock(db_file, root, "src/pkg/b.py")
+
+    monkeypatch.chdir(sub)
+    allowed_from_sub = _plain_hook("pre-edit", sub, db_file, file="a.py")
+    denied_from_sub = _plain_hook("pre-edit", sub, db_file, file="b.py")
+
+    monkeypatch.chdir(elsewhere)
+    allowed_from_elsewhere = _plain_hook("pre-edit", sub, db_file, file="a.py")
+    denied_from_elsewhere = _plain_hook("pre-edit", sub, db_file, file="b.py")
+
+    assert allowed_from_sub.exit_code == 0, allowed_from_sub.output
+    assert allowed_from_elsewhere.exit_code == 0, allowed_from_elsewhere.output
+    assert json.loads(allowed_from_sub.output) == json.loads(allowed_from_elsewhere.output)
+    assert denied_from_sub.exit_code == 2, denied_from_sub.output
+    assert denied_from_elsewhere.exit_code == 2, denied_from_elsewhere.output
+    assert json.loads(denied_from_sub.output) == json.loads(denied_from_elsewhere.output)
+
+
+def test_cli_binding_ignores_git_root_outside_allowed_roots(tmp_path: Path, monkeypatch: Any) -> None:
+    import allbrain.config as cfg
+
+    outer = tmp_path / "outer"
+    (outer / ".git").mkdir(parents=True)
+    allowed = outer / "allowed"
+    sub = allowed / "src"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "_ALLOWED_PROJECT_ROOTS", [cfg._normalize_path_for_compare(allowed)])
+
+    db_file = tmp_path / "brain.db"
+    event_id = _seed_event(db_file, sub)
+
+    result = runner.invoke(
+        cli_main.app,
+        ["events", "--project", str(sub), "--db-path", str(db_file), "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [row["id"] for row in json.loads(result.output)] == [event_id]
+
+
+def test_doctor_verify_integrity_from_subfolder_checks_root_events(tmp_path: Path) -> None:
+    from sqlmodel import select
+
+    from allbrain.storage.database import open_write_session
+    from allbrain.storage.repository import Event
+
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "brain.db"
+    _seed_event(db_file, root)
+
+    engine = create_engine_for_path(db_file)
+    try:
+        with open_write_session(engine) as db:
+            evt = db.exec(select(Event).where(Event.stream_position == 1)).first()
+            assert evt is not None
+            data = json.loads(evt.payload_json)
+            data["task"] = "tampered"
+            evt.payload_json = json.dumps(data)
+            db.add(evt)
+            db.commit()
+    finally:
+        engine.dispose()
+
+    result = runner.invoke(
+        cli_main.app,
+        ["doctor", "--db-path", str(db_file), "--project", str(sub), "--verify-integrity"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "FAIL  Integrity:" in result.output
+    assert "1 events" in result.output
+
+
+def test_onboard_from_subfolder_saves_demo_event_on_repo_root(tmp_path: Path, monkeypatch: Any) -> None:
+    import allbrain.install as install_pkg
+
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "brain.db"
+    monkeypatch.setattr(install_pkg, "main", lambda argv: None)
+    monkeypatch.setattr(install_pkg, "verify", lambda *args, **kwargs: None)
+    confirm_answers = iter([False, True])
+    prompt_answers = iter(["task_started", "Set up AllBrain MCP"])
+    monkeypatch.setattr(cli_main.Confirm, "ask", lambda *args, **kwargs: next(confirm_answers))
+    monkeypatch.setattr(cli_main.Prompt, "ask", lambda *args, **kwargs: next(prompt_answers))
+
+    result = runner.invoke(
+        cli_main.app,
+        ["onboard", "--codex", "--project", str(sub), "--db-path", str(db_file)],
+    )
+
+    assert result.exit_code == 0, result.output
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        events = repo.list_events(project_path=root, limit=10)
+        assert [e.source for e in events] == ["cli-onboard"]
+        assert repo.get_project_by_path(sub) is None
+        assert repo.list_events(project_path=sub, limit=10) == []
+    finally:
+        repo.close()

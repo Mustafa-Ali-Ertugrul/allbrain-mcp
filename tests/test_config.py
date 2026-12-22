@@ -194,3 +194,19 @@ def test_find_project_root_worktree_is_its_own_root(tmp_path: Path) -> None:
     (worktree / "sub").mkdir()
 
     assert find_project_root(worktree / "sub") == worktree.resolve()
+
+
+def test_find_project_root_ignores_git_root_outside_allowed_roots(tmp_path: Path) -> None:
+    import allbrain.config as cfg
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    allowed = repo / "allowed"
+    start = allowed / "sub"
+    start.mkdir(parents=True)
+    saved = cfg._ALLOWED_PROJECT_ROOTS
+    cfg._ALLOWED_PROJECT_ROOTS = [cfg._normalize_path_for_compare(allowed)]
+    try:
+        assert find_project_root(start) == start.resolve()
+    finally:
+        cfg._ALLOWED_PROJECT_ROOTS = saved
