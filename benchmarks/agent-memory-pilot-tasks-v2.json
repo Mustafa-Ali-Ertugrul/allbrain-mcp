@@ -720,5 +720,87 @@
         }
       ]
     }
+  ],
+  "distractors": [
+    {
+      "title": "Search index offset pagination cap",
+      "decision": "Full-text search endpoints use offset pagination with a hard page-size cap of 200 results and omit total row counts above 10,000 matches to protect query latency."
+    },
+    {
+      "title": "Maintenance banner timestamp display",
+      "decision": "Status page maintenance banners serialize announcement timestamps in ISO-8601 with an explicit Z suffix so browser clients localize display text consistently."
+    },
+    {
+      "title": "Daily merchant settlement archive",
+      "decision": "Daily merchant settlement summaries run at 02:00 UTC and are exported as immutable read-only CSV snapshots keyed by settlement date."
+    },
+    {
+      "title": "Dashboard MRR chart truncation",
+      "decision": "Executive dashboard revenue charts truncate monthly recurring revenue totals to whole dollars for axis readability while keeping billing tables untouched."
+    },
+    {
+      "title": "Static asset CDN caching policy",
+      "decision": "Fingerprinted frontend asset bundles return Cache-Control public, max-age=2592000, immutable so CDN edge nodes serve hashed assets without revalidation."
+    },
+    {
+      "title": "Outbound webhook HMAC signatures",
+      "decision": "Outbound notification webhooks sign the raw UTF-8 request body with HMAC-SHA256 using the active tenant secret and send the hex digest in X-Signature-256."
+    },
+    {
+      "title": "CLI runtime flag prefixing",
+      "decision": "Process startup reads environment overrides with the APP_ prefix and fails closed with exit code 2 when an unknown command-line switch is supplied."
+    },
+    {
+      "title": "Background worker concurrency cap",
+      "decision": "IO-bound background worker pools cap concurrency at four active workers per CPU core and emit queue-depth gauges every 15 seconds."
+    },
+    {
+      "title": "Upstream HTTP client pool timeouts",
+      "decision": "Outbound HTTP client pools enforce a 3-second TCP connect timeout, a 15-second read timeout, and a maximum of 32 keep-alive connections per host."
+    },
+    {
+      "title": "Structured log credential redaction",
+      "decision": "Structured JSON application logs replace authorization, cookie, and api_key field values with [REDACTED] before emitting lines to standard output."
+    },
+    {
+      "title": "Service liveness and readiness probes",
+      "decision": "HTTP services expose /healthz for process liveness without external calls and /readyz for database and queue connectivity checks with a 1-second budget."
+    },
+    {
+      "title": "Forward-only SQL migration naming",
+      "decision": "Database schema migrations follow YYYYMMDD_NNN_slug.sql naming and are strictly forward-only; rollbacks ship as new corrective migration files."
+    },
+    {
+      "title": "Read-only feature flag snapshots",
+      "decision": "Feature flag evaluations read an in-memory JSON snapshot loaded at deploy time and refreshed atomically on SIGHUP rather than querying Redis per request."
+    },
+    {
+      "title": "Session cookie security attributes",
+      "decision": "Browser authentication cookies set HttpOnly, SameSite=Lax, Path=/, and Secure in non-local environments with a sliding 12-hour idle expiry."
+    },
+    {
+      "title": "Prometheus metric naming conventions",
+      "decision": "All exported Prometheus metrics use snake_case with explicit base unit suffixes (_seconds, _bytes, _total) and avoid unbounded user IDs in label values."
+    },
+    {
+      "title": "HTTP API deprecation notice window",
+      "decision": "Deprecated REST endpoints return Deprecation and Sunset headers at least 90 calendar days before removal and log caller user agents for migration outreach."
+    },
+    {
+      "title": "CI build artifact retention policy",
+      "decision": "Release tarballs and SBOM bundles are retained for 180 days in object storage while pull-request preview builds expire automatically after 14 days."
+    },
+    {
+      "title": "GraphQL query depth enforcement",
+      "decision": "The API gateway rejects incoming GraphQL documents deeper than 8 selection levels or containing more than 50 aliases before resolver execution."
+    },
+    {
+      "title": "Password hashing cost parameters",
+      "decision": "Interactive user passwords are hashed with Argon2id using 64 MiB memory cost, 3 iterations, parallelism 1, and a 16-byte random salt per credential."
+    },
+    {
+      "title": "Spreadsheet CSV formula escaping",
+      "decision": "Downloadable CSV reports prefix any text cell starting with =, +, -, or @ with a leading single quote to neutralize spreadsheet formula execution."
+    }
   ]
 }

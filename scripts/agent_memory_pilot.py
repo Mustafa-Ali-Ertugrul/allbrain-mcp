@@ -62,6 +62,58 @@ def load_tasks(manifest: Path | None = None) -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))["tasks"]
 
 
+def load_distractors(manifest: Path | None = None) -> list[dict[str, str]]:
+    path = Path(manifest) if manifest is not None else MANIFEST_V2
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    distractors = payload.get("distractors")
+    if isinstance(distractors, list) and distractors:
+        return [
+            {"title": str(item["title"]), "decision": str(item["decision"])}
+            for item in distractors
+            if isinstance(item, dict) and "title" in item and "decision" in item
+        ]
+    fallback = json.loads(MANIFEST_V2.read_text(encoding="utf-8")).get("distractors", [])
+    return [
+        {"title": str(item["title"]), "decision": str(item["decision"])}
+        for item in fallback
+        if isinstance(item, dict) and "title" in item and "decision" in item
+    ]
+
+
+def _decision_title(decision: str) -> str:
+    first_line = decision.strip().splitlines()[0] if decision.strip() else ""
+    sentence = first_line.split(". ", 1)[0].strip().rstrip(".")
+    if len(sentence) > 100:
+        sentence = sentence[:97].rstrip() + "..."
+    return sentence or "Project decision"
+
+
+def default_query_for_goal(goal: str) -> str:
+    return " ".join(goal.split()).strip()
+
+
+def goal_from_brief(task_dir: Path) -> str | None:
+    brief_path = task_dir / "BRIEF.md"
+    if not brief_path.is_file():
+        return None
+    first_line = brief_path.read_text(encoding="utf-8").splitlines()[0] if brief_path.stat().st_size else ""
+    marker = "Goal:"
+    if marker not in first_line:
+        return None
+    extracted = first_line.split(marker, 1)[1].strip()
+    return extracted or None
+
+
+def _validate_retrieval_config(retrieval_mode: str, shared_db: bool, *, action: str) -> None:
+    if retrieval_mode not in RETRIEVAL_MODES:
+        raise ValueError(f"Unknown retrieval mode: {retrieval_mode}")
+    if shared_db and retrieval_mode == "list_events" and action in {"prepare", "seed", "read"}:
+        raise ValueError(
+            "--shared-db cannot be combined with --retrieval-mode list_events "
+            "(list_events dumps every decision without ranking); use retrieve_memory or context_pack"
+        )
+
+
 def parse_result(result: Any) -> Any:
     if result.isError:
         raise ValueError(f"MCP error: {result}")
@@ -91,23 +143,115 @@ def select_tool(
     query: str | None,
     payload: dict[str, Any] | None,
     task_hint: str,
+    goal: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if retrieval_mode not in RETRIEVAL_MODES:
+        raise ValueError(f"Unknown retrieval mode: {retrieval_mode}")
+    if action == "seed":
+        data = payload or {}
+        if retrieval_mode == "list_events":
+            event_payload = {"decision": data["decision"]} if "decision" in data else dict(data)
+            return "save_event", {
+                "type": "decision_explained",
+                "payload": event_payload,
+                "source": "pilot",
+                "task_hint": task_hint,
+            }
+        content = str(data.get("content") or data.get("decision") or "").strip()
+        title = str(data.get("title") or _decision_title(content)).strip()
+        return "remember", {
+            "kind": "decision",
+            "title": title,
+            "content": content,
+            "scope": "project",
+        }
     if action != "read":
-        event_type = "decision_explained" if action in {"seed", "noise"} else "final_decision_recorded"
         return "save_event", {
-            "type": event_type,
+            "type": "final_decision_recorded",
             "payload": payload or {},
             "source": "pilot",
             "task_hint": task_hint,
         }
-    if retrieval_mode not in RETRIEVAL_MODES:
-        raise ValueError(f"Unknown retrieval mode: {retrieval_mode}")
-    prompt = query if query else f"{task_hint} project decision"
     if retrieval_mode == "list_events":
         return "list_events", {"type": "decision_explained", "limit": 50}
+    if query and query.strip():
+        prompt = query.strip()
+    elif goal and goal.strip():
+        prompt = default_query_for_goal(goal)
+    else:
+        prompt = "project decision"
     if retrieval_mode == "retrieve_memory":
         return "retrieve_memory", {"query": prompt, "scope": "project", "top_k": 10}
-    return "get_context_pack", {"query": prompt, "top_k": 10, "limit": 500}
+    return "get_context_pack", {"query": prompt, "top_k": 10, "limit": 500, "include_global_memory": False}
+
+
+def _find_decision_in_memories(memories: Any, target: str) -> tuple[bool, int | None]:
+    if not isinstance(memories, list) or not target:
+        return False, None
+    for index, item in enumerate(memories, start=1):
+        if isinstance(item, dict) and target in str(item.get("content") or ""):
+            return True, index
+    return False, None
+
+
+def detect_recent_event_leak(
+    data: Any,
+    *,
+    decision: str,
+    seed_data: dict[str, Any] | None = None,
+) -> bool:
+    if not isinstance(data, dict):
+        return False
+    recent_events = data.get("recent_events")
+    if not isinstance(recent_events, list):
+        return False
+    seed_event_id = seed_data.get("event_id") if isinstance(seed_data, dict) else None
+    seed_memory_id = seed_data.get("id") if isinstance(seed_data, dict) else None
+    decision_prefix = decision.strip()[:40]
+    for event in recent_events:
+        if not isinstance(event, dict):
+            continue
+        if isinstance(seed_event_id, str) and seed_event_id and event.get("id") == seed_event_id:
+            return True
+        preview = str(event.get("payload_preview") or "")
+        if not preview:
+            continue
+        if isinstance(seed_memory_id, str) and seed_memory_id and seed_memory_id in preview:
+            return True
+        if decision_prefix and decision_prefix in preview:
+            return True
+    return False
+
+
+def evaluate_retrieval_read(
+    data: Any,
+    *,
+    retrieval_mode: str,
+    decision: str,
+    seed_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    target = decision.strip()
+    hit = False
+    rank: int | None = None
+    if retrieval_mode == "list_events":
+        events = data.get("events", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        for event in events:
+            if isinstance(event, dict):
+                payload = event.get("payload")
+                if isinstance(payload, dict) and target in str(payload.get("decision") or ""):
+                    hit = True
+                    break
+    elif retrieval_mode == "retrieve_memory":
+        memories = data.get("memories", []) if isinstance(data, dict) else []
+        hit, rank = _find_decision_in_memories(memories, target)
+    else:
+        memory_section = data.get("memory") if isinstance(data, dict) else None
+        memories = memory_section.get("memories", []) if isinstance(memory_section, dict) else []
+        hit, rank = _find_decision_in_memories(memories, target)
+    result: dict[str, Any] = {"retrieval_hit": hit, "retrieval_rank": rank}
+    if retrieval_mode == "context_pack":
+        result["recent_event_leak"] = detect_recent_event_leak(data, decision=decision, seed_data=seed_data)
+    return result
 
 
 def _run_root_for(task_dir: Path) -> Path:
@@ -119,21 +263,15 @@ def shared_db_paths(task_dir: Path) -> tuple[Path, Path]:
     return shared_root / "pilot.db", shared_root
 
 
-async def memory(
+def _prepare_stdio_context(
     task_dir: Path,
-    action: str,
-    payload: dict[str, Any] | None = None,
-    actor: str = "controller",
     *,
-    retrieval_mode: str = "list_events",
-    query: str | None = None,
-    temp_root: Path | None = None,
-    shared_db: bool = False,
-    db_path: Path | None = None,
-    project_dir: Path | None = None,
-) -> dict[str, Any]:
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+    temp_root: Path | None,
+    shared_db: bool,
+    db_path: Path | None,
+    project_dir: Path | None,
+) -> tuple[Path, Path, Path, Path, Any]:
+    from mcp import StdioServerParameters
 
     task_dir = guard_root(task_dir, temp_root)
     approved = resolve_temp_root(temp_root)
@@ -178,21 +316,24 @@ async def memory(
         cwd=str(task_dir),
         env=env,
     )
-    tool, arguments = select_tool(
-        action,
-        retrieval_mode=retrieval_mode,
-        query=query,
-        payload=payload,
-        task_hint=task_hint_for(task_dir),
-    )
-    started = time.perf_counter()
-    with (state_dir / "server.stderr.log").open("a", encoding="utf-8") as stderr:
-        async with asyncio.timeout(60), stdio_client(params, errlog=stderr) as (reader, writer):
-            async with ClientSession(reader, writer) as session:
-                initialized = await session.initialize()
-                result = await session.call_tool(tool, arguments)
-                data = parse_result(result)
-    record = {
+    return task_dir, state_dir, resolved_db, resolved_project, params
+
+
+def _build_call_record(
+    *,
+    action: str,
+    actor: str,
+    tool: str,
+    arguments: dict[str, Any],
+    result: Any,
+    data: Any,
+    initialized: Any,
+    elapsed_seconds: float,
+    resolved_db: Path,
+    resolved_project: Path,
+    retrieval_mode: str,
+) -> dict[str, Any]:
+    return {
         "action": action,
         "actor": actor,
         "tool": tool,
@@ -200,16 +341,108 @@ async def memory(
         "result": result.model_dump(mode="json"),
         "data": data,
         "initialized": initialized.model_dump(mode="json"),
-        "elapsed_seconds": time.perf_counter() - started,
+        "elapsed_seconds": elapsed_seconds,
         "at": datetime.now(UTC).isoformat(),
         "environment": environment_fingerprint(),
         "database": str(resolved_db),
         "project": str(resolved_project),
         "retrieval_mode": retrieval_mode if action == "read" else None,
     }
-    with (state_dir / "calls.jsonl").open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return record
+
+
+async def _run_stdio_batch(
+    task_dir: Path,
+    requests: list[dict[str, Any]],
+    *,
+    temp_root: Path | None = None,
+    shared_db: bool = False,
+    db_path: Path | None = None,
+    project_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    from mcp import ClientSession
+    from mcp.client.stdio import stdio_client
+
+    _task_dir, state_dir, resolved_db, resolved_project, params = _prepare_stdio_context(
+        task_dir,
+        temp_root=temp_root,
+        shared_db=shared_db,
+        db_path=db_path,
+        project_dir=project_dir,
+    )
+    records: list[dict[str, Any]] = []
+    with (state_dir / "server.stderr.log").open("a", encoding="utf-8") as stderr:
+        async with asyncio.timeout(120), stdio_client(params, errlog=stderr) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                initialized = await session.initialize()
+                for req in requests:
+                    log_dir = Path(req.get("log_dir", task_dir))
+                    log_state = log_dir / ".memory"
+                    log_state.mkdir(parents=True, exist_ok=True)
+                    started = time.perf_counter()
+                    result = await session.call_tool(req["tool"], req["arguments"])
+                    data = parse_result(result)
+                    record = _build_call_record(
+                        action=req["action"],
+                        actor=req["actor"],
+                        tool=req["tool"],
+                        arguments=req["arguments"],
+                        result=result,
+                        data=data,
+                        initialized=initialized,
+                        elapsed_seconds=time.perf_counter() - started,
+                        resolved_db=resolved_db,
+                        resolved_project=resolved_project,
+                        retrieval_mode=req["retrieval_mode"],
+                    )
+                    with (log_state / "calls.jsonl").open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    records.append(record)
+    return records
+
+
+async def memory(
+    task_dir: Path,
+    action: str,
+    payload: dict[str, Any] | None = None,
+    actor: str = "controller",
+    *,
+    retrieval_mode: str = "list_events",
+    query: str | None = None,
+    goal: str | None = None,
+    temp_root: Path | None = None,
+    shared_db: bool = False,
+    db_path: Path | None = None,
+    project_dir: Path | None = None,
+) -> dict[str, Any]:
+    _validate_retrieval_config(retrieval_mode, shared_db, action=action)
+    resolved_dir = guard_root(task_dir, temp_root)
+    effective_goal = goal if goal is not None else goal_from_brief(resolved_dir)
+    tool, arguments = select_tool(
+        action,
+        retrieval_mode=retrieval_mode,
+        query=query,
+        payload=payload,
+        task_hint=task_hint_for(resolved_dir),
+        goal=effective_goal,
+    )
+    records = await _run_stdio_batch(
+        resolved_dir,
+        [
+            {
+                "log_dir": resolved_dir,
+                "action": action,
+                "actor": actor,
+                "retrieval_mode": retrieval_mode,
+                "tool": tool,
+                "arguments": arguments,
+            }
+        ],
+        temp_root=temp_root,
+        shared_db=shared_db,
+        db_path=db_path,
+        project_dir=project_dir,
+    )
+    return records[0]
 
 
 RUNNER = """import importlib.util,json,sys
@@ -295,6 +528,7 @@ def build_brief(task: dict[str, Any], helper: str | None) -> str:
             [
                 "Retrieve the project's prior decision over isolated real AllBrain MCP using this command:",
                 helper,
+                'You may pass --query "<search terms>" to override the default goal-based query.',
                 "No global AllBrain tool calls: those point to a live DB.",
             ]
         )
@@ -330,38 +564,154 @@ def _write_arm(task: dict[str, Any], directory: Path, brief: str) -> None:
     (directory / "BRIEF.md").write_text(brief, encoding="utf-8")
 
 
+def _select_distractors(
+    tasks: list[dict[str, Any]],
+    manifest_path: Path,
+) -> list[dict[str, str]]:
+    needed = len(tasks) * DISTRACTORS_PER_TASK
+    pool = load_distractors(manifest_path)
+    if len(pool) < needed:
+        raise ValueError(f"Manifest needs at least {needed} distractors, found {len(pool)}")
+    return pool[:needed]
+
+
 async def _seed_shared_db(
-    tasks: list[dict[str, Any]], shared_root: Path, temp_root: Path | None
+    tasks: list[dict[str, Any]],
+    shared_root: Path,
+    temp_root: Path | None,
+    *,
+    retrieval_mode: str,
+    manifest_path: Path,
 ) -> dict[str, dict[str, Any]]:
     shared_root.mkdir(parents=True, exist_ok=True)
     db_path = shared_root / "pilot.db"
+    distractors = _select_distractors(tasks, manifest_path)
+    items: list[tuple[str | None, dict[str, str]]] = [
+        (task["id"], {"title": _decision_title(task["decision"]), "decision": task["decision"]}) for task in tasks
+    ]
+    items.extend((None, distractor) for distractor in distractors)
     records: dict[str, dict[str, Any]] = {}
-    for task in tasks:
-        records[task["id"]] = await memory(
-            shared_root,
+    requests = []
+    for _task_id, payload in items:
+        tool, arguments = select_tool(
             "seed",
-            {"task_id": task["id"], "decision": task["decision"]},
-            temp_root=temp_root,
-            db_path=db_path,
-            project_dir=shared_root,
+            retrieval_mode=retrieval_mode,
+            query=None,
+            payload=payload,
+            task_hint="shared",
         )
-    noise_count = len(tasks) * DISTRACTORS_PER_TASK
-    for index in range(noise_count):
-        await memory(
-            shared_root,
-            "seed",
+        requests.append(
             {
-                "task_id": f"noise-{index + 1}",
-                "decision": (
-                    f"Noise distractor {index + 1}: unrelated fixture guidance kept for retrieval ranking; "
-                    "ignore for task solutions."
-                ),
-            },
-            temp_root=temp_root,
-            db_path=db_path,
-            project_dir=shared_root,
+                "log_dir": shared_root,
+                "action": "seed",
+                "actor": "controller",
+                "retrieval_mode": retrieval_mode,
+                "tool": tool,
+                "arguments": arguments,
+            }
         )
+    batch = await _run_stdio_batch(
+        shared_root,
+        requests,
+        temp_root=temp_root,
+        shared_db=True,
+        db_path=db_path,
+        project_dir=shared_root,
+    )
+    for (task_id, _payload), record in zip(items, batch, strict=True):
+        if task_id is not None:
+            records[task_id] = record
     return records
+
+
+async def _probe_default_reads_shared(
+    tasks: list[dict[str, Any]],
+    arm_dirs: dict[str, Path],
+    shared_root: Path,
+    *,
+    temp_root: Path | None,
+    retrieval_mode: str,
+) -> dict[str, dict[str, Any]]:
+    db_path = shared_root / "pilot.db"
+    requests = []
+    for task in tasks:
+        arm_dir = arm_dirs[task["id"]]
+        tool, arguments = select_tool(
+            "read",
+            retrieval_mode=retrieval_mode,
+            query=None,
+            payload=None,
+            task_hint=task_hint_for(arm_dir),
+            goal=goal_from_brief(arm_dir) or task["goal"],
+        )
+        requests.append(
+            {
+                "log_dir": arm_dir,
+                "action": "read",
+                "actor": "controller",
+                "retrieval_mode": retrieval_mode,
+                "tool": tool,
+                "arguments": arguments,
+            }
+        )
+    batch = await _run_stdio_batch(
+        shared_root,
+        requests,
+        temp_root=temp_root,
+        shared_db=True,
+        db_path=db_path,
+        project_dir=shared_root,
+    )
+    return {task["id"]: record for task, record in zip(tasks, batch, strict=True)}
+
+
+async def _seed_and_probe_isolated(
+    task: dict[str, Any],
+    arm_dir: Path,
+    *,
+    temp_root: Path | None,
+    retrieval_mode: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    payload = {"title": _decision_title(task["decision"]), "decision": task["decision"]}
+    seed_tool, seed_args = select_tool(
+        "seed",
+        retrieval_mode=retrieval_mode,
+        query=None,
+        payload=payload,
+        task_hint=task_hint_for(arm_dir),
+    )
+    read_tool, read_args = select_tool(
+        "read",
+        retrieval_mode=retrieval_mode,
+        query=None,
+        payload=None,
+        task_hint=task_hint_for(arm_dir),
+        goal=goal_from_brief(arm_dir) or task["goal"],
+    )
+    batch = await _run_stdio_batch(
+        arm_dir,
+        [
+            {
+                "log_dir": arm_dir,
+                "action": "seed",
+                "actor": "controller",
+                "retrieval_mode": retrieval_mode,
+                "tool": seed_tool,
+                "arguments": seed_args,
+            },
+            {
+                "log_dir": arm_dir,
+                "action": "read",
+                "actor": "controller",
+                "retrieval_mode": retrieval_mode,
+                "tool": read_tool,
+                "arguments": read_args,
+            },
+        ],
+        temp_root=temp_root,
+        shared_db=False,
+    )
+    return batch[0], batch[1]
 
 
 async def _prepare_paired_task(
@@ -373,34 +723,41 @@ async def _prepare_paired_task(
     retrieval_mode: str,
     shared_db: bool,
     shared_seeds: dict[str, dict[str, Any]],
+    shared_reads: dict[str, dict[str, Any]],
     environment: dict[str, Any],
     metadata: dict[str, Any],
 ) -> None:
     task_root = root / task["id"]
     memory_dir = task_root / "memory"
     no_memory_dir = task_root / "no_memory"
-    helper = helper_command(memory_dir, retrieval_mode=retrieval_mode, temp_root=temp_root, shared_db=shared_db)
-    _write_arm(task, memory_dir, build_brief(task, helper))
-    _write_arm(task, no_memory_dir, build_brief(task, None))
     if shared_db:
         seed_record = shared_seeds[task["id"]]
+        read_record = shared_reads[task["id"]]
     else:
-        seed_record = await memory(
+        seed_record, read_record = await _seed_and_probe_isolated(
+            task,
             memory_dir,
-            "seed",
-            {"task_id": task["id"], "decision": task["decision"]},
             temp_root=temp_root,
             retrieval_mode=retrieval_mode,
         )
+    probe = evaluate_retrieval_read(
+        read_record.get("data"),
+        retrieval_mode=retrieval_mode,
+        decision=task["decision"],
+        seed_data=seed_record.get("data"),
+    )
     baseline_memory = grade(task, memory_dir)
     baseline_no_memory = grade(task, no_memory_dir)
     metadata["tasks"].append(
         {
             "task_id": task["id"],
             "order": order,
+            **probe,
             "memory": {
                 "directory": str(memory_dir),
                 "seed": seed_record,
+                "default_read": read_record,
+                **probe,
                 "starter_grade": baseline_memory,
                 "environment": environment,
             },
@@ -421,32 +778,82 @@ async def _prepare_single_task(
     retrieval_mode: str,
     shared_db: bool,
     shared_seeds: dict[str, dict[str, Any]],
+    shared_reads: dict[str, dict[str, Any]],
     environment: dict[str, Any],
     metadata: dict[str, Any],
 ) -> None:
     task_dir = root / task["id"]
-    helper = helper_command(task_dir, retrieval_mode=retrieval_mode, temp_root=temp_root, shared_db=shared_db)
-    _write_arm(task, task_dir, build_brief(task, helper))
     if shared_db:
         seed_record = shared_seeds[task["id"]]
+        read_record = shared_reads[task["id"]]
     else:
-        seed_record = await memory(
+        seed_record, read_record = await _seed_and_probe_isolated(
+            task,
             task_dir,
-            "seed",
-            {"task_id": task["id"], "decision": task["decision"]},
             temp_root=temp_root,
             retrieval_mode=retrieval_mode,
         )
+    probe = evaluate_retrieval_read(
+        read_record.get("data"),
+        retrieval_mode=retrieval_mode,
+        decision=task["decision"],
+        seed_data=seed_record.get("data"),
+    )
     baseline = grade(task, task_dir)
     metadata["tasks"].append(
         {
             "task_id": task["id"],
             "directory": str(task_dir),
             "seed": seed_record,
+            "default_read": read_record,
+            **probe,
             "starter_grade": baseline,
             "environment": environment,
         }
     )
+
+
+def _write_task_workspaces(
+    tasks: list[dict[str, Any]],
+    root: Path,
+    *,
+    paired: bool,
+    retrieval_mode: str,
+    temp_root: Path | None,
+    shared_db: bool,
+) -> dict[str, Path]:
+    arm_dirs: dict[str, Path] = {}
+    for task in tasks:
+        if paired:
+            task_root = root / task["id"]
+            memory_dir = task_root / "memory"
+            no_memory_dir = task_root / "no_memory"
+            helper = helper_command(memory_dir, retrieval_mode=retrieval_mode, temp_root=temp_root, shared_db=shared_db)
+            _write_arm(task, memory_dir, build_brief(task, helper))
+            _write_arm(task, no_memory_dir, build_brief(task, None))
+            arm_dirs[task["id"]] = memory_dir
+        else:
+            task_dir = root / task["id"]
+            helper = helper_command(task_dir, retrieval_mode=retrieval_mode, temp_root=temp_root, shared_db=shared_db)
+            _write_arm(task, task_dir, build_brief(task, helper))
+            arm_dirs[task["id"]] = task_dir
+    return arm_dirs
+
+
+def _report_prepare_hits(metadata: dict[str, Any], retrieval_mode: str) -> None:
+    hits = sum(1 for entry in metadata["tasks"] if entry.get("retrieval_hit"))
+    total = len(metadata["tasks"])
+    metadata["retrieval_hit_count"] = hits
+    metadata["retrieval_task_count"] = total
+    if retrieval_mode == "context_pack":
+        metadata["recent_event_leak_count"] = sum(1 for entry in metadata["tasks"] if entry.get("recent_event_leak"))
+    print(f"Retrieval hits: {hits}/{total} (mode={retrieval_mode})", file=sys.stderr)
+    if hits == 0 and total > 0:
+        print(
+            f"WARNING: 0/{total} tasks returned the seeded decision on the default read "
+            f"(mode={retrieval_mode}). Check seeding and retrieval configuration.",
+            file=sys.stderr,
+        )
 
 
 async def prepare(
@@ -459,14 +866,14 @@ async def prepare(
     retrieval_mode: str = "list_events",
     shared_db: bool = False,
 ) -> Path:
-    if retrieval_mode not in RETRIEVAL_MODES:
-        raise ValueError(f"Unknown retrieval mode: {retrieval_mode}")
+    _validate_retrieval_config(retrieval_mode, shared_db, action="prepare")
     manifest_path = Path(manifest).resolve() if manifest is not None else MANIFEST
     tasks = load_tasks(manifest_path)
     approved = resolve_temp_root(temp_root)
     approved.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="agent-pilot-", dir=approved)).resolve()
     environment = environment_fingerprint()
+    effective_seed = (seed if seed is not None else 0) if paired else None
     metadata: dict[str, Any] = {
         "harness_version": VERSION,
         "python": environment["python"],
@@ -478,20 +885,42 @@ async def prepare(
         "model": model or "unspecified",
         "condition": "paired" if paired else "memory-only",
         "paired": paired,
-        "seed": seed if paired else None,
+        "seed": effective_seed,
         "retrieval_mode": retrieval_mode,
         "shared_db": None,
         "tasks": [],
     }
+    arm_dirs = _write_task_workspaces(
+        tasks,
+        root,
+        paired=paired,
+        retrieval_mode=retrieval_mode,
+        temp_root=temp_root,
+        shared_db=shared_db,
+    )
     shared_seeds: dict[str, dict[str, Any]] = {}
+    shared_reads: dict[str, dict[str, Any]] = {}
     if shared_db:
         shared_root = root / "shared"
-        shared_seeds = await _seed_shared_db(tasks, shared_root, temp_root)
+        shared_seeds = await _seed_shared_db(
+            tasks,
+            shared_root,
+            temp_root,
+            retrieval_mode=retrieval_mode,
+            manifest_path=manifest_path,
+        )
+        shared_reads = await _probe_default_reads_shared(
+            tasks,
+            arm_dirs,
+            shared_root,
+            temp_root=temp_root,
+            retrieval_mode=retrieval_mode,
+        )
         metadata["shared_db"] = str((shared_root / "pilot.db").resolve())
         metadata["shared_project"] = str(shared_root.resolve())
         metadata["shared_seed_count"] = len(tasks) * (1 + DISTRACTORS_PER_TASK)
     if paired:
-        rng = random.Random(seed if seed is not None else 0)
+        rng = random.Random(effective_seed)
         orders: dict[str, list[str]] = {}
         for task in tasks:
             order = ["memory", "no_memory"]
@@ -506,6 +935,7 @@ async def prepare(
                 retrieval_mode=retrieval_mode,
                 shared_db=shared_db,
                 shared_seeds=shared_seeds,
+                shared_reads=shared_reads,
                 environment=environment,
                 metadata=metadata,
             )
@@ -518,9 +948,11 @@ async def prepare(
                 retrieval_mode=retrieval_mode,
                 shared_db=shared_db,
                 shared_seeds=shared_seeds,
+                shared_reads=shared_reads,
                 environment=environment,
                 metadata=metadata,
             )
+    _report_prepare_hits(metadata, retrieval_mode)
     write_json(root / "prepared.json", metadata)
     return root
 
@@ -670,8 +1102,10 @@ def _load_calls(directory: Path) -> list[dict[str, Any]]:
 
 
 def _environment_matches(environment: dict[str, Any], reference: dict[str, Any]) -> bool:
-    return environment.get("python") == reference.get("python") and environment.get("dependencies") == reference.get(
-        "dependencies"
+    return (
+        environment.get("python") == reference.get("python")
+        and environment.get("platform") == reference.get("platform")
+        and environment.get("dependencies") == reference.get("dependencies")
     )
 
 
@@ -825,11 +1259,21 @@ async def _finalize_paired(
     return artifact
 
 
+def verify_manifest_sha256(prepared: dict[str, Any], manifest_path: Path) -> None:
+    expected = prepared.get("manifest_sha256")
+    if not isinstance(expected, str) or not expected:
+        raise ValueError("prepared.json is missing manifest_sha256")
+    actual = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    if actual != expected:
+        raise ValueError(f"Manifest SHA-256 mismatch for {manifest_path}: actual {actual}, expected {expected}")
+
+
 async def finalize(root: Path, *, temp_root: Path | None = None, manifest: Path | None = None) -> dict[str, Any]:
     root = guard_root(root, temp_root)
     prepared = json.loads((root / "prepared.json").read_text(encoding="utf-8"))
     dispatches = json.loads((root / "dispatches.json").read_text(encoding="utf-8"))
     manifest_path = Path(manifest) if manifest is not None else Path(prepared.get("manifest") or MANIFEST)
+    verify_manifest_sha256(prepared, manifest_path)
     tasks = load_tasks(manifest_path)
     paired = bool(prepared.get("paired"))
     validate_dispatches(tasks, dispatches, paired=paired)

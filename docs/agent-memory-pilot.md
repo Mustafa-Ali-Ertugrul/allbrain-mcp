@@ -133,7 +133,21 @@ uv run python scripts/agent_memory_pilot.py prepare --paired --seed <int> \
 
 `prepare --paired` creates `<root>/<task_id>/memory/` and `<root>/<task_id>/no_memory/` with identical starter `solution.py` files and symmetric `BRIEF.md` files (the memory brief adds only the retrieval command). The per-task execution order of `["memory", "no_memory"]` is shuffled from `--seed` and recorded under each task's `order` in `prepared.json`. The default `--temp-root` is the OS temp directory plus `allbrain-pilot`; there is no Windows-specific temp path or `ses_` session-ID prefix requirement. Any non-empty unique `session_id` is accepted across all `2 * N` runs, and `elapsed_seconds` must be nonnegative.
 
-`--shared-db` seeds one shared SQLite database under `<root>/shared/pilot.db` with all tasks' decisions plus two deterministic noise distractor events per task (`shared_seed_count` in `prepared.json`), and `--shared-db` on `read` points retrieval at that shared project. Isolated mode keeps one database per task arm. Retrieval modes select the MCP tool used by `read`: `list_events` (`type="decision_explained"`, limit 50), `retrieve_memory` (project-scoped query, `top_k=10`), or `context_pack` (`get_context_pack` with query, `top_k=10`, limit 500). `--query` overrides the default query derived from the task ID.
+Retrieval modes select both how decisions are stored and which MCP tool `read` uses. The default query is the task goal, never the task ID; `--query` overrides it, and the memory brief says so.
+
+| Mode | Decisions are seeded with | `read` calls |
+|---|---|---|
+| `list_events` | `save_event` (`decision_explained`) | `list_events` (`type="decision_explained"`, limit 50) |
+| `retrieve_memory` | `remember` (`kind="decision"`) | `retrieve_memory` (project scope, `top_k=10`) |
+| `context_pack` | `remember` (`kind="decision"`) | `get_context_pack` (`top_k=10`, limit 500, no global memory) |
+
+`--shared-db` seeds one shared SQLite database under `<root>/shared/pilot.db` with all tasks' decisions plus two realistic, unrelated project decisions per task from the manifest's `distractors` list (`shared_seed_count` in `prepared.json`). Stored text carries no task ID. Retrieval is deliberately not filtered by task: the other tasks' decisions are legitimate competitors for ranking. `--shared-db` with `list_events` is refused, because that call returns every decision and measures no retrieval. Isolated mode keeps one database per task arm and holds only that task's decision, so it does not measure ranking either.
+
+Before any agent runs, `prepare` performs the default read once per task and records `retrieval_hit` (the full decision was returned in the memory section) and `retrieval_rank`, prints the hit count, and warns when it is zero. A miss is a measurement, not an error. For `context_pack`, `recent_event_leak` records whether the seeded decision was also visible through `recent_events`; that mode measures search plus recency, not search alone.
+
+At this revision, the default read hit 10/10 tasks at rank 1 for `retrieve_memory` and `context_pack` with `--shared-db` (30 stored decisions, no recent-event leak). That only shows the memory arm is wired correctly. The set is too easy to separate retrieval methods, so it says nothing about lexical versus dense search. No agent was run.
+
+Disable any globally configured AllBrain MCP server, and any other persistent memory, in the agent client for both arms. Otherwise the `no_memory` arm can read real memories and the comparison is contaminated. The harness cannot detect this.
 
 Write `dispatches.json` as paired records:
 
@@ -150,7 +164,7 @@ Write `dispatches.json` as paired records:
 uv run python scripts/agent_memory_pilot.py finalize --root <run-root> --temp-root <temp-dir>
 ```
 
-Paired `finalize` grades both arms independently with the unchanged hidden subprocess grader, preserves per-case and raw MCP call records, records outcome events through MCP, and writes `results.json` with per-task `paired_status` (`both_pass`, `memory_only`, `no_memory_only`, `both_fail`), pass counts/rates, `paired_diff`, `both_pass`/`memory_only` (`b`)/`no_memory_only` (`c`)/`both_fail` counts, `elapsed_delta_seconds`, and exact two-sided McNemar `p` from `math.comb`. The `interpretation` string refuses significance claims whenever `n < 20` paired tasks or `p >= 0.05`.
+`finalize` refuses to run when the manifest no longer matches the recorded `manifest_sha256`, or when the platform, Python, or dependency versions differ. Paired `finalize` grades both arms independently with the unchanged hidden subprocess grader, preserves per-case and raw MCP call records, records outcome events through MCP, and writes `results.json` with per-task `paired_status` (`both_pass`, `memory_only`, `no_memory_only`, `both_fail`), pass counts/rates, `paired_diff`, `both_pass`/`memory_only` (`b`)/`no_memory_only` (`c`)/`both_fail` counts, `elapsed_delta_seconds`, and exact two-sided McNemar `p` from `math.comb`. The `interpretation` string refuses significance claims whenever `n < 20` paired tasks or `p >= 0.05`.
 
 ### Sample-size threshold
 
