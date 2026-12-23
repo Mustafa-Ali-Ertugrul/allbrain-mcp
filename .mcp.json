@@ -11,9 +11,7 @@
         "--project",
         ".",
         "--agent",
-        "claude-code",
-        "--db-path",
-        ".allbrain.db"
+        "claude-code"
       ],
       "cwd": ".",
       "env": {

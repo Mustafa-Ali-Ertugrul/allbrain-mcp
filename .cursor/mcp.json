@@ -11,9 +11,7 @@
         "--project",
         ".",
         "--agent",
-        "cursor",
-        "--db-path",
-        ".allbrain.db"
+        "cursor"
       ],
       "cwd": ".",
       "env": {

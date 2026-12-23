@@ -11,9 +11,7 @@
         "--project",
         ".",
         "--agent",
-        "kiro",
-        "--db-path",
-        ".allbrain.db"
+        "kiro"
       ],
       "cwd": ".",
       "env": {

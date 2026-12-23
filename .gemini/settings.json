@@ -11,9 +11,7 @@
         "--project",
         ".",
         "--agent",
-        "gemini",
-        "--db-path",
-        ".allbrain.db"
+        "gemini"
       ],
       "cwd": ".",
       "env": {

@@ -12,9 +12,7 @@
         "--project",
         ".",
         "--agent",
-        "vscode",
-        "--db-path",
-        ".allbrain.db"
+        "vscode"
       ],
       "cwd": ".",
       "env": {

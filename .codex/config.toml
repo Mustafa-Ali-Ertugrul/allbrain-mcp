@@ -10,8 +10,6 @@ args = [
     ".",
     "--agent",
     "codex",
-    "--db-path",
-    ".allbrain.db",
 ]
 cwd = "."
 startup_timeout_sec = 60
