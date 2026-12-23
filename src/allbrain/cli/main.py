@@ -15,7 +15,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
 from allbrain import __version__
-from allbrain.config import canonicalize_project_path, default_db_path
+from allbrain.config import canonicalize_project_path, default_db_path, find_project_root
 from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 from allbrain.storage.database import open_session, resolve_engine
@@ -189,7 +189,7 @@ def _save_demo_event(project: Path = Path("."), db_path: Path | None = None) -> 
     init_db(engine)
     repo = BrainRepository(engine)
     try:
-        project_path = project.expanduser().resolve()
+        project_path = find_project_root(project).resolve()
         session = repo.create_session(project_path, "cli-onboard")
         task_type = Prompt.ask("Event type", default="task_started")
         task_desc = Prompt.ask("Description", default="Set up AllBrain MCP")
@@ -272,7 +272,7 @@ def onboard(
     console.print("[bold]Step 3/4 - Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        _verify(package_repo_root(), project.resolve(), db_path=(db_path or None))
+        _verify(package_repo_root(), find_project_root(project), db_path=(db_path or None))
     console.print("[green][OK] Verification passed[/green]\n")
 
     # Step 4: first event
@@ -383,7 +383,7 @@ def run_mcp_server(
 ) -> None:
     from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
 
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
 
     if sandbox:
         if db_path is not None:
@@ -457,7 +457,7 @@ def rebuild_snapshots(
     from allbrain.storage.snapshot_repo import SnapshotRepo
 
     resolved_db = _resolve_db(db_path)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     engine = create_engine_for_path(resolved_db)
     init_db(engine)
     repository = BrainRepository(engine)
@@ -506,7 +506,7 @@ def repair_history(
     from allbrain.storage.history_repair import HistoryRepairer, backup_sqlite
 
     resolved_db = (db_path or default_db_path()).expanduser().resolve()
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     sources = list(source_db or sorted(resolved_db.parent.glob(".allbrain-*.db")))
     engine = create_engine_for_path(resolved_db)
     init_db(engine)
@@ -598,7 +598,7 @@ def status(
 ) -> None:
     """Show database path, event count, session count, and backup files."""
     effective_url = _effective_database_url(database_url)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     resolved_db = _resolve_db(db_path)
     backups = [] if effective_url else sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
 
@@ -668,7 +668,7 @@ def events(
 ) -> None:
     """List recent events from project memory (latest first)."""
     resolved_db = _resolve_db(db_path)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
 
     if not resolved_db.exists():
         console.print(f"[red]Database not found: {resolved_db}[/red]")
@@ -862,6 +862,7 @@ def doctor(
     if clients:
         _doctor_clients(project=project, json_output=json_output, db_path=db_path)
         return
+    project = find_project_root(project)
     if inventory or verify:
         _doctor_inventory(project=project, verify=verify, json_output=json_output)
         return
@@ -1199,7 +1200,7 @@ def export_cmd(
     """Export a project's sessions, events, and optional memories to JSONL."""
     from allbrain.storage.history_repair import export_project_jsonl
 
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     engine = resolve_engine(db_path=db_path, database_url=database_url)
     try:
         init_db(engine)
@@ -1246,7 +1247,7 @@ def import_cmd(
             data={
                 "mode": "dry-run",
                 "input": str(input_path),
-                "target_project_path": canonicalize_project_path(project),
+                "target_project_path": canonicalize_project_path(find_project_root(project)),
                 "would_import_sessions": counts["sessions"],
                 "would_import_events": counts["events"],
                 "would_import_memories": counts["memories"],
@@ -1260,7 +1261,7 @@ def import_cmd(
         return
 
     database_url = _effective_database_url(database_url)
-    project_path = canonicalize_project_path(project)
+    project_path = canonicalize_project_path(find_project_root(project))
     engine = resolve_engine(db_path=db_path, database_url=database_url)
     backup_path: Path | None = None
     try:
@@ -1312,34 +1313,58 @@ def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | N
     return None
 
 
-def _candidate_lock_paths(target_file: str, project_path: str | Path) -> list[str]:
+def _relative_lock_candidate(absolute: Path, project_root: Path, *, resolve: bool) -> str | None:
+    try:
+        if resolve:
+            rel = absolute.resolve().relative_to(project_root.resolve())
+        else:
+            lex_abs = Path(os.path.abspath(str(absolute)))
+            lex_root = Path(os.path.abspath(str(project_root)))
+            rel = lex_abs.relative_to(lex_root)
+        return rel.as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _candidate_lock_paths(target_file: str, project_path: str | Path, base_dir: str | Path | None = None) -> list[str]:
     from allbrain.models.schemas import UserInputError
     from allbrain.storage.collab_repository import _normalize_lock_path
 
+    if not target_file or not target_file.strip():
+        return []
     candidates: list[str] = []
     try:
-        rel = Path(target_file).resolve().relative_to(Path(project_path).resolve()).as_posix()
-        norm_rel = _normalize_lock_path(rel)
-        if norm_rel:
-            candidates.append(norm_rel)
+        raw = Path(target_file).expanduser()
+        base = Path(base_dir).expanduser() if base_dir is not None else Path.cwd()
+        absolute = raw if raw.is_absolute() else base / raw
+        for resolve in (True, False):
+            rel = _relative_lock_candidate(absolute, Path(project_path), resolve=resolve)
+            norm_rel = _normalize_lock_path(rel) if rel is not None else ""
+            if norm_rel and norm_rel not in candidates:
+                candidates.append(norm_rel)
     except (OSError, ValueError, UserInputError):
         pass
-    try:
-        norm_raw = _normalize_lock_path(target_file)
-        if norm_raw and norm_raw not in candidates:
-            candidates.append(norm_raw)
-    except UserInputError:
-        pass
+    if base_dir is None:
+        try:
+            norm_raw = _normalize_lock_path(target_file)
+            if norm_raw and norm_raw not in candidates:
+                candidates.append(norm_raw)
+        except UserInputError:
+            pass
     return candidates
 
 
 def _lock_conflicts(
-    repo: BrainRepository, project_path: str | Path, agent: str, target_file: str
+    repo: BrainRepository,
+    project_path: str | Path,
+    agent: str,
+    target_file: str,
+    base_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Active path locks on target_file held by another agent (shared by both pre-edit modes)."""
     from allbrain.storage.collab_repository import _paths_overlap
 
-    candidates = _candidate_lock_paths(target_file, project_path)
+    candidates = _candidate_lock_paths(target_file, project_path, base_dir)
     locks = repo.collab.list_active_locks(project_path)
     return [
         lock
@@ -1398,6 +1423,7 @@ def _hook_pre_edit(
     project_path: str | Path,
     agent: str,
     target_file: str | None,
+    base_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not target_file:
         return {
@@ -1409,7 +1435,7 @@ def _hook_pre_edit(
             "conflicts": [],
         }, 0
 
-    conflicts = _lock_conflicts(repo, project_path, agent, target_file)
+    conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     if conflicts:
         return {
             "event": "pre-edit",
@@ -1438,6 +1464,7 @@ def _hook_post_tool(
     *,
     session: Any = None,
     event_type: str | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     from allbrain.events import EventType
 
@@ -1446,8 +1473,9 @@ def _hook_post_tool(
     tool_name = str(payload.get("tool_name") or payload.get("tool") or "hook")
     ok = bool(payload.get("ok", True))
     event_payload: dict[str, Any] = {"tool_name": tool_name, "ok": ok}
-    if target_file:
-        event_payload["file_path"] = target_file
+    stored_file = _project_relative_path(target_file, project_path, base_dir) if target_file else target_file
+    if stored_file:
+        event_payload["file_path"] = stored_file
     if payload.get("summary"):
         event_payload["summary"] = str(payload["summary"])[:200]
     recorded = repo.append_event(
@@ -1455,7 +1483,7 @@ def _hook_post_tool(
         session_id=session.id or 0,
         type=event_type or EventType.TOOL_CALL_OUTCOME.value,
         source="hook",
-        file_path=target_file,
+        file_path=stored_file,
         agent_id=agent,
         payload=event_payload,
     )
@@ -1798,10 +1826,14 @@ def _claude_session_start(
 
 
 def _claude_stop(
-    payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
+    payload: dict[str, Any],
+    project: Path,
+    db_path: Path | None,
+    database_url: str | None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Stop hook: decision only. It never closes sessions; Stop fires after every turn, not at session end."""
-    reasons = _stop_reasons(payload, project, db_path, database_url)
+    reasons = _stop_reasons(payload, project, db_path, database_url, base_dir)
     if reasons:
         return {"decision": "block", "reason": _join_stop_reasons(reasons)}
     return {}
@@ -1831,10 +1863,11 @@ def _claude_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _project_relative_path(target_file: str, project_path: str | Path) -> str:
+def _project_relative_path(target_file: str, project_path: str | Path, base_dir: str | Path | None = None) -> str:
     root = Path(project_path)
     raw = Path(target_file)
-    absolute = raw if raw.is_absolute() else root / raw
+    base = Path(base_dir) if base_dir is not None else root
+    absolute = raw if raw.is_absolute() else base / raw
     try:
         return absolute.resolve().relative_to(root.resolve()).as_posix()
     except (OSError, ValueError):
@@ -1842,7 +1875,13 @@ def _project_relative_path(target_file: str, project_path: str | Path) -> str:
 
 
 def _claude_post_tool(
-    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None, payload: dict[str, Any], target: str
+    repo: BrainRepository,
+    project_path: Path,
+    agent: str,
+    claude_sid: str | None,
+    payload: dict[str, Any],
+    target: str,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """PostToolUse: record a file_modified event on this Claude session's own hook row."""
     from allbrain.events import EventType
@@ -1852,7 +1891,7 @@ def _claude_post_tool(
         repo,
         project_path,
         agent,
-        _project_relative_path(target, project_path),
+        _project_relative_path(target, project_path, base_dir),
         payload,
         session=session,
         event_type=EventType.FILE_MODIFIED.value,
@@ -1872,13 +1911,18 @@ def _safe_warning_path(path: str) -> str | None:
 
 
 def _claude_pre_edit(
-    repo: BrainRepository, project_path: Path, agent: str, claude_sid: str | None, target_file: str
+    repo: BrainRepository,
+    project_path: Path,
+    agent: str,
+    claude_sid: str | None,
+    target_file: str,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """PreToolUse (edit tools): deny on another agent's path lock; else warn about recent Claude-hook edits."""
     from allbrain.events import EventType
 
     try:
-        conflicts = _lock_conflicts(repo, project_path, agent, target_file)
+        conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     except Exception as exc:  # fail open: a lock-check crash must not block all editing
         typer.echo(f"allbrain hook: lock check failed: {exc!r}", err=True)
         return {}
@@ -1944,22 +1988,30 @@ _CLAUDE_STALE_READ_REASON = (
 )
 
 
-def _latest_by_path(project_path: Path, items: list[tuple[str, datetime]]) -> dict[str, datetime]:
+def _latest_by_path(
+    project_path: Path, items: list[tuple[str, datetime]], base_dir: str | Path | None = None
+) -> dict[str, datetime]:
     """Latest timestamp per safe project-relative path."""
     latest: dict[str, datetime] = {}
     for raw, when in items:
-        path = _safe_warning_path(_project_relative_path(raw, project_path))
+        path = _safe_warning_path(_project_relative_path(raw, project_path, base_dir))
         if path is not None:
             latest[path] = max(when, latest.get(path, when))
     return latest
 
 
-def _stale_read_files(repo: BrainRepository, project_path: Path, claude_sid: str | None, scan: _TurnScan) -> list[str]:
+def _stale_read_files(
+    repo: BrainRepository,
+    project_path: Path,
+    claude_sid: str | None,
+    scan: _TurnScan,
+    base_dir: str | Path | None = None,
+) -> list[str]:
     """Files this turn read and then changed by another Claude hook session (not by this one) before now."""
     from allbrain.events import EventType
 
-    reads = _latest_by_path(project_path, scan.reads)
-    own_edits = _latest_by_path(project_path, scan.edits)
+    reads = _latest_by_path(project_path, scan.reads, base_dir)
+    own_edits = _latest_by_path(project_path, scan.edits, base_dir)
     # A file this session edited after reading it is its own change, not a stale read.
     watched = {path: when for path, when in reads.items() if path not in own_edits or own_edits[path] <= when}
     if not watched:
@@ -1992,7 +2044,12 @@ def _stale_read_files(repo: BrainRepository, project_path: Path, claude_sid: str
 
 
 def _stale_read_stop_reason(
-    scan: _TurnScan, payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None
+    scan: _TurnScan,
+    payload: dict[str, Any],
+    project: Path,
+    db_path: Path | None,
+    database_url: str | None,
+    base_dir: str | Path | None = None,
 ) -> str | None:
     """Stop check: block once when a file read this turn changed in another session after the read. Never raises."""
     if not scan.reads:  # no DB access unless the turn read a file
@@ -2003,7 +2060,7 @@ def _stale_read_stop_reason(
         engine = resolve_engine(db_path=db_path, database_url=database_url)
         init_db(engine)
         repo = BrainRepository(engine, owns_engine=False)
-        files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan)
+        files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan, base_dir)
     except Exception:  # a DB problem must not suppress the other Stop checks
         return None
     finally:
@@ -2014,7 +2071,13 @@ def _stale_read_stop_reason(
     return _CLAUDE_STALE_READ_REASON.format(files=", ".join(json.dumps(path) for path in files))
 
 
-def _stop_reasons(payload: dict[str, Any], project: Path, db_path: Path | None, database_url: str | None) -> list[str]:
+def _stop_reasons(
+    payload: dict[str, Any],
+    project: Path,
+    db_path: Path | None,
+    database_url: str | None,
+    base_dir: str | Path | None = None,
+) -> list[str]:
     """Every Stop reason that applies to this turn, in order: edit/no-edit/scope, then stale read. Never raises."""
     if payload.get("stop_hook_active") is True:
         return []
@@ -2026,7 +2089,7 @@ def _stop_reasons(payload: dict[str, Any], project: Path, db_path: Path | None, 
     except (OSError, ValueError):
         return []
     reasons = _turn_block_reasons(scan)
-    stale = _stale_read_stop_reason(scan, payload, project, db_path, database_url)
+    stale = _stale_read_stop_reason(scan, payload, project, db_path, database_url, base_dir)
     if stale is not None:
         reasons.append(stale)
     return reasons
@@ -2040,13 +2103,14 @@ def _run_claude_hook(
     db_path: Path | None,
     database_url: str | None,
     target_file: str | None,
+    base_dir: Path | None = None,
 ) -> None:
     """Claude Code command hook: JSON on stdout, always exit 0; any failure allows the stop."""
     response: dict[str, Any] = {}
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     if event == "stop":  # decision first; the heartbeat refresh after it is best-effort and cannot change it
         try:
-            response = _claude_stop(payload, project, db_path, database_url)
+            response = _claude_stop(payload, project, db_path, database_url, base_dir)
         except Exception:  # hooks must never crash the user's session
             response = {}
         _heartbeat_claude_hook(project, agent, claude_sid, db_path, database_url)
@@ -2066,9 +2130,9 @@ def _run_claude_hook(
         if event == "session-start":
             response = _claude_session_start(repo, project_path, agent, claude_sid)
         elif event == "pre-edit":
-            response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file))
+            response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
         elif event == "post-tool":
-            response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file))
+            response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file), base_dir)
         else:
             response = _claude_session_end(repo, project_path, agent, claude_sid)
     except Exception:  # hooks must never crash the user's session
@@ -2113,9 +2177,16 @@ def hook(
     if project is None:
         cwd = payload.get("cwd") if claude else None
         project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
+    hook_cwd = project
+    hook_base_dir: Path | None = None
+    with suppress(OSError):
+        resolved_cwd = hook_cwd.expanduser().resolve(strict=False)
+        project = find_project_root(hook_cwd)
+        if resolved_cwd != project:
+            hook_base_dir = hook_cwd
     target_file = _extract_hook_file(file, payload)
     if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
-        _run_claude_hook(normalized, project, agent, payload, db_path, database_url, target_file)
+        _run_claude_hook(normalized, project, agent, payload, db_path, database_url, target_file, hook_cwd)
         return
     project_path = canonicalize_project_path(project)
 
@@ -2127,9 +2198,9 @@ def hook(
         if normalized == "session-start":
             result = _hook_session_start(repo, project_path, agent)
         elif normalized == "pre-edit":
-            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file)
+            result, exit_code = _hook_pre_edit(repo, project_path, agent, target_file, hook_base_dir)
         elif normalized == "post-tool":
-            result = _hook_post_tool(repo, project_path, agent, target_file, payload)
+            result = _hook_post_tool(repo, project_path, agent, target_file, payload, base_dir=hook_cwd)
         else:
             result = _hook_stop(repo, project_path, agent)
     finally:
