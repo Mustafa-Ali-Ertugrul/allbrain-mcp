@@ -261,3 +261,201 @@ def test_multiple_alembic_version_rows_refused_without_backup(tmp_path: Path) ->
     with sqlite3.connect(db_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM alembic_version").fetchone() == (2,)
     assert _backups(db_path) == []
+
+
+_RECEIPT_TABLE_SQL = """
+CREATE TABLE agentmessagereceiptrecord (
+  id VARCHAR NOT NULL,
+  project_id INTEGER NOT NULL,
+  message_id VARCHAR NOT NULL,
+  agent_id VARCHAR NOT NULL,
+  read_at DATETIME,
+  acked_at DATETIME,
+  created_at DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT uq_agentmessagereceipt_message_agent UNIQUE (message_id, agent_id),
+  FOREIGN KEY(project_id) REFERENCES project (id),
+  FOREIGN KEY(message_id) REFERENCES agentmessagerecord (id)
+)
+"""
+
+_RECEIPT_INDEXES = {
+    "ix_agentmessagereceiptrecord_project_id": "project_id",
+    "ix_agentmessagereceiptrecord_message_id": "message_id",
+    "ix_agentmessagereceiptrecord_agent_id": "agent_id",
+    "ix_agentmessagereceiptrecord_created_at": "created_at",
+}
+
+
+def _create_pre_0011_receipt_table(connection: Any, *, indexes: tuple[str, ...], bogus_column: bool = False) -> None:
+    sql = _RECEIPT_TABLE_SQL
+    if bogus_column:
+        sql = sql.replace("created_at DATETIME NOT NULL,", "created_at DATETIME NOT NULL, bogus TEXT,")
+    connection.execute(text(sql))
+    for name in indexes:
+        connection.execute(text(f"CREATE INDEX {name} ON agentmessagereceiptrecord ({_RECEIPT_INDEXES[name]})"))
+
+
+def _add_project_legacy(connection: Any, project_id: int, path: str) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at) "
+            "VALUES (:id, :path, :name, '2026-01-01', '2026-01-01')"
+        ),
+        {"id": project_id, "path": path, "name": f"project-{project_id}"},
+    )
+
+
+def test_pre_0011_drifted_receipt_table_refused_without_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "drifted-0010.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0010_event_aborted_status")
+    with engine.begin() as connection:
+        _create_pre_0011_receipt_table(connection, indexes=(), bogus_column=True)
+    engine.dispose()
+
+    for _attempt in range(2):
+        engine = create_engine_for_path(db_path)
+        try:
+            with pytest.raises(_RECEIPT_MIGRATION.ReceiptSchemaError, match="unexpected column 'bogus'") as exc_info:
+                init_db(engine)
+            assert all("is missing from" not in violation for violation in exc_info.value.violations)
+        finally:
+            engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    assert _snapshot(probe)["revision"] == "0010_event_aborted_status"
+    probe.dispose()
+    assert _backups(db_path) == []
+
+
+def test_pre_0011_receipt_table_missing_one_index_still_upgrades(tmp_path: Path) -> None:
+    db_path = tmp_path / "indexed-0010.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0010_event_aborted_status")
+    present = tuple(name for name in _RECEIPT_INDEXES if name != "ix_agentmessagereceiptrecord_agent_id")
+    with engine.begin() as connection:
+        _create_pre_0011_receipt_table(connection, indexes=present)
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _HEAD
+            indexes = {
+                row[0]
+                for row in connection.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agentmessagereceiptrecord'"
+                    )
+                ).fetchall()
+            }
+        assert "ix_agentmessagereceiptrecord_agent_id" in indexes
+    finally:
+        engine.dispose()
+    assert len(_backups(db_path)) == 1
+
+
+def test_pre_0011_without_receipt_table_still_upgrades(tmp_path: Path) -> None:
+    db_path = tmp_path / "no-receipt-0010.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0010_event_aborted_status")
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _HEAD
+            tables = {
+                row[0]
+                for row in connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'table'")).fetchall()
+            }
+        assert "agentmessagereceiptrecord" in tables
+    finally:
+        engine.dispose()
+    assert len(_backups(db_path)) == 1
+
+
+def test_pre_0009_duplicate_trailing_slash_key_refused_without_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "broken-0008.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0008_project_path_identity")
+    with engine.begin() as connection:
+        _add_project(connection, 1, "C:/foo")
+        _add_project(connection, 2, "C:/foo/")
+    engine.dispose()
+
+    for _attempt in range(2):
+        engine = create_engine_for_path(db_path)
+        try:
+            with pytest.raises(ValueError, match="duplicate canonical key"):
+                init_db(engine)
+        finally:
+            engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    assert _snapshot(probe)["revision"] == "0008_project_path_identity"
+    probe.dispose()
+    assert _backups(db_path) == []
+
+
+def test_pre_0009_case_and_separator_variant_matches_baseline(tmp_path: Path) -> None:
+    db_path = tmp_path / "merged-0007.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0007_queue_project_scope")
+    with engine.begin() as connection:
+        _add_project(connection, 1, "C:/foo")
+        _add_project(connection, 2, "C:\\foo")
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        snapshot = _snapshot(engine)
+    finally:
+        engine.dispose()
+    assert snapshot["revision"] == _HEAD
+    assert snapshot["projects"] == [(1, "C:/foo")]
+    assert len(_backups(db_path)) == 1
+
+
+def test_pre_0009_three_row_mixed_variants_matches_baseline(tmp_path: Path) -> None:
+    db_path = tmp_path / "mixed-0007.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0007_queue_project_scope")
+    with engine.begin() as connection:
+        _add_project(connection, 1, "c:/foo")
+        _add_project(connection, 2, "C:/foo")
+        _add_project(connection, 3, "C:/foo/")
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        snapshot = _snapshot(engine)
+    finally:
+        engine.dispose()
+    assert snapshot["revision"] == _HEAD
+    assert snapshot["projects"] == [(1, "c:/foo"), (3, "C:/foo/")]
+    assert len(_backups(db_path)) == 1
+
+
+def test_0001_duplicate_trailing_slash_key_skips_preflight_check(tmp_path: Path) -> None:
+    db_path = tmp_path / "dup-0001.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0001_initial")
+    with engine.begin() as connection:
+        _add_project_legacy(connection, 1, "C:/foo")
+        _add_project_legacy(connection, 2, "C:/foo/")
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        with pytest.raises(ValueError, match="duplicate canonical key"):
+            init_db(engine)
+    finally:
+        engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    assert _snapshot(probe) == {
+        "revision": "0012_receipt_schema_validation",
+        "projects": [(1, "C:/foo"), (2, "C:/foo/")],
+        "events": [],
+    }
+    probe.dispose()
+    assert len(_backups(db_path)) == 1

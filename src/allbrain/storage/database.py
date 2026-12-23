@@ -257,7 +257,7 @@ _PRE_0013_KEY_REVISIONS = frozenset(
         "0012_receipt_schema_validation",
     }
 )
-"""Revisions after the destructive merges whose pending ``0013`` key check can fail."""
+"""Revisions after the destructive 0008/0009 merges whose pending ``0013`` key check can fail."""
 
 
 def _run_merge_preflight(engine: Engine) -> None:
@@ -279,6 +279,21 @@ def _run_0012_receipt_schema_preflight(engine: Engine) -> None:
         raise migration.ReceiptSchemaError(violations)
 
 
+def _run_pre_0011_receipt_schema_preflight(engine: Engine) -> None:
+    """Preflight 0012 drift for older DBs, ignoring indexes that 0011 creates."""
+    migration = importlib.import_module("allbrain.storage.migrations.versions.0012_receipt_schema_validation")
+    with engine.connect() as connection:
+        if migration._RECEIPT_TABLE not in set(inspect(connection).get_table_names()):
+            return
+        violations = migration._validate_agent_message_receipt_schema(connection)
+    repaired_indexes = {
+        f"index {name!r} is missing from {migration._RECEIPT_TABLE}" for name in migration._EXPECTED_INDEXES
+    }
+    remaining = [violation for violation in violations if violation not in repaired_indexes]
+    if remaining:
+        raise migration.ReceiptSchemaError(remaining)
+
+
 def _run_0013_canonical_key_preflight(engine: Engine) -> None:
     migration = importlib.import_module("allbrain.storage.migrations.versions.0013_canonical_key")
     with engine.connect() as connection:
@@ -292,13 +307,44 @@ def _run_0013_canonical_key_preflight(engine: Engine) -> None:
             migration._validate_existing_key_schema(connection, rows)
 
 
+def _pre_0009_projects_are_stable(engine: Engine) -> bool:
+    """Return True when pending 0008/0009 merges would leave every project row unchanged."""
+    migration9 = importlib.import_module("allbrain.storage.migrations.versions.0009_project_path_codec_identity")
+    migration8 = importlib.import_module("allbrain.storage.migrations.versions.0008_project_path_identity")
+    with engine.connect() as connection:
+        inspector = inspect(connection)
+        if "project" not in set(inspector.get_table_names()):
+            return False
+        columns = {column["name"] for column in inspector.get_columns("project")}
+        if "next_event_position" not in columns:
+            # 0001_initial lacks this column, so 0009's grouping helper cannot
+            # run; skip the pre-backup key check and let 0013 remain the backstop.
+            return False
+        groups = migration9._collect_project_groups(connection)
+    for members in groups.values():
+        if len(members) != 1:
+            return False
+        member = members[0]
+        if member["repair"] is not None:
+            return False
+        if migration8._has_mojibake_markers(member["path"]):
+            return False
+    return True
+
+
 def _run_pre_backup_preflights(engine: Engine, current_revision: str, pending_revisions: set[str]) -> None:
     """Run every read-only check for pending migrations before any backup is written."""
     if "0014_merge_preflight_guard" in pending_revisions:
         _run_merge_preflight(engine)
-    if current_revision == "0011_message_receipts" and "0012_receipt_schema_validation" in pending_revisions:
-        _run_0012_receipt_schema_preflight(engine)
-    if current_revision in _PRE_0013_KEY_REVISIONS and "0013_canonical_key" in pending_revisions:
+    if "0012_receipt_schema_validation" in pending_revisions:
+        if current_revision == "0011_message_receipts":
+            _run_0012_receipt_schema_preflight(engine)
+        elif "0011_message_receipts" in pending_revisions:
+            _run_pre_0011_receipt_schema_preflight(engine)
+    if "0013_canonical_key" in pending_revisions and (
+        current_revision in _PRE_0013_KEY_REVISIONS
+        or ("0009_project_path_codec_identity" in pending_revisions and _pre_0009_projects_are_stable(engine))
+    ):
         _run_0013_canonical_key_preflight(engine)
 
 
