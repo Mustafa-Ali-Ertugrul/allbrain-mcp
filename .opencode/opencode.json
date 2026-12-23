@@ -13,9 +13,7 @@
         "--project",
         ".",
         "--agent",
-        "opencode",
-        "--db-path",
-        ".allbrain.db"
+        "opencode"
       ],
       "enabled": true,
       "timeout": 120000

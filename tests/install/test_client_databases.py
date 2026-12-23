@@ -240,3 +240,32 @@ def test_install_passes_explicit_database_to_probe(monkeypatch, tmp_path: Path) 
     installer.main(["claude", "--project", str(tmp_path), "--db-path", str(database), "--verify", "--force"])
 
     assert verified == [database]
+
+
+def test_tracked_client_configs_use_default_database() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    tracked = (
+        ("claude", repo_root / ".mcp.json", "mcpServers"),
+        ("codex", repo_root / ".codex" / "config.toml", ""),
+        ("opencode", repo_root / ".opencode" / "opencode.json", "mcp"),
+        ("cursor", repo_root / ".cursor" / "mcp.json", "mcpServers"),
+        ("gemini", repo_root / ".gemini" / "settings.json", "mcpServers"),
+        ("vscode", repo_root / ".vscode" / "mcp.json", "servers"),
+        ("kiro", repo_root / ".kiro" / "settings" / "mcp.json", "mcpServers"),
+    )
+
+    for client_name, path, container in tracked:
+        assert path.is_file(), f"missing tracked client config: {path}"
+        if path.suffix == ".toml":
+            parsed = clients._parse_codex_toml(path)
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            parsed = clients._parse_json_allbrain(data[container]["allbrain"])
+        assert parsed is not None and parsed["configured"], client_name
+        assert parsed["db_path"] is None, f"{client_name} ({path.name}) must not hardcode --db-path"
+        assert not any(tok == "--db-path" or tok.startswith("--db-path=") for tok in parsed["args"]), client_name
+
+    groups = clients.database_usage(repo_root)
+    assert len(groups) == 1
+    assert groups[0]["key"] == clients.database_key(Path.home() / ".allbrain" / "allbrain.db")
+    assert set(groups[0]["clients"]) == {name for name, _, _ in tracked}
