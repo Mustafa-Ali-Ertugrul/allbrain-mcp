@@ -749,3 +749,526 @@ def test_verify_ignores_git_root_outside_allowed_roots(tmp_path: Path, monkeypat
     )
     assert result.exit_code == 0, result.output
     assert captured["project"].resolve() == sub.resolve()
+
+
+# ---------------------------------------------------------------------------
+# install, direct installer_main, onboard step 2, doctor --clients,
+# restart, and uninstall project-root binding
+# ---------------------------------------------------------------------------
+
+
+def _isolate_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    home = tmp_path / "fake_home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    return home
+
+
+def _make_nested_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
+    outer = tmp_path / "outer"
+    (outer / ".git").mkdir(parents=True)
+    inner = outer / "packages" / "inner"
+    (inner / ".git").mkdir(parents=True)
+    sub = inner / "src" / "app"
+    sub.mkdir(parents=True)
+    return outer, inner, sub
+
+
+def _make_disallowed_git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    import allbrain.config as cfg
+
+    outer = tmp_path / "outer"
+    (outer / ".git").mkdir(parents=True)
+    allowed = outer / "allowed"
+    sub = allowed / "src"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "_ALLOWED_PROJECT_ROOTS", [cfg._normalize_path_for_compare(allowed)])
+    return outer, allowed, sub
+
+
+def _read_mcp_project_arg(mcp_json: Path) -> Path:
+    data = json.loads(mcp_json.read_text(encoding="utf-8"))
+    server = data["mcpServers"]["allbrain"]
+    args = server["args"]
+    start_idx = args.index("start")
+    project_arg = Path(args[args.index("--project", start_idx) + 1]).resolve()
+    assert Path(server["cwd"]).resolve() == project_arg
+    return project_arg
+
+
+def _write_mcp_allbrain(project: Path, db_path: Path, *, extra_servers: dict[str, Any] | None = None) -> Path:
+    servers: dict[str, Any] = dict(extra_servers or {})
+    servers["allbrain"] = {
+        "command": "uv",
+        "args": ["run", "allbrain", "start", "--project", str(project), "--db-path", str(db_path)],
+        "cwd": str(project),
+    }
+    path = project / ".mcp.json"
+    path.write_text(json.dumps({"mcpServers": servers}, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_codex_allbrain(project: Path, db_path: Path) -> Path:
+    path = project / ".codex" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "[mcp_servers.allbrain]\n"
+        'command = "uv"\n'
+        f'args = ["run", "allbrain", "start", "--project", {json.dumps(str(project))}, '
+        f'"--db-path", {json.dumps(str(db_path))}]\n'
+        f"cwd = {json.dumps(str(project))}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_install_from_subfolder_binds_to_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "shared.db"
+
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["install", "claude", "codex", "--project", str(sub), "--db-path", str(db_file), "--force"],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert (root / ".mcp.json").is_file()
+    assert (root / ".codex" / "config.toml").is_file()
+    assert _read_mcp_project_arg(root / ".mcp.json") == root.resolve()
+    assert not (sub / ".mcp.json").exists()
+    assert not (sub / ".codex" / "config.toml").exists()
+
+    # Default --project (.) when cwd is a subfolder
+    (root / ".mcp.json").unlink()
+    monkeypatch.chdir(sub)
+    res_cwd = runner.invoke(
+        cli_main.app,
+        ["install", "claude", "--db-path", str(db_file), "--force"],
+    )
+    assert res_cwd.exit_code == 0, res_cwd.output
+    assert (root / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(root / ".mcp.json") == root.resolve()
+    assert not (sub / ".mcp.json").exists()
+
+
+def test_install_boundaries_non_git_nested_and_disallowed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    db_file = tmp_path / "shared.db"
+
+    # Outside git repo keeps original path
+    plain = tmp_path / "plain" / "nested"
+    plain.mkdir(parents=True)
+    res_plain = runner.invoke(
+        cli_main.app,
+        ["install", "claude", "--project", str(plain), "--db-path", str(db_file), "--force"],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert (plain / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(plain / ".mcp.json") == plain.resolve()
+
+    # Nested git repo binds to inner root, not outer
+    outer, inner, sub = _make_nested_repo(tmp_path / "nested_case")
+    res_nested = runner.invoke(
+        cli_main.app,
+        ["install", "claude", "--project", str(sub), "--db-path", str(db_file), "--force"],
+    )
+    assert res_nested.exit_code == 0, res_nested.output
+    assert (inner / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(inner / ".mcp.json") == inner.resolve()
+    assert not (outer / ".mcp.json").exists()
+    assert not (sub / ".mcp.json").exists()
+
+    # Git root outside allowed roots stays on subfolder
+    outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "disallowed_case", monkeypatch)
+    res_dis = runner.invoke(
+        cli_main.app,
+        ["install", "claude", "--project", str(sub_dis), "--db-path", str(db_file), "--force"],
+    )
+    assert res_dis.exit_code == 0, res_dis.output
+    assert (sub_dis / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(sub_dis / ".mcp.json") == sub_dis.resolve()
+    assert not (outer_dis / ".mcp.json").exists()
+
+
+def test_direct_installer_main_binds_subfolder_and_respects_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from allbrain.install import main as installer_main
+
+    _isolate_home(monkeypatch, tmp_path)
+    db_file = tmp_path / "direct.db"
+
+    root, sub = _make_repo(tmp_path / "direct_repo")
+    installer_main(["claude", "--project", str(sub), "--db-path", str(db_file), "--force"])
+    assert (root / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(root / ".mcp.json") == root.resolve()
+    assert not (sub / ".mcp.json").exists()
+
+    plain = tmp_path / "direct_plain" / "leaf"
+    plain.mkdir(parents=True)
+    installer_main(["claude", "--project", str(plain), "--db-path", str(db_file), "--force"])
+    assert (plain / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(plain / ".mcp.json") == plain.resolve()
+
+    outer, inner, nested_sub = _make_nested_repo(tmp_path / "direct_nested")
+    installer_main(["claude", "--project", str(nested_sub), "--db-path", str(db_file), "--force"])
+    assert (inner / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(inner / ".mcp.json") == inner.resolve()
+    assert not (outer / ".mcp.json").exists()
+
+    outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "direct_disallowed", monkeypatch)
+    installer_main(["claude", "--project", str(sub_dis), "--db-path", str(db_file), "--force"])
+    assert (sub_dis / ".mcp.json").is_file()
+    assert _read_mcp_project_arg(sub_dis / ".mcp.json") == sub_dis.resolve()
+    assert not (outer_dis / ".mcp.json").exists()
+
+
+def test_onboard_step2_passes_repo_root_to_installer_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.install as install_pkg
+
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "onboard.db"
+    install_calls: list[list[str]] = []
+    verify_projects: list[Path] = []
+
+    monkeypatch.setattr(install_pkg, "main", lambda argv: install_calls.append(list(argv)))
+    monkeypatch.setattr(install_pkg, "verify", lambda _repo, proj, **_kw: verify_projects.append(proj))
+
+    # Explicit --project pointing to subfolder
+    confirm_answers = iter([False, False])
+    monkeypatch.setattr(cli_main.Confirm, "ask", lambda *args, **kwargs: next(confirm_answers))
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["onboard", "--codex", "--project", str(sub), "--db-path", str(db_file)],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    proj_idx = install_calls[-1].index("--project") + 1
+    assert Path(install_calls[-1][proj_idx]).resolve() == root.resolve()
+    assert verify_projects[-1].resolve() == root.resolve()
+
+    # Default --project (.) when cwd is subfolder
+    monkeypatch.chdir(sub)
+    confirm_answers = iter([False, False])
+    res_cwd = runner.invoke(
+        cli_main.app,
+        ["onboard", "--codex", "--db-path", str(db_file)],
+    )
+    assert res_cwd.exit_code == 0, res_cwd.output
+    proj_idx = install_calls[-1].index("--project") + 1
+    assert Path(install_calls[-1][proj_idx]).resolve() == root.resolve()
+    assert verify_projects[-1].resolve() == root.resolve()
+
+
+def test_onboard_step2_boundaries_non_git_nested_and_disallowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import allbrain.install as install_pkg
+
+    _isolate_home(monkeypatch, tmp_path)
+    db_file = tmp_path / "onboard.db"
+    install_calls: list[list[str]] = []
+    monkeypatch.setattr(install_pkg, "main", lambda argv: install_calls.append(list(argv)))
+    monkeypatch.setattr(install_pkg, "verify", lambda *args, **kwargs: None)
+
+    def _run_onboard(target: Path) -> Path:
+        answers = iter([False, False])
+        monkeypatch.setattr(cli_main.Confirm, "ask", lambda *args, **kwargs: next(answers))
+        res = runner.invoke(
+            cli_main.app,
+            ["onboard", "--codex", "--project", str(target), "--db-path", str(db_file)],
+        )
+        assert res.exit_code == 0, res.output
+        argv = install_calls[-1]
+        return Path(argv[argv.index("--project") + 1]).resolve()
+
+    plain = tmp_path / "plain" / "sub"
+    plain.mkdir(parents=True)
+    assert _run_onboard(plain) == plain.resolve()
+
+    _outer, inner, nested_sub = _make_nested_repo(tmp_path / "nested")
+    assert _run_onboard(nested_sub) == inner.resolve()
+
+    _outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "disallowed", monkeypatch)
+    assert _run_onboard(sub_dis) == sub_dis.resolve()
+
+
+def test_doctor_clients_from_subfolder_inspects_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.ops.clients as ops_clients
+
+    _isolate_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(ops_clients, "list_allbrain_processes", lambda: [])
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "shared.db"
+    _write_mcp_allbrain(root, db_file)
+
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["doctor", "--clients", "--project", str(sub), "--json"],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    report = json.loads(res_explicit.output)
+    assert Path(report["project"]).resolve() == root.resolve()
+    claude = next(c for c in report["clients"] if c["client"] == "claude")
+    assert claude["status"] == "configured"
+
+    # Default --project (.) when cwd is subfolder
+    monkeypatch.chdir(sub)
+    res_cwd = runner.invoke(cli_main.app, ["doctor", "--clients", "--json"])
+    assert res_cwd.exit_code == 0, res_cwd.output
+    report_cwd = json.loads(res_cwd.output)
+    assert Path(report_cwd["project"]).resolve() == root.resolve()
+    claude_cwd = next(c for c in report_cwd["clients"] if c["client"] == "claude")
+    assert claude_cwd["status"] == "configured"
+
+
+def test_doctor_clients_boundaries_non_git_nested_and_disallowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import allbrain.ops.clients as ops_clients
+
+    _isolate_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(ops_clients, "list_allbrain_processes", lambda: [])
+    db_file = tmp_path / "shared.db"
+
+    plain = tmp_path / "plain" / "sub"
+    plain.mkdir(parents=True)
+    _write_mcp_allbrain(plain, db_file)
+    res_plain = runner.invoke(cli_main.app, ["doctor", "--clients", "--project", str(plain), "--json"])
+    assert res_plain.exit_code == 0, res_plain.output
+    rep_plain = json.loads(res_plain.output)
+    assert Path(rep_plain["project"]).resolve() == plain.resolve()
+    assert next(c for c in rep_plain["clients"] if c["client"] == "claude")["status"] == "configured"
+
+    outer, inner, nested_sub = _make_nested_repo(tmp_path / "nested")
+    _write_mcp_allbrain(outer, db_file)
+    _write_mcp_allbrain(inner, db_file)
+    res_nested = runner.invoke(cli_main.app, ["doctor", "--clients", "--project", str(nested_sub), "--json"])
+    assert res_nested.exit_code == 0, res_nested.output
+    rep_nested = json.loads(res_nested.output)
+    assert Path(rep_nested["project"]).resolve() == inner.resolve()
+
+    _outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "disallowed", monkeypatch)
+    res_dis = runner.invoke(cli_main.app, ["doctor", "--clients", "--project", str(sub_dis), "--json"])
+    assert res_dis.exit_code == 0, res_dis.output
+    rep_dis = json.loads(res_dis.output)
+    assert Path(rep_dis["project"]).resolve() == sub_dis.resolve()
+
+
+def test_restart_from_subfolder_binds_db_reinstall_and_verify_to_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import allbrain.install as install_pkg
+    import allbrain.ops
+
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    shared_db = tmp_path / "shared.db"
+    _write_mcp_allbrain(root, shared_db)
+
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", lambda: [])
+    monkeypatch.setattr(allbrain.ops, "kill_allbrain_processes", lambda: [])
+    installed: list[tuple[str, Path, Path | None]] = []
+    verified: list[tuple[Path, Path | None]] = []
+    monkeypatch.setattr(
+        install_pkg,
+        "install_client",
+        lambda name, _repo, proj, *_args, **kwargs: installed.append((name, proj, kwargs.get("db_path"))),
+    )
+    monkeypatch.setattr(
+        install_pkg,
+        "verify",
+        lambda _repo, proj, **kwargs: verified.append((proj, kwargs.get("db_path"))),
+    )
+
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["restart", "--all", "--project", str(sub), "--verify"],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert installed and all(proj.resolve() == root.resolve() for _n, proj, _db in installed)
+    assert all(db == shared_db.resolve() for _n, _proj, db in installed)
+    assert verified == [(root.resolve(), shared_db.resolve())]
+
+    # Default --project (.) when cwd is subfolder
+    installed.clear()
+    verified.clear()
+    monkeypatch.chdir(sub)
+    res_cwd = runner.invoke(cli_main.app, ["restart", "--all", "--verify"])
+    assert res_cwd.exit_code == 0, res_cwd.output
+    assert installed and all(proj.resolve() == root.resolve() for _n, proj, _db in installed)
+    assert all(db == shared_db.resolve() for _n, _proj, db in installed)
+    assert verified == [(root.resolve(), shared_db.resolve())]
+
+
+def test_restart_from_subfolder_refuses_split_root_databases_before_killing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import allbrain.ops
+
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    _write_mcp_allbrain(root, tmp_path / "a.db")
+    gemini_cfg = root / ".gemini" / "settings.json"
+    gemini_cfg.parent.mkdir(parents=True, exist_ok=True)
+    gemini_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "allbrain": {
+                        "command": "uv",
+                        "args": ["run", "allbrain", "start", "--db-path", str(tmp_path / "b.db")],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("process lookup/kill must not run on split root DBs")
+
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", _forbidden)
+    monkeypatch.setattr(allbrain.ops, "kill_allbrain_processes", _forbidden)
+
+    res = runner.invoke(cli_main.app, ["restart", "--all", "--project", str(sub)])
+    assert res.exit_code != 0
+    assert "--db-path" in str(res.exception)
+
+
+def test_restart_boundaries_non_git_nested_and_disallowed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.install as install_pkg
+    import allbrain.ops
+
+    _isolate_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(allbrain.ops, "list_allbrain_processes", lambda: [])
+    monkeypatch.setattr(allbrain.ops, "kill_allbrain_processes", lambda: [])
+    db_file = tmp_path / "shared.db"
+    installed: list[Path] = []
+    verified: list[Path] = []
+    monkeypatch.setattr(
+        install_pkg,
+        "install_client",
+        lambda _name, _repo, proj, *_args, **_kwargs: installed.append(proj),
+    )
+    monkeypatch.setattr(
+        install_pkg,
+        "verify",
+        lambda _repo, proj, **_kwargs: verified.append(proj),
+    )
+
+    def _run_restart(target: Path) -> tuple[Path, Path]:
+        installed.clear()
+        verified.clear()
+        res = runner.invoke(
+            cli_main.app,
+            ["restart", "--all", "--project", str(target), "--db-path", str(db_file), "--verify"],
+        )
+        assert res.exit_code == 0, res.output
+        assert len({p.resolve() for p in installed}) == 1
+        return installed[0].resolve(), verified[0].resolve()
+
+    plain = tmp_path / "plain" / "sub"
+    plain.mkdir(parents=True)
+    assert _run_restart(plain) == (plain.resolve(), plain.resolve())
+
+    _outer, inner, nested_sub = _make_nested_repo(tmp_path / "nested")
+    assert _run_restart(nested_sub) == (inner.resolve(), inner.resolve())
+
+    _outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "disallowed", monkeypatch)
+    assert _run_restart(sub_dis) == (sub_dis.resolve(), sub_dis.resolve())
+
+
+def test_uninstall_from_subfolder_removes_repo_root_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "shared.db"
+    _write_mcp_allbrain(root, db_file, extra_servers={"other": {"command": "echo"}})
+    _write_codex_allbrain(root, db_file)
+
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["uninstall", "--claude", "--codex", "--project", str(sub)],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    mcp_after = json.loads((root / ".mcp.json").read_text(encoding="utf-8"))
+    assert "allbrain" not in mcp_after.get("mcpServers", {})
+    assert "other" in mcp_after.get("mcpServers", {})
+    assert "allbrain" not in (root / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert "subfolder config" not in res_explicit.output.lower()
+
+    # Default --project (.) when cwd is subfolder
+    _write_mcp_allbrain(root, db_file)
+    monkeypatch.chdir(sub)
+    res_cwd = runner.invoke(cli_main.app, ["uninstall", "--claude"])
+    assert res_cwd.exit_code == 0, res_cwd.output
+    mcp_cwd = json.loads((root / ".mcp.json").read_text(encoding="utf-8"))
+    assert "allbrain" not in mcp_cwd.get("mcpServers", {})
+
+
+def test_uninstall_from_subfolder_warns_without_deleting_legacy_subfolder_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "shared.db"
+    sub_mcp = _write_mcp_allbrain(sub, db_file)
+    sub_codex = _write_codex_allbrain(sub, db_file)
+    before_mcp = sub_mcp.read_text(encoding="utf-8")
+    before_codex = sub_codex.read_text(encoding="utf-8")
+
+    # Uninstalling claude warns about sub/.mcp.json, does not delete it, and ignores unselected codex
+    res = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(sub)])
+    assert res.exit_code == 0, res.output
+    assert sub_mcp.read_text(encoding="utf-8") == before_mcp
+    assert sub_codex.read_text(encoding="utf-8") == before_codex
+    assert str(sub_mcp.resolve()) in res.output
+    assert str(sub_codex.resolve()) not in res.output
+
+    # Dry-run also warns without touching anything
+    res_dry = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(sub), "--dry-run"])
+    assert res_dry.exit_code == 0, res_dry.output
+    assert sub_mcp.read_text(encoding="utf-8") == before_mcp
+    assert str(sub_mcp.resolve()) in res_dry.output
+
+    # Subfolder config with no allbrain entry produces no false warning
+    sub_mcp.write_text(json.dumps({"mcpServers": {"other": {"command": "echo"}}}), encoding="utf-8")
+    res_clean = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(sub)])
+    assert res_clean.exit_code == 0, res_clean.output
+    assert str(sub_mcp.resolve()) not in res_clean.output
+
+
+def test_uninstall_boundaries_non_git_nested_and_disallowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    db_file = tmp_path / "shared.db"
+
+    # Outside git repo removes config at original path
+    plain = tmp_path / "plain" / "sub"
+    plain.mkdir(parents=True)
+    _write_mcp_allbrain(plain, db_file)
+    res_plain = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(plain)])
+    assert res_plain.exit_code == 0, res_plain.output
+    assert "allbrain" not in json.loads((plain / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
+
+    # Nested git repo removes inner root config and leaves outer untouched
+    outer, inner, nested_sub = _make_nested_repo(tmp_path / "nested")
+    _write_mcp_allbrain(outer, db_file)
+    _write_mcp_allbrain(inner, db_file)
+    res_nested = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(nested_sub)])
+    assert res_nested.exit_code == 0, res_nested.output
+    assert "allbrain" not in json.loads((inner / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
+    assert "allbrain" in json.loads((outer / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
+
+    # Disallowed git root removes subfolder config and leaves outer untouched
+    outer_dis, _allowed, sub_dis = _make_disallowed_git_repo(tmp_path / "disallowed", monkeypatch)
+    _write_mcp_allbrain(outer_dis, db_file)
+    _write_mcp_allbrain(sub_dis, db_file)
+    res_dis = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(sub_dis)])
+    assert res_dis.exit_code == 0, res_dis.output
+    assert "allbrain" not in json.loads((sub_dis / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
+    assert "allbrain" in json.loads((outer_dis / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})

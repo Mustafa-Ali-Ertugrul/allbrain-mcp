@@ -131,7 +131,8 @@ def install(
         kiro,
     )
     selected_flags = [name.removeprefix("--") for name, on in flags_map.items() if on]
-    args = ["--project", str(project)]
+    project_root = find_project_root(project).resolve()
+    args = ["--project", str(project_root)]
     optional_flags = (
         ("--isolate", isolate),
         ("--dry-run", dry_run),
@@ -261,7 +262,8 @@ def onboard(
 
     # Step 2: install
     console.print("[bold]Step 2/4 - Installing AllBrain...[/bold]")
-    install_args = ["--project", str(project)]
+    project_root = find_project_root(project).resolve()
+    install_args = ["--project", str(project_root)]
     if db_path:
         install_args += ["--db-path", str(db_path)]
     install_args += selected
@@ -272,13 +274,13 @@ def onboard(
     console.print("[bold]Step 3/4 - Verifying connectivity...[/bold]")
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as prog:
         prog.add_task("Running product-level verification...", total=None)
-        _verify(package_repo_root(), find_project_root(project), db_path=(db_path or None))
+        _verify(package_repo_root(), project_root, db_path=(db_path or None))
     console.print("[green][OK] Verification passed[/green]\n")
 
     # Step 4: first event
     console.print("[bold]Step 4/4 - Save your first event[/bold]")
     if Confirm.ask("Save a demo event to confirm shared memory is working?", default=True):
-        _save_demo_event(project, db_path)
+        _save_demo_event(project_root, db_path)
 
     console.print("\n[bold green][OK] AllBrain MCP is ready![/bold green]")
     console.print("  Next: open your MCP client and start using the tools.")
@@ -859,10 +861,10 @@ def doctor(
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
 ) -> None:
     """Check database health; optionally inspect multi-client MCP installs."""
+    project = find_project_root(project)
     if clients:
         _doctor_clients(project=project, json_output=json_output, db_path=db_path)
         return
-    project = find_project_root(project)
     if inventory or verify:
         _doctor_inventory(project=project, verify=verify, json_output=json_output)
         return
@@ -1001,7 +1003,8 @@ def restart(
         console.print("Specify --all to restart AllBrain MCP across clients.")
         raise typer.Exit(code=2)
 
-    shared_db = resolve_shared_database(project.resolve(), db_path) if reinstall or verify_after else None
+    project_path = find_project_root(project).resolve()
+    shared_db = resolve_shared_database(project_path, db_path) if reinstall or verify_after else None
     if shared_db is not None:
         console.print(f"Shared DB: {shared_db}")
 
@@ -1022,7 +1025,6 @@ def restart(
         from allbrain.install import CLIENTS, install_client, package_repo_root
 
         repo = package_repo_root()
-        project_path = project.resolve()
         console.print(f"Refreshing client configs under {project_path}")
         for name in CLIENTS:
             console.print(f"[{name}]")
@@ -1040,7 +1042,7 @@ def restart(
         from allbrain.install import package_repo_root
         from allbrain.install import verify as _verify
 
-        _verify(package_repo_root(), project.resolve(), db_path=shared_db)
+        _verify(package_repo_root(), project_path, db_path=shared_db)
 
     console.print("Done. Re-open or reconnect MCP clients so they spawn a fresh AllBrain process.")
 
@@ -1123,6 +1125,50 @@ def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
         raise typer.Exit(code=1) from exc
 
 
+def _find_legacy_subfolder_configs(selected: list[str], raw_project: Path) -> list[tuple[str, Path]]:
+    """Return ``(client, path)`` for selected project-local AllBrain configs under *raw_project*."""
+    from allbrain.install import _PROJECT_LOCAL_CLIENTS, load_json
+    from allbrain.ops.clients import _parse_codex_toml, client_config_locations
+
+    found: list[tuple[str, Path]] = []
+    for name in selected:
+        if name not in _PROJECT_LOCAL_CLIENTS:
+            continue
+        locations = client_config_locations(name, raw_project)
+        if not locations:
+            continue
+        path, container = locations[0]
+        if not path.is_file():
+            continue
+        try:
+            if name == "codex" or path.suffix == ".toml":
+                configured = _parse_codex_toml(path) is not None
+            else:
+                servers = load_json(path).get(container)
+                configured = isinstance(servers, dict) and "allbrain" in servers
+        except (OSError, UnicodeError, ValueError, SystemExit):
+            configured = False
+        if configured:
+            found.append((name, path))
+    return found
+
+
+def _warn_legacy_subfolder_configs(selected: list[str], raw_project: Path, project_root: Path) -> None:
+    found = _find_legacy_subfolder_configs(selected, raw_project)
+    if not found:
+        return
+    console.print(
+        f"[yellow]Note: uninstall targeted the git root ({project_root}) and left "
+        "existing subfolder config(s) untouched:[/yellow]"
+    )
+    for name, path in found:
+        console.print(f"  - {name}: {path}")
+    console.print(
+        "[yellow]Remove the 'allbrain' entry from those file(s) manually if they are from "
+        "an earlier subfolder install.[/yellow]"
+    )
+
+
 @app.command()
 def uninstall(
     clients: Annotated[list[str] | None, typer.Argument(help="Clients to unconfigure (default: all)")] = None,
@@ -1167,12 +1213,18 @@ def uninstall(
                 console.print("Deletion cancelled; nothing was changed.")
                 return
 
+    raw_project = project.expanduser().resolve()
+    project_root = find_project_root(project).resolve()
+
     console.print("Uninstalling AllBrain from MCP clients:")
     for name in selected:
         print(f"  [{name}]")
         from allbrain.install import uninstall_client
 
-        uninstall_client(name, project, dry_run)
+        uninstall_client(name, project_root, dry_run)
+
+    if os.path.normcase(os.path.realpath(raw_project)) != os.path.normcase(os.path.realpath(project_root)):
+        _warn_legacy_subfolder_configs(selected, raw_project, project_root)
 
     if delete_data:
         _delete_database_files(db_path, dry_run)
