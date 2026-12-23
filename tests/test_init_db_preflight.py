@@ -1,0 +1,263 @@
+"""Pre-backup migration preflight: refuse failing upgrades before any backup.
+
+A SQLite database whose pending migration would fail must be refused before
+``_backup_legacy_sqlite`` runs, so repeated start attempts leave zero backups
+and never partially migrate or reanchor stored events.  Healthy upgrades
+crossing ``0014`` still create exactly one backup.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+from alembic import command
+from sqlalchemy import text
+
+from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash
+from allbrain.storage import create_engine_for_path, init_db
+from allbrain.storage.database import _alembic_config, _sqlite_at_head
+from allbrain.storage.merge_preflight import UnsafeMergeError
+
+_HEAD = "0014_merge_preflight_guard"
+_RECEIPT_MIGRATION = importlib.import_module("allbrain.storage.migrations.versions.0012_receipt_schema_validation")
+
+
+def _hashed_payloads(tag: str, count: int) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    prev_hash: str | None = None
+    for step in range(1, count + 1):
+        payload = attach_integrity_hash({"tag": tag, "step": step}, prev_hash)
+        prev_hash = extract_integrity_hash(payload)
+        payloads.append(payload)
+    return payloads
+
+
+def _database_at(tmp_path: Path, name: str, revision: str):
+    engine = create_engine_for_path(tmp_path / name)
+    config = _alembic_config(engine)
+    command.upgrade(config, revision)
+    return engine, config
+
+
+def _add_project(connection: Any, project_id: int, path: str) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, "
+            "next_event_position) VALUES (:id, :path, :name, '2026-01-01', '2026-01-01', 100)"
+        ),
+        {"id": project_id, "path": path, "name": f"project-{project_id}"},
+    )
+
+
+def _add_event(
+    connection: Any,
+    event_id: str,
+    project_id: int,
+    position: int,
+    payload: dict[str, Any],
+) -> None:
+    session_id = project_id * 100000 + position
+    connection.execute(
+        text(
+            "INSERT INTO session (id, project_id, agent_name, started_at, status) "
+            "VALUES (:session_id, :project_id, 'tester', '2026-01-01', 'active')"
+        ),
+        {"session_id": session_id, "project_id": project_id},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO event (id, project_id, session_id, type, source, payload_json, "
+            "payload_version, created_at, stream_position) VALUES (:event_id, :project_id, "
+            ":session_id, 'event_emitted', 'agent', :payload, 1, '2026-01-01', :position)"
+        ),
+        {
+            "event_id": event_id,
+            "project_id": project_id,
+            "session_id": session_id,
+            "payload": json.dumps(payload),
+            "position": position,
+        },
+    )
+
+
+def _snapshot(engine: Any) -> dict[str, Any]:
+    with engine.connect() as connection:
+        return {
+            "revision": connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(),
+            "projects": connection.execute(
+                text("SELECT id, canonical_project_path FROM project ORDER BY id")
+            ).fetchall(),
+            "events": connection.execute(
+                text("SELECT id, project_id, stream_position, payload_json FROM event ORDER BY id")
+            ).fetchall(),
+        }
+
+
+def _backups(db_path: Path) -> list[Path]:
+    return sorted(db_path.parent.glob(f"{db_path.name}.bak-*"))
+
+
+def _build_broken_0013(db_path: Path) -> None:
+    engine, config = _database_at(db_path.parent, db_path.name, "0011_message_receipts")
+    payloads = _hashed_payloads("broken", 3)
+    tampered = dict(payloads[1])
+    tampered["step"] = 999
+    with engine.begin() as connection:
+        _add_project(connection, 1, str(db_path.parent / "missing" / "Broken"))
+        _add_event(connection, "broken-1", 1, 1, payloads[0])
+        _add_event(connection, "broken-2", 1, 2, tampered)
+        _add_event(connection, "broken-3", 1, 3, payloads[2])
+    command.upgrade(config, "0013_canonical_key")
+    engine.dispose()
+
+
+def test_broken_0013_three_starts_leave_zero_backups_and_unchanged_events(tmp_path: Path) -> None:
+    db_path = tmp_path / "broken-0013.db"
+    _build_broken_0013(db_path)
+
+    probe = create_engine_for_path(db_path)
+    before = _snapshot(probe)
+    probe.dispose()
+    assert before["revision"] == "0013_canonical_key"
+
+    for _attempt in range(3):
+        engine = create_engine_for_path(db_path)
+        try:
+            with pytest.raises(UnsafeMergeError, match="hash-chain mismatches"):
+                init_db(engine)
+        finally:
+            engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    after = _snapshot(probe)
+    probe.dispose()
+    assert after == before
+    assert _backups(db_path) == []
+
+
+def test_healthy_0013_to_0014_creates_exactly_one_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "healthy-0013.db"
+    engine, config = _database_at(tmp_path, db_path.name, "0011_message_receipts")
+    with engine.begin() as connection:
+        _add_project(connection, 1, str(tmp_path / "missing" / "Healthy"))
+        for position, payload in enumerate(_hashed_payloads("healthy", 2), start=1):
+            _add_event(connection, f"healthy-{position}", 1, position, payload)
+    command.upgrade(config, "0013_canonical_key")
+    engine.dispose()
+    assert _backups(db_path) == []
+
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _HEAD
+    finally:
+        engine.dispose()
+
+    assert len(_backups(db_path)) == 1
+
+
+def test_broken_0011_receipt_schema_fails_before_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "broken-0011.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0011_message_receipts")
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX ix_agentmessagereceiptrecord_agent_id"))
+    engine.dispose()
+
+    for _attempt in range(2):
+        engine = create_engine_for_path(db_path)
+        try:
+            with pytest.raises(_RECEIPT_MIGRATION.ReceiptSchemaError, match="ix_agentmessagereceiptrecord_agent_id"):
+                init_db(engine)
+        finally:
+            engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    assert _snapshot(probe)["revision"] == "0011_message_receipts"
+    probe.dispose()
+    assert _backups(db_path) == []
+
+
+def test_broken_0012_duplicate_canonical_key_fails_before_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "broken-0012.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0012_receipt_schema_validation")
+    with engine.begin() as connection:
+        _add_project(connection, 1, "C:/foo")
+        _add_project(connection, 2, "C:/foo/")
+    engine.dispose()
+
+    for _attempt in range(2):
+        engine = create_engine_for_path(db_path)
+        try:
+            with pytest.raises(ValueError, match="duplicate canonical key"):
+                init_db(engine)
+        finally:
+            engine.dispose()
+
+    probe = create_engine_for_path(db_path)
+    assert _snapshot(probe)["revision"] == "0012_receipt_schema_validation"
+    probe.dispose()
+    assert _backups(db_path) == []
+
+
+def test_sqlite_at_head_leaves_no_sidecars_on_clean_wal_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "head.db"
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+    finally:
+        engine.dispose()
+    assert not Path(f"{db_path}-wal").exists()
+    assert not Path(f"{db_path}-shm").exists()
+
+    assert _sqlite_at_head(str(db_path)) is True
+    assert not Path(f"{db_path}-wal").exists()
+    assert not Path(f"{db_path}-shm").exists()
+
+
+def test_empty_alembic_version_with_tables_refuses_without_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty-version.db"
+    engine, _config = _database_at(tmp_path, db_path.name, "0012_receipt_schema_validation")
+    with engine.begin() as connection:
+        _add_project(connection, 1, str(tmp_path / "missing" / "Keep"))
+        connection.execute(text("DELETE FROM alembic_version"))
+    engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        with pytest.raises(RuntimeError, match="alembic_version"):
+            init_db(engine)
+    finally:
+        engine.dispose()
+
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM alembic_version").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM project").fetchone() == (1,)
+    assert _backups(db_path) == []
+
+
+def test_multiple_alembic_version_rows_refused_without_backup(tmp_path: Path) -> None:
+    db_path = tmp_path / "multi-version.db"
+    engine = create_engine_for_path(db_path)
+    try:
+        init_db(engine)
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0013_canonical_key')"))
+    finally:
+        engine.dispose()
+
+    engine = create_engine_for_path(db_path)
+    try:
+        with pytest.raises(RuntimeError, match="multiple"):
+            init_db(engine)
+    finally:
+        engine.dispose()
+
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM alembic_version").fetchone() == (2,)
+    assert _backups(db_path) == []

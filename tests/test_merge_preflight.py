@@ -276,8 +276,9 @@ def test_live_0011_broken_chain_is_never_reanchored(tmp_path: Path) -> None:
     after = _snapshot(engine)
     # No reanchor: stored payloads (including hashes) are byte-identical.
     assert after["events"] == before["events"]
-    # The 0014 guard aborted (0012/0013 no-ops already applied).
-    assert after["revision"] == "0013_canonical_key"
+    # Pre-backup preflight refused: the DB stays at 0011 and no backup is taken.
+    assert after["revision"] == "0011_message_receipts"
+    assert list(tmp_path.glob("live-0011.db.bak-*")) == []
     engine.dispose()
 
 
