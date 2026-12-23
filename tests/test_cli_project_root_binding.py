@@ -669,3 +669,83 @@ def test_onboard_from_subfolder_saves_demo_event_on_repo_root(tmp_path: Path, mo
         assert repo.list_events(project_path=sub, limit=10) == []
     finally:
         repo.close()
+
+
+def test_verify_from_subfolder_binds_to_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.install as install_pkg
+
+    root, sub = _make_repo(tmp_path)
+    db_file = tmp_path / "verify.db"
+    captured: list[dict[str, Any]] = []
+
+    def fake_verify(repo: Path, project: Path, **kwargs: Any) -> None:
+        captured.append({"repo": repo, "project": project, **kwargs})
+
+    monkeypatch.setattr(install_pkg, "verify", fake_verify)
+
+    # Explicit --project pointing to a repo subfolder
+    res_explicit = runner.invoke(
+        cli_main.app,
+        ["verify", "--project", str(sub), "--db-path", str(db_file)],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert captured[-1]["project"].resolve() == root.resolve()
+    assert captured[-1]["db_path"] == db_file.resolve()
+
+    # Default --project (.) when cwd is a repo subfolder
+    monkeypatch.chdir(sub)
+    res_cwd = runner.invoke(
+        cli_main.app,
+        ["verify", "--db-path", str(db_file)],
+    )
+    assert res_cwd.exit_code == 0, res_cwd.output
+    assert captured[-1]["project"].resolve() == root.resolve()
+    assert captured[-1]["db_path"] == db_file.resolve()
+
+
+def test_verify_outside_git_repo_keeps_original_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.install as install_pkg
+
+    plain = tmp_path / "plain" / "nested"
+    plain.mkdir(parents=True)
+    db_file = tmp_path / "verify.db"
+    captured: dict[str, Any] = {}
+
+    def fake_verify(repo: Path, project: Path, **kwargs: Any) -> None:
+        captured.update(kwargs, project=project)
+
+    monkeypatch.setattr(install_pkg, "verify", fake_verify)
+
+    result = runner.invoke(
+        cli_main.app,
+        ["verify", "--project", str(plain), "--db-path", str(db_file)],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["project"].resolve() == plain.resolve()
+
+
+def test_verify_ignores_git_root_outside_allowed_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import allbrain.config as cfg
+    import allbrain.install as install_pkg
+
+    outer = tmp_path / "outer"
+    (outer / ".git").mkdir(parents=True)
+    allowed = outer / "allowed"
+    sub = allowed / "src"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "_ALLOWED_PROJECT_ROOTS", [cfg._normalize_path_for_compare(allowed)])
+
+    db_file = tmp_path / "verify.db"
+    captured: dict[str, Any] = {}
+
+    def fake_verify(repo: Path, project: Path, **kwargs: Any) -> None:
+        captured.update(kwargs, project=project)
+
+    monkeypatch.setattr(install_pkg, "verify", fake_verify)
+
+    result = runner.invoke(
+        cli_main.app,
+        ["verify", "--project", str(sub), "--db-path", str(db_file)],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["project"].resolve() == sub.resolve()

@@ -533,7 +533,7 @@ def verify(
     from allbrain.install import verify as _verify
 
     resolved_db = _resolve_db(db_path)
-    project_path = project.resolve()
+    project_path = find_project_root(project).resolve()
     console.log(f"Verifying AllBrain at {project_path} (db: {resolved_db})")
     _verify(package_repo_root(), project_path, agent=agent, db_path=resolved_db)
 
