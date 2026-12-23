@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,14 @@ class SlidingWindowCounter:
     Uses ``collections.deque`` for O(expired) prune via ``popleft``.
     """
 
-    def __init__(self, window_seconds: float, max_events: int, buckets: int = 10) -> None:
+    def __init__(
+        self,
+        window_seconds: float,
+        max_events: int,
+        buckets: int = 10,
+        *,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
         if max_events < 1:
             raise ValueError("max_events must be >= 1")
         if window_seconds <= 0:
@@ -34,6 +42,7 @@ class SlidingWindowCounter:
         self._window = window_seconds
         self._max = max_events
         self._bucket_span = window_seconds / buckets
+        self._clock = clock
         self._buckets: dict[str, deque[float]] = {}  # key → deque of timestamps
 
     def _prune(self, key: str, now: float) -> None:
@@ -50,7 +59,7 @@ class SlidingWindowCounter:
     def check(self, key: str) -> tuple[bool, int]:
         """Return ``(allowed, current_count)`` without recording the call."""
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             self._prune(key, now)
             cur = len(self._buckets.get(key, deque()))
             return cur < self._max, cur
@@ -58,14 +67,14 @@ class SlidingWindowCounter:
     def record(self, key: str) -> None:
         """Record one call for *key*."""
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             self._prune(key, now)
             self._buckets.setdefault(key, deque()).append(now)
 
     def check_and_record(self, key: str) -> tuple[bool, int]:
         """Atomic check-and-record.  Returns ``(allowed, current_count)``."""
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             self._prune(key, now)
             ts_list = self._buckets.get(key, deque())
             cur = len(ts_list)

@@ -1,6 +1,5 @@
 """Unit tests for the sliding-window rate limiter."""
 
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pytest
@@ -37,14 +36,19 @@ class TestSlidingWindowCounter:
         assert ok  # 'b' is independent
 
     def test_expiry(self) -> None:
-        c = SlidingWindowCounter(window_seconds=0.05, max_events=2)
+        now = 100.0
+        c = SlidingWindowCounter(window_seconds=0.05, max_events=2, clock=lambda: now)
         c.check_and_record("k")
         c.check_and_record("k")
         ok, _ = c.check_and_record("k")
         assert not ok
-        time.sleep(0.06)
+        now = 100.04
         ok, _ = c.check_and_record("k")
+        assert not ok  # still within window
+        now = 100.06
+        ok, count = c.check_and_record("k")
         assert ok  # window expired
+        assert count == 1
 
     def test_check_readonly(self) -> None:
         c = SlidingWindowCounter(window_seconds=60.0, max_events=3)
