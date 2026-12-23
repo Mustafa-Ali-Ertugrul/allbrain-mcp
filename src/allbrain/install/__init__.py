@@ -19,6 +19,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from allbrain.config import find_project_root
+
 CLIENTS = (
     "codex",
     "claude",
@@ -682,12 +684,18 @@ def _run_post_install_verify(
         verify(repo, project, db_path=shared_db, portable=portable)
 
 
+def _resolve_install_project(project_arg: Path | None, repo: Path) -> Path:
+    if project_arg is None:
+        return repo.resolve()
+    return find_project_root(project_arg).resolve()
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.db_path and args.isolate:
         raise SystemExit("--db-path and --isolate cannot be combined")
     repo = package_repo_root()
-    project = (args.project or repo).resolve()
+    project = _resolve_install_project(args.project, repo)
     # Default to portable (relative) paths when installing into the repo itself,
     # so checked-in configs stay machine-independent.
     portable = bool(getattr(args, "portable", False)) or (project == repo)
