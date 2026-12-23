@@ -481,7 +481,8 @@ def test_dry_run_writes_nothing_and_shows_resolved_profile(tmp_path: Path, capsy
     assert (project / ".mcp.json").read_text(encoding="utf-8") == before
 
 
-def test_probe_passes_against_real_coding_profile_server(tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", ["coding", "minimal"])
+def test_probe_passes_against_real_profile_server(tmp_path: Path, profile: str) -> None:
     project = tmp_path / "project"
     project.mkdir()
     database = tmp_path / "coding-probe.db"
@@ -503,7 +504,7 @@ def test_probe_passes_against_real_coding_profile_server(tmp_path: Path) -> None
             "--db-path",
             str(database),
             "--tool-profile",
-            "coding",
+            profile,
         ],
         "cwd": str(project),
         "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **env},

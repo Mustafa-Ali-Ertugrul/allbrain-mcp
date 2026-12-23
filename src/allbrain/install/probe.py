@@ -56,7 +56,7 @@ def readback_ok(saved: Any, listed: Any) -> tuple[bool, str]:
     return False, f"event {event_id} missing from list_events"
 
 
-async def run_checks(client: Any) -> list[CheckResult]:
+async def run_checks(client: Any, *, expect_context_pack: bool = True) -> list[CheckResult]:
     results: list[CheckResult] = []
 
     async def call(name: str, arguments: dict[str, Any]) -> tuple[Any, bool, str]:
@@ -82,6 +82,8 @@ async def run_checks(client: Any) -> list[CheckResult]:
     results.append(("events", "list_events", listed_ok, detail))
     _, ok, detail = await call("resume_project", {})
     results.append(("session", "resume_project", ok, detail))
+    if not expect_context_pack:
+        return results
     if "get_context_pack" in names:
         _, ok, detail = await call("get_context_pack", {"window_hours": 24, "include_git": False, "limit": 100})
     else:
@@ -94,9 +96,13 @@ async def _probe(server: dict[str, Any], results: list[CheckResult]) -> None:
     from fastmcp import Client
     from fastmcp.client.transports import StdioTransport
 
+    from allbrain.ops.clients import _extract_from_args
+
+    # ``minimal`` is the only profile that does not register get_context_pack.
+    profile = _extract_from_args(server["args"]).get("tool_profile")
     transport = StdioTransport(server["command"], server["args"], env=server.get("env"), cwd=server.get("cwd"))
     async with Client(transport, timeout=30) as client:
-        results.extend(await run_checks(client))
+        results.extend(await run_checks(client, expect_context_pack=profile != "minimal"))
 
 
 def main(argv: list[str] | None = None) -> int:
