@@ -109,3 +109,49 @@ The reviewer independently confirmed all ten sessions and durations, actual MCP 
 Python equality previously accepted `false` for `0` and `true` for `1`, including nested values. Four regression cases failed before the comparator fix; the numeric-equivalence control passed. Version 2 recursively distinguishes JSON booleans from numbers while allowing equivalent numeric representations. All 17 harness tests pass. The reviewer found no such substitution in the recorded pilot; no finalizer or agent rerun was used.
 
 Execution is suitable only for cooperative trusted local tasks: timeout applies to the direct subprocess, not descendants; output/memory are not bounded; filesystem/network access and inherited environment are not isolated. Input mutation is not detected by hidden grading. These limitations prevent using this harness as security containment or a complete behavioral audit.
+
+## Paired v3 harness
+
+The historical record above describes the preserved single-condition `agent-memory-pilot/1`/`2` runs and their artifacts; those results, paths, and dependency pins are unchanged. Harness version 3 keeps v1 compatibility while adding a paired no-memory control and retrieval-mode measurements. No new model or agent comparison was executed for this harness change, and no new pilot results are claimed here.
+
+### Measured limitations and confounders
+
+- The v1 manifest stored a per-task `decision` text that was seeded as a single event and read with `list_events`. Running `list_events` against a one-event database measures whether a hidden specification is available to the agent, not whether lexical or dense retrieval ranks the right memory among distractors. It cannot inform a lexical-versus-dense retrieval decision.
+- To measure retrieval quality, use a realistic distractor history in a shared project database and access it through `retrieve_memory` or `get_context_pack`.
+- Prompt asymmetry is a confounder: both arms must run in separate fresh directories and fresh agent sessions, with randomized per-task order recorded in `prepared.json`. The `no_memory` `BRIEF.md` omits the retrieval instruction and never mentions hidden decisions, memory, or AllBrain.
+- The v1 manifest `P07-config-overlay` wording is ambiguous for nested `null` under an absent or non-dictionary base key. `benchmarks/agent-memory-pilot-tasks-v2.json` clarifies that a dictionary override is normalized from an empty base before nested `null` deletion, so absent-base nested nulls are never emitted (examples included in its decision). The v1 manifest is left untouched for provenance.
+- Dependency versions are no longer pinned to exact versions. `prepared.json` records the actual Python/platform and installed `mcp`, `fastmcp`, `pydantic`, and `sqlalchemy` versions; every memory call records its environment, and paired `finalize` rejects a run when current, prepared, or arm environments differ.
+
+### Commands
+
+```text
+uv run python scripts/agent_memory_pilot.py prepare --paired --seed <int> \
+  --temp-root <temp-dir> --model <model-label> \
+  --manifest benchmarks/agent-memory-pilot-tasks-v2.json \
+  --retrieval-mode list_events|retrieve_memory|context_pack [--shared-db]
+```
+
+`prepare --paired` creates `<root>/<task_id>/memory/` and `<root>/<task_id>/no_memory/` with identical starter `solution.py` files and symmetric `BRIEF.md` files (the memory brief adds only the retrieval command). The per-task execution order of `["memory", "no_memory"]` is shuffled from `--seed` and recorded under each task's `order` in `prepared.json`. The default `--temp-root` is the OS temp directory plus `allbrain-pilot`; there is no Windows-specific temp path or `ses_` session-ID prefix requirement. Any non-empty unique `session_id` is accepted across all `2 * N` runs, and `elapsed_seconds` must be nonnegative.
+
+`--shared-db` seeds one shared SQLite database under `<root>/shared/pilot.db` with all tasks' decisions plus two deterministic noise distractor events per task (`shared_seed_count` in `prepared.json`), and `--shared-db` on `read` points retrieval at that shared project. Isolated mode keeps one database per task arm. Retrieval modes select the MCP tool used by `read`: `list_events` (`type="decision_explained"`, limit 50), `retrieve_memory` (project-scoped query, `top_k=10`), or `context_pack` (`get_context_pack` with query, `top_k=10`, limit 500). `--query` overrides the default query derived from the task ID.
+
+Write `dispatches.json` as paired records:
+
+```json
+{
+  "P01-pagination": {
+    "memory": {"session_id": "unique-memory-id", "elapsed_seconds": 0.0, "response": "summary"},
+    "no_memory": {"session_id": "unique-control-id", "elapsed_seconds": 0.0, "response": "summary"}
+  }
+}
+```
+
+```text
+uv run python scripts/agent_memory_pilot.py finalize --root <run-root> --temp-root <temp-dir>
+```
+
+Paired `finalize` grades both arms independently with the unchanged hidden subprocess grader, preserves per-case and raw MCP call records, records outcome events through MCP, and writes `results.json` with per-task `paired_status` (`both_pass`, `memory_only`, `no_memory_only`, `both_fail`), pass counts/rates, `paired_diff`, `both_pass`/`memory_only` (`b`)/`no_memory_only` (`c`)/`both_fail` counts, `elapsed_delta_seconds`, and exact two-sided McNemar `p` from `math.comb`. The `interpretation` string refuses significance claims whenever `n < 20` paired tasks or `p >= 0.05`.
+
+### Sample-size threshold
+
+Ten paired tasks (20 runs) is only a directional smoke check. Even a 5-0 discordant split has exact two-sided McNemar `p = 0.0625`; 6-0 gives `p = 0.03125`, while one reversal (7-1) returns `p = 0.0703125`. Repeating the same tasks reduces sampling noise only and must be aggregated per task, not treated as independent `n`. Before deciding on dense-search rework, use at least 25-30 distinct tasks with realistic distractor history in a shared project database accessed through real retrieval.
