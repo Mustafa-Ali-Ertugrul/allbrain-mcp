@@ -94,7 +94,7 @@ def load_json(path: Path) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         raise SystemExit(f"Cannot safely merge invalid JSON at {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise SystemExit(f"Expected a JSON object at {path}")
@@ -175,6 +175,10 @@ def merge_server(
     unless ``force`` is True.
     """
     existed = path.exists()
+    config = load_json(path)
+    servers = config.setdefault(container, {})
+    if not isinstance(servers, dict):
+        raise SystemExit(f"Expected '{container}' to be an object in {path}")
     if existed and not confirm_config_update(path, force=force):
         print(f"  Skipped {path}")
         return
@@ -182,10 +186,6 @@ def merge_server(
     if existed:
         backup_config_file(path, dry_run)
 
-    config = load_json(path)
-    servers = config.setdefault(container, {})
-    if not isinstance(servers, dict):
-        raise SystemExit(f"Expected '{container}' to be an object in {path}")
     # Preserve other server keys; only upsert allbrain.
     servers["allbrain"] = server
     write_json(path, config, dry_run)
@@ -281,9 +281,10 @@ def allbrain_server(
     }
 
 
-def db_for(agent: str, isolate: bool) -> Path:
+def db_for(agent: str, isolate: bool, *, create: bool = True) -> Path:
     root = Path.home() / ".allbrain"
-    root.mkdir(parents=True, exist_ok=True)
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root / (f"{agent}.db" if isolate else "allbrain.db")
 
 
@@ -329,18 +330,21 @@ def install_codex(
 ) -> None:
     path = project / ".codex" / "config.toml"
     existed = path.exists()
-    if existed and not confirm_config_update(path, force=force):
-        print(f"  Skipped {path}")
-        return
-
     if existed:
-        backup_config_file(path, dry_run)
+        try:
+            old = path.read_text(encoding="utf-8-sig")
+            original_data = tomllib.loads(old)
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise SystemExit(f"Cannot safely update invalid TOML at {path}: {exc}") from exc
+    else:
+        old = ""
+        original_data = {}
 
     server = allbrain_server(
         repo,
         project,
         "codex",
-        db_path or db_for("codex", isolate),
+        db_path or db_for("codex", isolate, create=not dry_run),
         portable=portable,
         tool_profile=tool_profile,
     )
@@ -356,11 +360,6 @@ def install_codex(
         f"PYTHONUTF8 = {json.dumps(env['PYTHONUTF8'])}\n"
         f"PYTHONIOENCODING = {json.dumps(env['PYTHONIOENCODING'])}\n"
     )
-    old = path.read_text(encoding="utf-8-sig") if existed else ""
-    try:
-        original_data = tomllib.loads(old)
-    except tomllib.TOMLDecodeError as exc:
-        raise SystemExit(f"Cannot safely update invalid TOML at {path}: {exc}") from exc
     updated = _filter_codex_toml(old)
     updated = f"{updated}\n\n{block}" if updated else block
     try:
@@ -368,6 +367,13 @@ def install_codex(
     except tomllib.TOMLDecodeError as exc:
         raise SystemExit(f"Cannot safely update TOML at {path}: {exc}") from exc
     _validate_codex_update(original_data, updated_data, path)
+
+    if existed and not confirm_config_update(path, force=force):
+        print(f"  Skipped {path}")
+        return
+    if existed:
+        backup_config_file(path, dry_run)
+
     print(f"  {'Would update' if dry_run else 'Updated'} {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -413,6 +419,112 @@ def _client_target(
     return None
 
 
+def _read_toml_location_profile(path: Path) -> tuple[bool, str | None]:
+    from allbrain.ops.clients import _extract_from_args
+
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise SystemExit(f"Cannot safely read existing config at {path}: {exc}") from exc
+    servers = data.get("mcp_servers")
+    if servers is None:
+        return False, None
+    if not isinstance(servers, dict):
+        raise SystemExit(f"Expected 'mcp_servers' to be a table in {path}")
+    if "allbrain" not in servers:
+        return False, None
+    entry = servers["allbrain"]
+    if not isinstance(entry, dict):
+        raise SystemExit(f"Expected 'mcp_servers.allbrain' to be a table in {path}")
+    raw_args = entry.get("args", [])
+    if not isinstance(raw_args, list):
+        raise SystemExit(f"Expected 'mcp_servers.allbrain.args' to be a list in {path}")
+    profile = _extract_from_args(raw_args).get("tool_profile")
+    if profile == "":
+        raise SystemExit(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly")
+    return True, profile
+
+
+def _read_json_location_profile(path: Path, container: str) -> tuple[bool, str | None]:
+    from allbrain.ops.clients import _parse_json_allbrain
+
+    config = load_json(path)
+    if container not in config:
+        return False, None
+    servers = config[container]
+    if not isinstance(servers, dict):
+        raise SystemExit(f"Expected '{container}' to be an object in {path}")
+    if "allbrain" not in servers:
+        return False, None
+    entry = servers["allbrain"]
+    if not isinstance(entry, dict):
+        raise SystemExit(f"Expected '{container}.allbrain' to be an object in {path}")
+    raw_args = entry.get("args")
+    if raw_args is not None and not isinstance(raw_args, list):
+        raise SystemExit(f"Expected '{container}.allbrain.args' to be a list in {path}")
+    raw_command = entry.get("command")
+    if raw_command is not None and not isinstance(raw_command, (str, list)):
+        raise SystemExit(f"Expected '{container}.allbrain.command' to be a string or list in {path}")
+    profile = _parse_json_allbrain(entry).get("tool_profile")
+    if profile == "":
+        raise SystemExit(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly")
+    return True, profile
+
+
+def _existing_client_profile(name: str, project: Path) -> tuple[bool, str | None, Path | None]:
+    """Return (configured, explicit tool profile, source path) across all client config locations."""
+    from allbrain.ops.clients import client_config_locations, user_scope_locations
+
+    locations = client_config_locations(name, project) + user_scope_locations(name)
+    for index, (path, container) in enumerate(locations):
+        try:
+            exists = path.exists()
+        except OSError as exc:
+            raise SystemExit(f"Cannot safely read existing config at {path}: {exc}") from exc
+        if not exists:
+            continue
+        try:
+            if name == "codex" or path.suffix == ".toml":
+                configured, profile = _read_toml_location_profile(path)
+            else:
+                configured, profile = _read_json_location_profile(path, container)
+        except SystemExit as exc:
+            if index > 0:
+                raise SystemExit(
+                    f"{exc} (fix it or pass --tool-profile explicitly to avoid changing your profile)"
+                ) from exc
+            raise
+        if configured:
+            return True, profile, path
+    return False, None, None
+
+
+def _resolve_client_tool_profile(
+    name: str, project: Path, requested_profile: str | None
+) -> tuple[str | None, bool, Path | None]:
+    """Resolve the profile to write, whether implicit-full is preserved, and any secondary source path."""
+    from allbrain.ops.clients import client_config_locations
+
+    if requested_profile is not None:
+        return requested_profile, False, None
+    configured, existing_profile, source_path = _existing_client_profile(name, project)
+    if not configured:
+        return "coding", False, None
+    locations = client_config_locations(name, project)
+    target_path = locations[0][0] if locations else None
+    inherited_from = source_path if source_path is not None and source_path != target_path else None
+    if existing_profile is not None:
+        return existing_profile, False, inherited_from
+    return None, True, inherited_from
+
+
+def _installed_tool_profile(name: str, project: Path) -> str | None:
+    configured, profile, _ = _existing_client_profile(name, project)
+    if not configured:
+        return "coding"
+    return profile
+
+
 def install_client(
     name: str,
     repo: Path,
@@ -425,15 +537,24 @@ def install_client(
     portable: bool = False,
     tool_profile: str | None = None,
 ) -> None:
+    resolved_profile, preserved_legacy, inherited_from = _resolve_client_tool_profile(name, project, tool_profile)
+    if preserved_legacy:
+        origin = f" from {inherited_from}" if inherited_from is not None else ""
+        print(f"  Preserving existing profile (full){origin}; pass --tool-profile coding to switch.")
+    elif inherited_from is not None:
+        print(f"  Preserving existing profile ({resolved_profile}) from {inherited_from}.")
+    if dry_run:
+        label = resolved_profile if resolved_profile is not None else "full (existing default)"
+        print(f"  Tool profile: {label}")
     agent = client_agent(name)
     use_portable = portable and name in _PROJECT_LOCAL_CLIENTS
     server = allbrain_server(
         repo,
         project,
         agent,
-        db_path or db_for(agent, isolate),
+        db_path or db_for(agent, isolate, create=not dry_run),
         portable=use_portable,
-        tool_profile=tool_profile,
+        tool_profile=resolved_profile,
     )
 
     if name == "codex":
@@ -445,7 +566,7 @@ def install_client(
             force=force,
             db_path=db_path,
             portable=use_portable,
-            tool_profile=tool_profile,
+            tool_profile=resolved_profile,
         )
         return
     if name == "zed":
@@ -617,9 +738,17 @@ def verify(
     agent: str = "installer-verify",
     db_path: Path | None = None,
     portable: bool = False,
+    tool_profile: str | None = None,
 ) -> None:
     """Launch the same server entry clients get and run the MCP probe against it."""
-    server = allbrain_server(repo, project, agent, db_path or db_for(agent, False), portable=portable)
+    server = allbrain_server(
+        repo,
+        project,
+        agent,
+        db_path or db_for(agent, False),
+        portable=portable,
+        tool_profile=tool_profile,
+    )
     command = [*_probe_python(repo), "-m", "allbrain.install.probe", json.dumps(server)]
     result = subprocess.run(command, check=False)
     if result.returncode:
@@ -667,7 +796,7 @@ def _resolve_main_db(args: argparse.Namespace, project: Path, repo: Path) -> Pat
         return explicit_db
     if project == repo:
         return (project / ".allbrain.db").resolve()
-    return db_for("", False)
+    return db_for("", False, create=not args.dry_run)
 
 
 def _run_post_install_verify(
@@ -676,12 +805,27 @@ def _run_post_install_verify(
     selected: list[str],
     shared_db: Path | None,
     portable: bool,
+    tool_profile: str | None = None,
 ) -> None:
     if shared_db is None:
         for name in selected:
-            verify(repo, project, db_path=db_for(client_agent(name), True), portable=portable)
+            profile = tool_profile if tool_profile is not None else _installed_tool_profile(name, project)
+            verify(
+                repo,
+                project,
+                db_path=db_for(client_agent(name), True),
+                portable=portable,
+                tool_profile=profile,
+            )
+        return
+    if tool_profile is not None:
+        profiles: list[str | None] = [tool_profile]
+    elif selected:
+        profiles = list(dict.fromkeys(_installed_tool_profile(name, project) for name in selected))
     else:
-        verify(repo, project, db_path=shared_db, portable=portable)
+        profiles = ["coding"]
+    for profile in profiles:
+        verify(repo, project, db_path=shared_db, portable=portable, tool_profile=profile)
 
 
 def _resolve_install_project(project_arg: Path | None, repo: Path) -> Path:
@@ -730,7 +874,7 @@ def main(argv: list[str] | None = None) -> None:
         if want_hooks and name in {"claude", "claude-code", "cursor", "codex"}:
             install_hooks(name, project, db_path=shared_db, force=args.force, dry_run=args.dry_run)
     if args.verify and not args.dry_run:
-        _run_post_install_verify(repo, project, selected, shared_db, portable)
+        _run_post_install_verify(repo, project, selected, shared_db, portable, tool_profile=tool_profile)
     print("Done. Restart open clients and approve the AllBrain server when prompted.")
 
 

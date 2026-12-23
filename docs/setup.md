@@ -121,6 +121,8 @@ After installation, completely restart the affected clients.
 
 The installer uses absolute repository and project paths, merges the `allbrain` entry without deleting other MCP servers, and points every client at the shared database by default. Add `--isolate` (or `-Isolate` on Windows) only when cross-client memory is not desired.
 
+New installs write `--tool-profile coding` (29 tools) into each client config. Existing entries that already specify a profile keep it; existing entries without `--tool-profile` keep their implicit `full` behavior and print a note, so re-installing never silently reduces tools. Pass `--tool-profile coding` or `--tool-profile full` to switch a client explicitly. Starting the server directly with `allbrain start` still defaults to `full`. See the [tool profiles table in the README](../README.md#tool-profiles) for the profile list.
+
 For another standards-compliant MCP client, use this universal stdio server entry and substitute absolute paths:
 
 ```json
