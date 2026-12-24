@@ -48,6 +48,12 @@ def _build_garbage(db_path: Path) -> None:
     db_path.write_bytes(b"this is not a sqlite database" * 200)
 
 
+def _build_foreign(db_path: Path) -> None:
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute("CREATE TABLE notes (body TEXT)")
+        connection.commit()
+
+
 NOT_READY: dict[str, Builder] = {
     "pending": _build_healthy_0013,
     "broken_chain": _build_broken_0013,
@@ -55,6 +61,7 @@ NOT_READY: dict[str, Builder] = {
     "unversioned": _build_legacy_unversioned,
     "blocked": _build_drifted_0011,
     "blocked-empty-version": _build_empty_version_with_tables,
+    "blocked-foreign-file": _build_foreign,
     "unreadable": _build_garbage,
 }
 not_ready = pytest.mark.parametrize("case", sorted(NOT_READY))
@@ -194,7 +201,7 @@ def test_inaccessible_database_is_not_reported_as_missing(
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit)
     assert "unreadable" in result.output
-    assert "access denied" in result.output
+    assert "PermissionError" in result.output
     assert "not found" not in result.output
 
 
@@ -302,15 +309,15 @@ def test_command_named_in_hints_prints_json_on_stdout(case: str, tmp_path: Path,
 
 
 def test_command_named_in_hints_on_database_at_head(tmp_path: Path, project: Path) -> None:
-    """A chain tampered at head only shows up with ``--verify-integrity``; the file is untouched either way."""
+    """A chain tampered at head only shows up with ``--verify-integrity``, which leaves the file untouched."""
     db_path = tmp_path / "data" / "brain.db"
     db_path.parent.mkdir()
     _build_tampered_head(db_path)
+    plain = _doctor_subprocess(db_path, project)
     with closing(sqlite3.connect(db_path)) as connection:
         connection.execute("PRAGMA journal_mode=DELETE")  # a normal engine would switch this back to WAL
     before = _files(db_path)
 
-    plain = _doctor_subprocess(db_path, project)
     verified = _doctor_subprocess(db_path, project, "--verify-integrity")
 
     assert plain.returncode == 0, plain.stderr
@@ -321,6 +328,81 @@ def test_command_named_in_hints_on_database_at_head(tmp_path: Path, project: Pat
     assert data["problems"]
     assert _CANARY_SECRET not in verified.stdout + verified.stderr
     assert _files(db_path) == before
+
+
+def test_doctor_on_live_database_never_reports_a_false_failure(tmp_path: Path, project: Path) -> None:
+    db_path = tmp_path / "brain.db"
+    _seed_head(db_path, project)
+    engine = create_engine_for_path(db_path)
+    repo = BrainRepository(engine)
+    stop = threading.Event()
+
+    def write() -> int:
+        session = repo.create_session(project, "writer")
+        count = 0
+        while not stop.is_set():
+            repo.append_event(
+                project_path=project,
+                session_id=session.id or 0,
+                type="task_updated",
+                source="agent",
+                payload={"step": count},
+                agent_id="writer",
+            )
+            count += 1
+        return count
+
+    with ThreadPoolExecutor(1) as pool:
+        writer = pool.submit(write)
+        try:
+            results = [
+                _invoke("doctor", "--db-path", db_path, "--project", project, "--verify-integrity") for _ in range(4)
+            ]
+        finally:
+            stop.set()
+        assert writer.result(30) > 0
+    repo.close()
+
+    assert [result.exit_code for result in results] == [0] * 4, [result.output for result in results]
+
+
+def _build_undecodable_head(db_path: Path, project: Path) -> None:
+    """At head, with stored text that is not UTF-8: the driver's own error would quote it."""
+    _seed_head(db_path, project)
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute(
+            "UPDATE event SET payload_json = CAST(? AS TEXT)", (b'{"secret": "' + _CANARY_SECRET.encode() + b'\xff"}',)
+        )
+        connection.commit()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["doctor", "--verify-integrity"],
+        ["doctor", "--verify-integrity", "--json"],
+        ["events"],
+        ["events", "--json"],
+        ["export"],
+        ["repair-history"],
+    ],
+)
+def test_undecodable_stored_text_is_never_printed(args: list[str], tmp_path: Path, project: Path) -> None:
+    db_path = tmp_path / "brain.db"
+    _build_undecodable_head(db_path, project)
+    extra = ["--output", tmp_path / "out.jsonl"] if args == ["export"] else []
+
+    result = _invoke(*args, *extra, "--db-path", db_path, "--project", project)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert _CANARY_SECRET not in result.output
+    assert "could not" in result.output
+    if args == ["doctor", "--verify-integrity", "--json"]:
+        data = json.loads(result.stdout)
+        assert (data["state"], data["ok"]) == ("blocked", False)
+        assert "PASS  Events:    1 total" in data["checks"]
+        assert any(line.startswith("FAIL") for line in data["checks"])
 
 
 # --- events / export / repair-history --------------------------------------
@@ -525,6 +607,27 @@ def test_hook_still_refuses_not_ready_database_with_a_left_over_init_lock(
     assert result.exit_code == 1, result.output
     assert json.loads(result.stdout)["state"] == case.split("-")[0]
     assert _files(db_path) == before
+
+
+@pytest.mark.parametrize("event", ["session-start", "pre-edit", "post-tool", "stop"])
+def test_hooks_skip_a_database_that_is_changing(
+    event: str, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "brain.db"
+    _seed_head(db_path, project)
+    ticks = iter(range(1000))
+    monkeypatch.setattr(db_inspect, "_file_state", lambda _path: [(next(ticks), 0)])
+    assert inspect_database(db_path).state == "unreadable"
+
+    plain = _invoke("hook", event, "--db-path", db_path, "--project", project, "--file", "a.py")
+    claude = _claude(event, db_path, project, tmp_path)
+
+    assert plain.exit_code == 0, plain.output
+    data = json.loads(plain.stdout)
+    assert (data["event"], data["ok"], data["skipped"]) == (event, True, True)
+    assert "error" not in data
+    assert claude.exit_code == 0
+    assert json.loads(claude.output) == {}
 
 
 @pytest.mark.parametrize("prepare", [None, _build_empty_file])

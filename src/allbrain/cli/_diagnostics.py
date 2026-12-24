@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 from rich.console import Console
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 
 from allbrain.storage import database
 
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from allbrain.storage.db_inspect import DatabaseReport
+
+# inspect_database has no separate state for this; the hint is its documented answer.
+_CHANGING_HINT = "The database is changing, try again."
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,28 @@ def _has_no_app_tables(target: Path) -> bool:
     return row is None
 
 
+def _read_failure(exc: DBAPIError) -> str:
+    """Describe a failed read without quoting stored data.
+
+    SQLite's own errors carry an error name and speak about the schema or file.
+    The Python driver's decoding error has none and quotes the stored text.
+    """
+    detail = str(exc.orig) if hasattr(exc.orig, "sqlite_errorname") else "stored text is not valid UTF-8"
+    return f"SQLite could not read the database: {detail}"
+
+
+@contextmanager
+def safe_read(console: Console, *, sqlite: bool = True) -> Iterator[None]:
+    """Exit with a short message, not a traceback quoting stored data, when a SQLite read fails."""
+    try:
+        yield
+    except DBAPIError as exc:
+        if not sqlite:
+            raise
+        _print_line(console, _read_failure(exc), "red")
+        raise typer.Exit(code=1) from None
+
+
 def _print_line(console: Console, text: str, style: str | None = None) -> None:
     # Paths and problems are data: never parse them as markup or wrap them.
     console.print(text, style=style, markup=False, highlight=False, soft_wrap=True)
@@ -162,9 +188,14 @@ def print_status_report(
     print_report(console, report)
 
 
-def hook_refusal(event: str, report: DatabaseReport) -> dict[str, Any]:
-    """Return the JSON body a plain hook prints instead of migrating its database."""
-    return {
+def hook_refusal(event: str, report: DatabaseReport) -> tuple[dict[str, Any], int]:
+    """Return the JSON body and exit code a plain hook ends with instead of migrating its database.
+
+    A database that kept changing while it was read is only busy, so that call is skipped.
+    """
+    if report.hint == _CHANGING_HINT:
+        return {"event": event, "ok": True, "skipped": True, "reason": report.hint}, 0
+    body = {
         "event": event,
         "ok": False,
         "error": "; ".join(report.problems) or f"database is not ready: {report.state}",
@@ -172,6 +203,7 @@ def hook_refusal(event: str, report: DatabaseReport) -> dict[str, Any]:
         "db_path": report.db_path,
         "hint": report.hint,
     }
+    return body, 1
 
 
 def run_doctor(
@@ -179,21 +211,31 @@ def run_doctor(
 ) -> bool:
     """Run the doctor database checks, returning True when the database is healthy.
 
-    A broken hash chain on an at-head database does not stop the server from
-    opening it, so the remaining checks still run and are reported. JSON goes to
+    Damaged data in an at-head database does not stop the server from opening
+    it, so the remaining checks still run and are reported. JSON goes to
     stdout, as the database hints send users to ``doctor --json``.
     """
     report = check.report
-    broken_at_head = report is not None and report.state == "broken_chain" and report.revision == report.head
-    can_open = check.refusal is None or broken_at_head
+    can_open = check.refusal is None or check.refusal.revision == check.refusal.head
+
+    def checks_pass(out: Console) -> bool:
+        try:
+            healthy = run_checks(out) if can_open else False
+        except DBAPIError as exc:
+            if check.target is None:
+                raise
+            _print_line(out, f"FAIL  Read: {_read_failure(exc)}", "red")
+            healthy = False
+        return healthy and check.refusal is None
+
     if not json_output:
         if check.refusal is not None:
             print_report(console, check.refusal)
-        return (run_checks(console) if can_open else False) and check.refusal is None
+        return checks_pass(console)
 
     buffer = StringIO()
     recorder = Console(file=buffer, force_terminal=False, width=100_000)
-    ok = (run_checks(recorder) if can_open else False) and check.refusal is None
+    ok = checks_pass(recorder)
     data = report.to_dict() if report is not None else {}
     typer.echo(json.dumps({**data, "ok": ok, "checks": buffer.getvalue().splitlines()}, indent=2))
     return ok

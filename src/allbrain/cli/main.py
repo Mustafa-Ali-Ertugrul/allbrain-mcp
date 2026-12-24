@@ -541,7 +541,8 @@ def repair_history(
     if apply:
         init_db(engine)
     repairer = HistoryRepairer(engine, project_path=project_path, target_path=resolved_db)
-    report = repairer.inspect(sources)
+    with diagnostics.safe_read(console):
+        report = repairer.inspect(sources)
     console.print_json(data={"mode": "apply" if apply else "dry-run", **report})
     if not apply:
         engine.dispose()
@@ -659,7 +660,8 @@ def status(
     engine = _open_checked_engine(check, resolved_db, effective_url)
     db_label = engine.url.render_as_string(hide_password=True) if effective_url else str(resolved_db)
     try:
-        project_events, project_sessions, db_events, db_sessions = _collect_status_counts(engine, project_path)
+        with diagnostics.safe_read(console, sqlite=check.target is not None):
+            project_events, project_sessions, db_events, db_sessions = _collect_status_counts(engine, project_path)
     finally:
         engine.dispose()
 
@@ -712,12 +714,13 @@ def events(
     engine = create_engine_for_path(resolved_db)
     repository = BrainRepository(engine)
     try:
-        rows = repository.list_events(
-            project_path=project_path,
-            type=event_type,
-            agent_id=agent,
-            limit=limit,
-        )
+        with diagnostics.safe_read(console):
+            rows = repository.list_events(
+                project_path=project_path,
+                type=event_type,
+                agent_id=agent,
+                limit=limit,
+            )
     finally:
         engine.dispose()
 
@@ -908,8 +911,8 @@ def doctor(
         raise typer.Exit(code=1)
 
     def run_checks(out: Console) -> bool:
-        if check.target is not None:
-            engine = diagnostics.open_readonly_engine(check.target)
+        if check.refusal is not None and check.target is not None:
+            engine = diagnostics.open_readonly_engine(check.target)  # not ready: leave the file as it is
         else:
             engine = _open_checked_engine(check, resolved_db, effective_url)
         try:
@@ -1296,7 +1299,8 @@ def export_cmd(
     check = _require_ready_database(db_path, _effective_database_url(database_url))
     engine = _open_checked_engine(check, db_path, database_url)
     try:
-        result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
+        with diagnostics.safe_read(console, sqlite=check.target is not None):
+            result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
     finally:
         engine.dispose()
     console.print_json(data=result)
@@ -2291,8 +2295,9 @@ def hook(
 
     check = diagnostics.check_database(db_path, _effective_database_url(database_url), may_create=True)
     if check.refusal is not None:
-        typer.echo(json.dumps(diagnostics.hook_refusal(normalized, check.refusal)))
-        raise typer.Exit(code=1)
+        body, exit_code = diagnostics.hook_refusal(normalized, check.refusal)
+        typer.echo(json.dumps(body))
+        raise typer.Exit(code=exit_code)
     engine = _open_checked_engine(check, db_path, database_url)
     exit_code = 0
     try:
