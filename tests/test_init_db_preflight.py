@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -218,6 +219,28 @@ def test_sqlite_at_head_leaves_no_sidecars_on_clean_wal_db(tmp_path: Path) -> No
     assert _sqlite_at_head(str(db_path)) is True
     assert not Path(f"{db_path}-wal").exists()
     assert not Path(f"{db_path}-shm").exists()
+
+
+def test_sqlite_at_head_ignores_uncommitted_revision_behind_a_hot_journal(tmp_path: Path) -> None:
+    source = tmp_path / "source.db"
+    engine, _config = _database_at(tmp_path, source.name, "0013_canonical_key")
+    engine.dispose()
+    crashed = tmp_path / "crashed.db"
+    writer = sqlite3.connect(source, isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("CREATE TABLE pad (x)")
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE alembic_version SET version_num = ?", (_HEAD,))
+        writer.executemany("INSERT INTO pad VALUES (?)", [("x" * 3000,)] * 200)
+        shutil.copy(source, crashed)
+        shutil.copy(f"{source}-journal", f"{crashed}-journal")
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+
+    assert _sqlite_at_head(str(crashed)) is False
 
 
 def test_empty_alembic_version_with_tables_refuses_without_backup(tmp_path: Path) -> None:
