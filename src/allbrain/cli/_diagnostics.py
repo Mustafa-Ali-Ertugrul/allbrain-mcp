@@ -73,7 +73,8 @@ def check_database(
     """Inspect the target read-only and decide whether the caller may open it.
 
     Every state other than ``ok`` is refused. With *may_create*, a missing or
-    still empty database is accepted too, so ``init_db`` can initialise it.
+    still empty database is accepted too, so ``init_db`` can initialise it, and
+    a database another process is initialising right now is waited for.
     """
     target = sqlite_target(db_path, database_url)
     if target is None:
@@ -81,11 +82,32 @@ def check_database(
 
     from allbrain.storage.db_inspect import inspect_database
 
-    report = inspect_database(target, verify_chain=verify_chain)
-    if report.state == "ok":
-        return DatabaseCheck(target=target, report=report, refusal=None, needs_init=False)
-    creatable = may_create and (not report.exists or (report.state == "unversioned" and _has_no_app_tables(target)))
-    return DatabaseCheck(target=target, report=report, refusal=None if creatable else report, needs_init=True)
+    def decide() -> DatabaseCheck:
+        report = inspect_database(target, verify_chain=verify_chain)
+        if report.state == "ok":
+            return DatabaseCheck(target=target, report=report, refusal=None, needs_init=False)
+        creatable = may_create and (not report.exists or (report.state == "unversioned" and _has_no_app_tables(target)))
+        return DatabaseCheck(target=target, report=report, refusal=None if creatable else report, needs_init=True)
+
+    check = decide()
+    if may_create and check.refusal is not None and _wait_for_running_init(target):
+        check = decide()
+    return check
+
+
+def _wait_for_running_init(target: Path) -> bool:
+    """Wait until no ``init_db`` is running on *target*; False when none ever ran there.
+
+    ``init_db`` creates its lock file before the first table and never removes
+    it, so without that file nothing is being migrated and none is created here.
+    """
+    if not target.with_suffix(target.suffix + ".init-lock").exists():
+        return False
+    try:
+        with database._serialize_db_init(target):
+            return True
+    except OSError:  # still locked after init_db's own timeout, or the lock file is not writable
+        return False
 
 
 def open_readonly_engine(target: Path) -> Engine:

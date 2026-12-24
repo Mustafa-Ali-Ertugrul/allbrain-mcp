@@ -11,18 +11,22 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic import command
 from sqlalchemy import create_engine
 from typer.testing import CliRunner
 
 import allbrain.storage.database as database_module
 from allbrain.cli import main as cli_main
-from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+from allbrain.storage import BrainRepository, create_engine_for_path, db_inspect, init_db
+from allbrain.storage.db_inspect import inspect_database
 from tests.test_db_inspect import (
     _CANARY_SECRET,
     _build_drifted_0011,
@@ -33,7 +37,7 @@ from tests.test_db_inspect import (
     _build_newer_than_code,
     _build_tampered_head,
 )
-from tests.test_init_db_preflight import _HEAD, _build_broken_0013
+from tests.test_init_db_preflight import _HEAD, _build_broken_0013, _database_at
 
 runner = CliRunner(env={"COLUMNS": "80", "TERM": "dumb"})
 
@@ -460,6 +464,67 @@ def test_writing_hooks_initialise_missing_or_empty_database(
 
     assert result.exit_code == 0, result.output
     assert _revision(db_path) == _HEAD
+
+
+@pytest.mark.parametrize("claude", [True, False])
+@pytest.mark.parametrize("event", ["session-start", "post-tool"])
+def test_writing_hooks_wait_for_a_concurrent_first_start(
+    event: str, claude: bool, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code launches the server and SessionStart together: the hook may meet a half-migrated file."""
+    db_path = tmp_path / "hooks.db"
+    engine, config = _database_at(tmp_path, db_path.name, "0005_agent_ux_primitives")
+    lock_held, inspected = threading.Event(), threading.Event()
+    states: list[str] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        report = inspect_database(*args, **kwargs)
+        states.append(report.state)
+        inspected.set()
+        return report
+
+    def finish_first_start() -> None:
+        with database_module._serialize_db_init(db_path):
+            lock_held.set()
+            assert inspected.wait(30)
+            command.upgrade(config, "head")
+        engine.dispose()
+
+    monkeypatch.setattr(db_inspect, "inspect_database", spy)
+    with ThreadPoolExecutor(1) as pool:
+        other_process = pool.submit(finish_first_start)
+        assert lock_held.wait(30)
+        if claude:
+            result = _claude(event, db_path, project, tmp_path)
+        else:
+            result = _invoke("hook", event, "--db-path", db_path, "--project", project, "--file", "a.py")
+        other_process.result(30)
+
+    assert states == ["pending", "ok"]
+    assert result.exit_code == 0, result.output
+    if event == "session-start":
+        assert json.loads(result.stdout) != {}
+    engine = create_engine_for_path(db_path)
+    repo = BrainRepository(engine)
+    try:
+        assert len(repo.list_sessions(project_path=project)) == 1
+    finally:
+        repo.close()
+
+
+@not_ready
+def test_hook_still_refuses_not_ready_database_with_a_left_over_init_lock(
+    case: str, tmp_path: Path, project: Path
+) -> None:
+    db_path = _build(case, tmp_path)
+    Path(f"{db_path}.init-lock").touch()  # init_db leaves its lock file behind on purpose
+    before = _files(db_path)
+
+    result = _invoke("hook", "session-start", "--db-path", db_path, "--project", project)
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["state"] == case.split("-")[0]
+    assert _files(db_path) == before
 
 
 @pytest.mark.parametrize("prepare", [None, _build_empty_file])
