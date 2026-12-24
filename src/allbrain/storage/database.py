@@ -428,14 +428,16 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
 
 def _sqlite_readonly_uri(db_path: str) -> str:
     """Return a read-only SQLite URI that creates no WAL/SHM sidecars when idle."""
-    wal = Path(f"{db_path}-wal")
-    shm = Path(f"{db_path}-shm")
+    # Look for sidecars beside the file that is really opened, not beside a symlink to it.
+    target = Path(db_path).resolve()
+    wal = Path(f"{target}-wal")
+    shm = Path(f"{target}-shm")
     try:
         active_wal = (wal.exists() and wal.stat().st_size > 0) or shm.exists()
     except OSError:
         active_wal = True
     query = "mode=ro" if active_wal else "mode=ro&immutable=1"
-    return f"{Path(db_path).resolve().as_uri()}?{query}"
+    return f"{target.as_uri()}?{query}"
 
 
 def _sqlite_at_head(db_path: str) -> bool:

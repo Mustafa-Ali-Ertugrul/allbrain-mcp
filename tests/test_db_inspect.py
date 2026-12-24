@@ -320,6 +320,29 @@ def test_live_writer_uncheckpointed_wal_revision_is_observed(tmp_path: Path) -> 
         writer.close()
 
 
+def test_symlink_to_live_wal_database_reads_the_wal(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "live.db"
+    db_path.parent.mkdir()
+    _build_healthy_0013(db_path)
+    link = tmp_path / "link.db"
+    try:
+        link.symlink_to(db_path)
+    except OSError:
+        pytest.skip("creating symlinks is not permitted here")
+
+    writer = sqlite3.connect(str(db_path))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("UPDATE alembic_version SET version_num = ?", (_HEAD,))
+        writer.commit()
+
+        assert "immutable" not in database_module._sqlite_readonly_uri(str(link))
+        assert inspect_database(link).revision == _HEAD
+    finally:
+        writer.close()
+
+
 def test_live_writer_uncheckpointed_wal_tampered_event_is_observed(tmp_path: Path) -> None:
     db_path = tmp_path / "live-wal-event.db"
     _build_head_wal_db(db_path)
