@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+from allbrain.cli._startup_errors import clean_startup_errors
 from allbrain.config import default_db_path
 from allbrain.domains.memory.ui import GraphExplorer, MetricsDashboard
 from allbrain.events import EventType
@@ -914,8 +915,13 @@ def start_dashboard(
 ) -> None:
     effective_url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
     resolved_db = Path(db_path).expanduser() if db_path is not None else default_db_path()
-    engine = resolve_engine(db_path=resolved_db, database_url=effective_url or None)
-    init_db(engine)
+    with clean_startup_errors(db_path=resolved_db, database_url=effective_url or None, emit_mcp_error=False):
+        engine = resolve_engine(db_path=resolved_db, database_url=effective_url or None)
+        try:
+            init_db(engine)
+        except Exception:
+            engine.dispose()
+            raise
     DashboardHandler.repo = BrainRepository(engine)
     if effective_url:
         db_file = (

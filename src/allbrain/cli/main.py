@@ -396,9 +396,11 @@ def run_mcp_server(
     database_url: str | None = None,
     sandbox: bool = False,
 ) -> None:
+    from allbrain.cli._startup_errors import clean_startup_errors
     from allbrain.cli.stdio_compat import patch_stdio_newlines_for_windows
 
-    project_path = canonicalize_project_path(find_project_root(project))
+    with clean_startup_errors(db_path=db_path, database_url=database_url, emit_mcp_error=True, sandbox=sandbox):
+        project_path = canonicalize_project_path(find_project_root(project))
 
     if sandbox:
         if db_path is not None:
@@ -433,22 +435,27 @@ def run_mcp_server(
             cleanup_sandbox(engine, repository, sandbox_db)
         return
 
-    engine = resolve_engine(db_path=db_path, database_url=database_url)
-    init_db(engine)
-    repository = BrainRepository(engine)
-    context = BrainContext(
-        repository=repository,
-        project_path=project_path,
-        active_session=None,
-        agent_name=agent,
-        central_audit_enabled=True,
-    )
-    reconciled = reconcile_stale_sessions(context)
-    if reconciled:
-        console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-    console.log(f"AllBrain MCP started for {project_path}")
-    server = create_mcp_server(context, tool_profile=tool_profile)
-    patch_stdio_newlines_for_windows()
+    with clean_startup_errors(db_path=db_path, database_url=database_url, emit_mcp_error=True):
+        engine = resolve_engine(db_path=db_path, database_url=database_url)
+        try:
+            init_db(engine)
+            repository = BrainRepository(engine)
+            context = BrainContext(
+                repository=repository,
+                project_path=project_path,
+                active_session=None,
+                agent_name=agent,
+                central_audit_enabled=True,
+            )
+            reconciled = reconcile_stale_sessions(context)
+            if reconciled:
+                console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
+            console.log(f"AllBrain MCP started for {project_path}")
+            server = create_mcp_server(context, tool_profile=tool_profile)
+            patch_stdio_newlines_for_windows()
+        except Exception:
+            engine.dispose()
+            raise
     try:
         server.run(transport="stdio", show_banner=False)
     finally:
