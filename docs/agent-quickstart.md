@@ -23,14 +23,15 @@ client; there is no CLI wizard and no fake session closure in this release.
    the `memory`, `core`, and `full` tool profiles).
 
    Exact per-profile tool counts: `minimal` 3, `memory` 8, `core` 11,
-   `collaboration` 13, `reasoning` 17, `coding` 27, `research` 24,
+   `collaboration` 13, `reasoning` 17, `coding` 29, `research` 24,
    `full` 74 (see the profile table in the README).
 
    Queue lifecycle tools (`claim_task`, `preview_claimable_tasks`,
    `renew_task_lease`, `fail_task`) are not in the default `core`
-   profile; use the `coding` or `full` tool profile when the agent needs
-   them. The `core` profile contract is intentionally narrow and is not
-   changed by this.
+   profile; new installs default to the `coding` profile and you can use
+   the `coding` or `full` tool profile when the agent needs them. The
+   `core` profile contract is intentionally narrow and is not changed by
+   this.
 
 ## Flow 1: Resume — return to a project
 

@@ -76,7 +76,14 @@ def user_scope_locations(name: str) -> list[tuple[Path, str]]:
 def _extract_from_args(args: list[Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"agent": None, "project": None, "db_path": None}
     tokens = [str(item) for item in args]
-    options = {"--agent": "agent", "-a": "agent", "--project": "project", "-p": "project", "--db-path": "db_path"}
+    options = {
+        "--agent": "agent",
+        "-a": "agent",
+        "--project": "project",
+        "-p": "project",
+        "--db-path": "db_path",
+        "--tool-profile": "tool_profile",
+    }
     for index, token in enumerate(tokens):
         option, separator, value = token.partition("=")
         field = options.get(option)
@@ -173,6 +180,7 @@ def inspect_client(name: str, project: Path) -> dict[str, Any]:
         "agent": primary.get("agent"),
         "project": primary.get("project"),
         "db_path": primary.get("db_path"),
+        "tool_profile": primary.get("tool_profile"),
         "cwd": primary.get("cwd"),
         "allbrain_version": __version__,
     }

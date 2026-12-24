@@ -89,7 +89,7 @@ def test_tool_profiles_coding_and_research(tmp_path: Path) -> None:
 
     coding_tools = register_all_tools(mcp, ctx, tool_profile="coding")
     assert coding_tools == CODING_TOOL_NAMES
-    assert len(coding_tools) == 27
+    assert len(coding_tools) == 29
 
     research_tools = register_all_tools(mcp, ctx, tool_profile="research")
     assert research_tools == RESEARCH_TOOL_NAMES

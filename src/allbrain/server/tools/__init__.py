@@ -82,6 +82,7 @@ CODING_TOOL_NAMES = frozenset(
         "query_knowledge_graph",
         "upsert_relation",
         "git_info",
+        "resume_project",
         "create_task",
         "update_task",
         "claim_task",
@@ -96,6 +97,7 @@ CODING_TOOL_NAMES = frozenset(
         "fail_task",
         "send_message",
         "read_inbox",
+        "ack_message",
     }
 )
 

@@ -81,7 +81,19 @@ async def test_coding_tool_profile_registers_queue_lifecycle(tmp_path) -> None:
         assert "renew_task_lease" in names
         assert "fail_task" in names
         assert set(names) == CODING_TOOL_NAMES
-        assert len(names) == len(CODING_TOOL_NAMES) == 27
+        assert len(names) == len(CODING_TOOL_NAMES) == 29
+    finally:
+        context.repository.close()
+
+
+@pytest.mark.anyio
+async def test_coding_profile_includes_resume_project_and_ack_message(tmp_path) -> None:
+    context = make_context(tmp_path)
+    try:
+        server = create_mcp_server(context, tool_profile="coding")
+        names = {tool.name for tool in await server.list_tools()}
+        assert {"resume_project", "ack_message"} <= names
+        assert len(names) == 29
     finally:
         context.repository.close()
 

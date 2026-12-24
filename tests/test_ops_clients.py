@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from allbrain.cli import main
+from allbrain.ops import clients
 from allbrain.ops.clients import (
     client_config_locations,
     inspect_all_clients,
@@ -64,6 +65,36 @@ def test_inspect_client_detects_json_allbrain(tmp_path: Path) -> None:
     assert report["agent"] == "claude-code"
     assert report["db_path"] == str(tmp_path / "brain.db")
     assert report["command"] == "uv"
+
+
+def test_extract_from_args_parses_tool_profile() -> None:
+    assert clients._extract_from_args(["start", "--tool-profile", "coding"])["tool_profile"] == "coding"
+    assert clients._extract_from_args(["start", "--tool-profile=full"])["tool_profile"] == "full"
+    assert clients._extract_from_args(["start"]).get("tool_profile") is None
+
+
+def test_inspect_client_exposes_tool_profile(tmp_path: Path) -> None:
+    mcp = tmp_path / ".mcp.json"
+    mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "allbrain": {
+                        "command": "uv",
+                        "args": ["run", "allbrain", "start", "--tool-profile", "coding"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert inspect_client("claude", tmp_path)["tool_profile"] == "coding"
+
+    mcp.write_text(
+        json.dumps({"mcpServers": {"allbrain": {"command": "uv", "args": ["run", "allbrain", "start"]}}}),
+        encoding="utf-8",
+    )
+    assert inspect_client("claude", tmp_path)["tool_profile"] is None
 
 
 def test_inspect_client_missing(tmp_path: Path) -> None:
