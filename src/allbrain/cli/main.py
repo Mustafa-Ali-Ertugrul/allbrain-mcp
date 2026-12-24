@@ -15,6 +15,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
 from allbrain import __version__
+from allbrain.cli import _diagnostics as diagnostics
 from allbrain.config import canonicalize_project_path, default_db_path, find_project_root
 from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
@@ -46,6 +47,18 @@ def _resolve_db(db_path: Path | None) -> Path:
 def _effective_database_url(database_url: str | None) -> str | None:
     raw = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
     return raw or None
+
+
+def _open_checked_engine(check: diagnostics.DatabaseCheck, db_path: Path | None, database_url: str | None) -> Any:
+    """Open a database that passed ``check_database``, initialising it only when it is not at head yet."""
+    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    try:
+        if check.needs_init:
+            init_db(engine)
+    except BaseException:
+        engine.dispose()
+        raise
+    return engine
 
 
 def _open_repository(db_path: Path) -> BrainRepository:
@@ -442,6 +455,18 @@ def run_mcp_server(
         repository.close()
 
 
+def _require_ready_database(db_path: Path | None, database_url: str | None) -> diagnostics.DatabaseCheck:
+    """Exit with the reason unless a read-only command may open the database as it is."""
+    check = diagnostics.check_database(db_path, database_url)
+    if check.missing:
+        console.print(f"[red]Database not found: {check.target}[/red]")
+        raise typer.Exit(code=1)
+    if check.refusal is not None:
+        diagnostics.print_report(console, check.refusal)
+        raise typer.Exit(code=1)
+    return check
+
+
 @app.command("rebuild-snapshots")
 def rebuild_snapshots(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
@@ -510,8 +535,11 @@ def repair_history(
     resolved_db = (db_path or default_db_path()).expanduser().resolve()
     project_path = canonicalize_project_path(find_project_root(project))
     sources = list(source_db or sorted(resolved_db.parent.glob(".allbrain-*.db")))
+    if not apply:
+        _require_ready_database(resolved_db, None)
     engine = create_engine_for_path(resolved_db)
-    init_db(engine)
+    if apply:
+        init_db(engine)
     repairer = HistoryRepairer(engine, project_path=project_path, target_path=resolved_db)
     report = repairer.inspect(sources)
     console.print_json(data={"mode": "apply" if apply else "dry-run", **report})
@@ -603,13 +631,14 @@ def status(
     project_path = canonicalize_project_path(find_project_root(project))
     resolved_db = _resolve_db(db_path)
     backups = [] if effective_url else sorted(resolved_db.parent.glob(f"{resolved_db.name}.bak-*"))
+    check = diagnostics.check_database(resolved_db, effective_url)
 
-    if not effective_url and not resolved_db.exists():
+    if check.missing:
         if json_output:
             console.print_json(
                 data={
                     "project": str(project_path),
-                    "database": str(resolved_db),
+                    "database": str(check.target),
                     "exists": False,
                     "events": 0,
                     "sessions": 0,
@@ -618,14 +647,18 @@ def status(
             )
             return
         console.print(f"Project:  {project_path}")
-        console.print(f"Database: {resolved_db}")
+        console.print(f"Database: {check.target}")
         console.print("Exists:   False")
         return
+    if check.refusal is not None:
+        diagnostics.print_status_report(
+            console, check.refusal, project=str(project_path), backups=backups, json_output=json_output
+        )
+        raise typer.Exit(code=1)
 
-    engine = resolve_engine(db_path=resolved_db, database_url=effective_url)
+    engine = _open_checked_engine(check, resolved_db, effective_url)
     db_label = engine.url.render_as_string(hide_password=True) if effective_url else str(resolved_db)
     try:
-        init_db(engine)
         project_events, project_sessions, db_events, db_sessions = _collect_status_counts(engine, project_path)
     finally:
         engine.dispose()
@@ -672,14 +705,11 @@ def events(
     resolved_db = _resolve_db(db_path)
     project_path = canonicalize_project_path(find_project_root(project))
 
-    if not resolved_db.exists():
-        console.print(f"[red]Database not found: {resolved_db}[/red]")
-        raise typer.Exit(code=1)
+    _require_ready_database(resolved_db, None)
 
-    from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+    from allbrain.storage import BrainRepository, create_engine_for_path
 
     engine = create_engine_for_path(resolved_db)
-    init_db(engine)
     repository = BrainRepository(engine)
     try:
         rows = repository.list_events(
@@ -759,7 +789,7 @@ def _doctor_clients(*, project: Path, json_output: bool, db_path: Path | None = 
     console.print(format_clients_report(report))
 
 
-def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True) -> bool:
+def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True, console: Console = console) -> bool:
     """Run the SQLite integrity_check plus the payload hash-chain audit."""
     from sqlalchemy import text as sqla_text
 
@@ -793,6 +823,7 @@ def _run_doctor_db_checks(
     db_file: Path | None,
     project: Path,
     verify_integrity: bool,
+    console: Console = console,
 ) -> bool:
     from sqlalchemy import func
     from sqlalchemy import inspect as sa_inspect
@@ -828,9 +859,9 @@ def _run_doctor_db_checks(
         console.print("PASS  Active sessions: 0")
     console.print(f"PASS  Events:    {event_count} total")
 
-    if not _check_migrations(engine):
+    if not _check_migrations(engine, console):
         health = False
-    health &= _run_integrity_check(engine, project, verify_integrity)
+    health &= _run_integrity_check(engine, project, verify_integrity, console)
     return health
 
 
@@ -871,24 +902,31 @@ def doctor(
 
     effective_url = _effective_database_url(database_url)
     resolved_db = _resolve_db(db_path)
-    if not effective_url and not resolved_db.exists():
-        console.print(f"[red]FAIL  Database not found: {resolved_db}[/red]")
+    check = diagnostics.check_database(resolved_db, effective_url, verify_chain=verify_integrity)
+    if check.missing and not json_output:
+        console.print(f"[red]FAIL  Database not found: {check.target}[/red]")
         raise typer.Exit(code=1)
 
-    engine = resolve_engine(db_path=resolved_db, database_url=effective_url)
-    try:
-        init_db(engine)
-        db_file = None if effective_url else resolved_db
-        health = _run_doctor_db_checks(engine, db_file=db_file, project=project, verify_integrity=verify_integrity)
-    finally:
-        engine.dispose()
+    def run_checks(out: Console) -> bool:
+        if check.target is not None:
+            engine = diagnostics.open_readonly_engine(check.target)
+        else:
+            engine = _open_checked_engine(check, resolved_db, effective_url)
+        try:
+            db_file = None if effective_url else resolved_db
+            return _run_doctor_db_checks(
+                engine, db_file=db_file, project=project, verify_integrity=verify_integrity, console=out
+            )
+        finally:
+            engine.dispose()
 
-    if not health:
+    if not diagnostics.run_doctor(console, check, json_output=json_output, run_checks=run_checks):
         raise typer.Exit(code=1)
-    console.print("\nAll checks passed.")
+    if not json_output:
+        console.print("\nAll checks passed.")
 
 
-def _check_migrations(engine: Any) -> bool:
+def _check_migrations(engine: Any, console: Console = console) -> bool:
     old_stderr = sys.stderr
     try:
         from io import StringIO
@@ -901,6 +939,8 @@ def _check_migrations(engine: Any) -> bool:
         sys.stderr = buf
         try:
             alembic_cfg = _alembic_config(engine)
+            if isinstance(console.file, StringIO):  # recording for --json: keep alembic's own line off stdout
+                alembic_cfg.stdout = buf
             alembic.command.check(alembic_cfg)
             console.print("PASS  Migrations: up to date")
             return True
@@ -1253,9 +1293,9 @@ def export_cmd(
     from allbrain.storage.history_repair import export_project_jsonl
 
     project_path = canonicalize_project_path(find_project_root(project))
-    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    check = _require_ready_database(db_path, _effective_database_url(database_url))
+    engine = _open_checked_engine(check, db_path, database_url)
     try:
-        init_db(engine)
         result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
     finally:
         engine.dispose()
@@ -1841,8 +1881,10 @@ def _heartbeat_claude_hook(
     """Stop-hook heartbeat: open the DB, refresh the row, close the connection; errors are ignored."""
     engine = None
     try:
-        engine = resolve_engine(db_path=db_path, database_url=database_url)
-        init_db(engine)
+        check = diagnostics.check_database(db_path, _effective_database_url(database_url))
+        if check.refusal is not None:
+            return
+        engine = _open_checked_engine(check, db_path, database_url)
         repo = BrainRepository(engine, owns_engine=False)
         _touch_claude_hook_session(repo, canonicalize_project_path(project), agent, claude_sid)
     except Exception:  # a heartbeat failure must not affect the Stop decision
@@ -2109,8 +2151,10 @@ def _stale_read_stop_reason(
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     engine = None
     try:
-        engine = resolve_engine(db_path=db_path, database_url=database_url)
-        init_db(engine)
+        check = diagnostics.check_database(db_path, _effective_database_url(database_url))
+        if check.refusal is not None:
+            return None
+        engine = _open_checked_engine(check, db_path, database_url)
         repo = BrainRepository(engine, owns_engine=False)
         files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan, base_dir)
     except Exception:  # a DB problem must not suppress the other Stop checks
@@ -2174,8 +2218,11 @@ def _run_claude_hook(
     engine = None
     try:
         project_path = canonicalize_project_path(project)
-        engine = resolve_engine(db_path=db_path, database_url=database_url)
-        init_db(engine)
+        check = diagnostics.check_database(db_path, _effective_database_url(database_url), may_create=True)
+        if check.refusal is not None:  # fail open; only the server or an explicit command migrates an existing database
+            typer.echo("{}")
+            return
+        engine = _open_checked_engine(check, db_path, database_url)
         repo = BrainRepository(engine, owns_engine=False)
         if event != "session-end":
             _touch_claude_hook_session(repo, project_path, agent, claude_sid)
@@ -2242,10 +2289,13 @@ def hook(
         return
     project_path = canonicalize_project_path(project)
 
-    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    check = diagnostics.check_database(db_path, _effective_database_url(database_url), may_create=True)
+    if check.refusal is not None:
+        typer.echo(json.dumps(diagnostics.hook_refusal(normalized, check.refusal)))
+        raise typer.Exit(code=1)
+    engine = _open_checked_engine(check, db_path, database_url)
     exit_code = 0
     try:
-        init_db(engine)
         repo = BrainRepository(engine, owns_engine=False)
         if normalized == "session-start":
             result = _hook_session_start(repo, project_path, agent)
