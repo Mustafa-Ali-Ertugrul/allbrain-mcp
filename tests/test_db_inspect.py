@@ -10,6 +10,7 @@ import dataclasses
 import json
 import shutil
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,11 @@ from typing import Any
 import pytest
 from alembic import command
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, NoSuchTableError
 
 import allbrain.storage.database as database_module
+import allbrain.storage.db_inspect as db_inspect_module
+import allbrain.storage.merge_preflight as merge_preflight_module
 from allbrain.storage import create_engine_for_path, init_db
 from allbrain.storage.database import LIVE_MIGRATION_ENV_VAR, UnknownDatabaseRevisionError
 from allbrain.storage.db_inspect import DatabaseReport, inspect_database
@@ -380,8 +383,6 @@ def test_live_writer_uncheckpointed_wal_tampered_event_is_observed(tmp_path: Pat
 def test_mode_ro_failure_with_nonempty_wal_never_retries_immutable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import allbrain.storage.db_inspect as db_inspect_module
-
     db_path = tmp_path / "wal-open-fail.db"
     _build_head_wal_db(db_path)
     writer = sqlite3.connect(str(db_path))
@@ -768,18 +769,17 @@ def test_report_is_frozen_and_to_dict_is_json_serialisable(tmp_path: Path) -> No
 
 
 def test_programming_error_is_not_swallowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import allbrain.storage.db_inspect as db_inspect_module
-
     db_path = tmp_path / "prog-error.db"
-    _build_head_wal_db(db_path)
+    _build_healthy_0013(db_path)
 
-    def _boom(_engine: Any) -> None:
+    def _boom(*_args: Any) -> None:
         raise TypeError("simulated programming error")
 
-    monkeypatch.setattr(db_inspect_module, "_run_merge_preflight", _boom)
+    # Only the preflight call itself may turn a TypeError into a report.
+    monkeypatch.setattr(db_inspect_module, "_pending_revisions", _boom)
 
     with pytest.raises(TypeError, match="simulated programming error"):
-        inspect_database(db_path, verify_chain=True)
+        inspect_database(db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -808,3 +808,384 @@ def test_no_leaked_file_handle_after_inspect(tmp_path: Path, name: str, builder:
     renamed.unlink()
     assert not db_path.exists()
     assert not renamed.exists()
+
+
+# ---------------------------------------------------------------------------
+# 12. One read snapshot beside a live writer
+# ---------------------------------------------------------------------------
+
+
+def _commit_keyed_batch(connection: sqlite3.Connection, event_id: str, position: int) -> None:
+    """Commit one event together with the completed receipt that claims it."""
+    connection.execute(
+        "INSERT INTO event (id, project_id, session_id, type, source, payload_json, payload_version, "
+        "created_at, stream_position) SELECT ?, project_id, session_id, type, source, '{}', 1, created_at, ? "
+        "FROM event WHERE stream_position = 1",
+        (event_id, position),
+    )
+    connection.execute(
+        "INSERT INTO batchreceiptrecord (id, project_id, agent_id, batch_key, request_hash, event_ids_json, "
+        "status, created_at, updated_at) VALUES (?, 1, 'a', ?, 'h', ?, 'completed', '2026-01-01', '2026-01-01')",
+        (f"r-{event_id}", event_id, json.dumps([event_id])),
+    )
+    connection.commit()
+
+
+@pytest.mark.parametrize(("builder", "expected_state"), [(_build_head_wal_db, "ok"), (_build_healthy_0013, "pending")])
+def test_batch_committed_between_event_and_receipt_loads_is_not_a_broken_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builder: Any, expected_state: str
+) -> None:
+    db_path = tmp_path / "live-batch.db"
+    builder(db_path)
+    original_load = merge_preflight_module._load_events
+    with closing(sqlite3.connect(str(db_path))) as writer:
+        _commit_keyed_batch(writer, "before", 50)  # leaves an active WAL
+
+        def _load_then_commit(connection: Any) -> Any:
+            events = original_load(connection)
+            _commit_keyed_batch(writer, "between", 51)
+            return events
+
+        monkeypatch.setattr(merge_preflight_module, "_load_events", _load_then_commit)
+        report = inspect_database(db_path, verify_chain=True)
+        assert writer.execute("SELECT COUNT(*) FROM event WHERE id = 'between'").fetchone() == (1,)
+
+    assert report.problems == ()
+    assert report.state == expected_state
+
+
+def test_table_list_and_revision_come_from_the_same_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "live-revision.db"
+    _build_healthy_0013(db_path)
+    original_read = db_inspect_module._read_current_revision
+    with closing(sqlite3.connect(str(db_path))) as writer:
+        _commit_keyed_batch(writer, "before", 50)
+
+        def _upgrade_then_read(*args: Any) -> Any:
+            writer.execute("UPDATE alembic_version SET version_num = ?", (_HEAD,))
+            writer.commit()
+            return original_read(*args)
+
+        monkeypatch.setattr(db_inspect_module, "_read_current_revision", _upgrade_then_read)
+        assert inspect_database(db_path).revision == "0013_canonical_key"
+
+
+# ---------------------------------------------------------------------------
+# 13. Rollback journals
+# ---------------------------------------------------------------------------
+
+
+def _build_hot_journal(db_path: Path, uncommitted_sql: str) -> None:
+    """Leave *db_path* as a crashed rollback-journal writer would: uncommitted pages plus a hot journal."""
+    source = db_path.with_name(f"source-{db_path.name}")
+    _build_healthy_0013(source)
+    with closing(sqlite3.connect(str(source), isolation_level=None)) as writer:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("CREATE TABLE pad (x)")
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(uncommitted_sql)
+        writer.executemany("INSERT INTO pad VALUES (?)", [("x" * 3000,)] * 200)
+        shutil.copy(source, db_path)
+        shutil.copy(f"{source}-journal", f"{db_path}-journal")
+        writer.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize(
+    "uncommitted_sql",
+    [
+        f"UPDATE alembic_version SET version_num = '{_HEAD}'",
+        "UPDATE event SET payload_json = replace(payload_json, '\"step\": 2', '\"step\": 77')",
+        "DELETE FROM event",
+    ],
+)
+def test_hot_rollback_journal_is_unreadable_and_untouched(tmp_path: Path, uncommitted_sql: str) -> None:
+    db_path = tmp_path / "crash" / "hot.db"
+    db_path.parent.mkdir()
+    _build_hot_journal(db_path, uncommitted_sql)
+    journal = Path(f"{db_path}-journal")
+    before = (db_path.read_bytes(), journal.read_bytes())
+
+    report = inspect_database(db_path, verify_chain=True)
+
+    assert report.state == "unreadable"
+    assert report.revision is None
+    assert (db_path.read_bytes(), journal.read_bytes()) == before
+
+
+def test_persisted_journal_with_zeroed_header_is_not_a_refusal(tmp_path: Path) -> None:
+    db_path = tmp_path / "persist.db"
+    _build_head_wal_db(db_path)
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("PRAGMA journal_mode=PERSIST")
+        connection.execute("UPDATE project SET name = 'persisted'")
+        connection.commit()
+    journal = Path(f"{db_path}-journal")
+    assert journal.stat().st_size > 0
+    assert journal.read_bytes()[:8] == b"\x00" * 8
+    before = _dir_snapshot(tmp_path)
+
+    assert inspect_database(db_path, verify_chain=True).state == "ok"
+    assert _dir_snapshot(tmp_path) == before
+
+
+# ---------------------------------------------------------------------------
+# 14. Database changed while it was read with immutable=1
+# ---------------------------------------------------------------------------
+
+
+def _tamper_and_close(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as writer:
+        writer.execute("UPDATE event SET payload_json = replace(payload_json, 'head', 'tampered!')")
+        writer.commit()
+
+
+def test_write_during_immutable_read_is_noticed_and_reread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "race.db"
+    _build_head_wal_db(db_path)
+    original = db_inspect_module._run_merge_preflight
+    calls: list[int] = []
+
+    def _preflight_then_write(connection: Any) -> None:
+        calls.append(1)
+        original(connection)
+        if len(calls) == 1:
+            _tamper_and_close(db_path)
+
+    monkeypatch.setattr(db_inspect_module, "_run_merge_preflight", _preflight_then_write)
+
+    assert inspect_database(db_path, verify_chain=True).state == "broken_chain"
+    assert len(calls) == 2
+
+
+def test_constantly_changing_database_gives_up_with_a_try_again_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "busy.db"
+    _build_head_wal_db(db_path)
+    calls: list[int] = []
+
+    def _write(_connection: Any) -> None:
+        calls.append(1)
+        with closing(sqlite3.connect(str(db_path))) as writer:
+            writer.execute("UPDATE project SET name = name || ?", ("x" * 5000,))
+            writer.commit()
+
+    monkeypatch.setattr(db_inspect_module, "_run_merge_preflight", _write)
+
+    report = inspect_database(db_path, verify_chain=True)
+
+    assert report.state == "unreadable"
+    assert "changing, try again" in report.hint
+    assert 1 < len(calls) <= 5
+
+
+# ---------------------------------------------------------------------------
+# 15. Bad stored data: a report without row data, never an exception
+# ---------------------------------------------------------------------------
+
+
+def _set_payload(db_path: Path, sql_value: str, *args: Any) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute(f"UPDATE event SET payload_json = {sql_value} WHERE stream_position = 1", args)
+        connection.commit()
+
+
+def _set_undecodable_payload(db_path: Path) -> None:
+    _set_payload(db_path, "CAST(? AS TEXT)", b'{"secret": "' + _CANARY_SECRET.encode() + b'\xff"}')
+
+
+def _set_deep_payload(db_path: Path) -> None:
+    _set_payload(db_path, "?", '{"x":' + "[" * 200_000 + "]" * 200_000 + "}")
+
+
+def _set_huge_integer_payload(db_path: Path) -> None:
+    _set_payload(db_path, "?", '{"x":' + "9" * 5000 + "}")
+
+
+def _set_surrogate_hash(db_path: Path) -> None:
+    payload = f'{{"_meta": {{"integrity_hash": "\\ud800{_CANARY_SECRET}"}}}}'
+    _set_payload(db_path, "?", payload)
+
+
+def _set_text_project_id(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("UPDATE event SET project_id = ? WHERE stream_position = 1", (_CANARY_SECRET,))
+        connection.commit()
+
+
+def _set_blob_project_path(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("UPDATE project SET canonical_project_path = ?", (_CANARY_SECRET.encode(),))
+        connection.commit()
+
+
+def _set_null_agent_in_colliding_receipts(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("DROP INDEX IF EXISTS ix_project_canonical_project_path_nocase")
+        connection.execute(
+            "INSERT INTO project (id, canonical_project_path, name, created_at, updated_at, next_event_position, key) "
+            "SELECT 2, upper(canonical_project_path), name, created_at, updated_at, 1, 'second' FROM project"
+        )
+        connection.execute("DROP TABLE batchreceiptrecord")
+        connection.execute(
+            "CREATE TABLE batchreceiptrecord "
+            "(id, project_id, agent_id, batch_key, request_hash, event_ids_json, status)"
+        )
+        connection.executemany(
+            "INSERT INTO batchreceiptrecord VALUES (?, ?, ?, 'k', 'h', NULL, 'claimed')",
+            [("r1", 1, None), ("r2", 2, _CANARY_SECRET)],
+        )
+        connection.commit()
+
+
+def _build_foreign_project_ids(db_path: Path, project_id: Any) -> None:
+    db_path.unlink()
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("CREATE TABLE project (id, canonical_project_path)")
+        connection.execute("INSERT INTO project VALUES (?, 'x')", (project_id,))
+        connection.commit()
+
+
+def _build_blank_revision(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("UPDATE alembic_version SET version_num = ''")
+        connection.commit()
+
+
+def _build_undecodable_revision(db_path: Path) -> None:
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute("UPDATE alembic_version SET version_num = CAST(x'ff31' AS TEXT)")
+        connection.commit()
+
+
+_BAD_DATA_CASES = [
+    ("undecodable_payload", _set_undecodable_payload, "UnicodeDecodeError"),
+    ("deep_payload", _set_deep_payload, "RecursionError"),
+    ("huge_integer_payload", _set_huge_integer_payload, "ValueError"),
+    ("surrogate_hash", _set_surrogate_hash, "UnicodeEncodeError"),
+    ("text_project_id", _set_text_project_id, "TypeError"),
+    ("blob_project_path", _set_blob_project_path, "TypeError"),
+    ("null_agent_id", _set_null_agent_in_colliding_receipts, "TypeError"),
+    ("foreign_text_id", lambda p: _build_foreign_project_ids(p, _CANARY_SECRET), "ValueError"),
+    ("foreign_null_id", lambda p: _build_foreign_project_ids(p, None), "TypeError"),
+    ("foreign_infinite_id", lambda p: _build_foreign_project_ids(p, float("inf")), "OverflowError"),
+    ("blank_revision", _build_blank_revision, "alembic_version"),
+    ("undecodable_revision", _build_undecodable_revision, "UnicodeDecodeError"),
+]
+
+
+@pytest.mark.parametrize(("name", "damage", "expected_problem"), _BAD_DATA_CASES)
+def test_bad_stored_data_is_blocked_like_init_db_without_leaking_it(
+    tmp_path: Path, name: str, damage: Any, expected_problem: str
+) -> None:
+    db_path = tmp_path / f"{name}.db"
+    _build_healthy_0013(db_path)
+    damage(db_path)
+
+    report = inspect_database(db_path)
+
+    assert report.state == "blocked"
+    assert report.readable is True
+    assert len(report.problems) == 1
+    assert expected_problem in report.problems[0]
+    assert "permission" not in report.hint
+    _assert_no_payload_leak(report)
+
+    engine = create_engine_for_path(db_path)
+    try:
+        with pytest.raises((DBAPIError, TypeError, ValueError, ArithmeticError, RuntimeError, AssertionError)):
+            init_db(engine)
+    finally:
+        engine.dispose()
+    assert _backups(db_path) == []
+
+
+def test_undecodable_payload_at_head_is_blocked_only_when_verifying(tmp_path: Path) -> None:
+    db_path = tmp_path / "undecodable-head.db"
+    _build_head_wal_db(db_path)
+    _set_undecodable_payload(db_path)
+
+    assert inspect_database(db_path).state == "ok"
+    report = inspect_database(db_path, verify_chain=True)
+    assert report.state == "blocked"
+    assert "--verify-integrity" in report.hint
+    _assert_no_payload_leak(report)
+
+
+def test_unreadable_reports_only_the_sqlite_error_name(tmp_path: Path) -> None:
+    db_path = tmp_path / "garbage.db"
+    _build_garbage_bytes(db_path)
+
+    problems = inspect_database(db_path).problems
+
+    assert len(problems) == 1
+    assert "SQLITE_NOTADB" in problems[0]
+
+
+def test_unknown_home_directory_is_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "fake-home"))
+    report = inspect_database("~nouser-allbrain-test/x.db")
+
+    assert report.state == "unreadable"
+    assert report.exists is False
+
+
+@pytest.mark.parametrize("table", ["notes", "event", "project"])
+def test_legacy_file_without_allbrain_tables_is_blocked(tmp_path: Path, table: str) -> None:
+    db_path = tmp_path / "foreign.db"
+    columns = {"notes": "body", "event": "payload_json", "project": "canonical_project_path"}
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        connection.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, {columns[table]} TEXT)")
+
+    report = inspect_database(db_path)
+
+    assert report.state == "blocked"
+    for missing in {"event", "project"} - {table}:
+        assert repr(missing) in report.problems[0]
+    assert "doctor" not in report.hint
+
+    engine = create_engine_for_path(db_path)
+    try:
+        with pytest.raises((NoSuchTableError, DBAPIError)):
+            init_db(engine)
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 16. Windows path forms and hint commands
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path forms")
+@pytest.mark.parametrize("form", ["extended", "unc"])
+def test_extended_and_unc_paths_are_readable(tmp_path: Path, form: str) -> None:
+    db_path = tmp_path / "sp ace#1.db"
+    _build_head_wal_db(db_path)
+    local = str(db_path.resolve())
+    spelled = Path(f"\\\\?\\{local}" if form == "extended" else f"\\\\localhost\\{local[0]}${local[2:]}")
+    try:
+        if not spelled.exists():
+            pytest.skip("administrative share is not reachable here")
+    except OSError:
+        pytest.skip("administrative share is not reachable here")
+
+    assert inspect_database(spelled, verify_chain=True).state == "ok"
+    assert database_module._sqlite_at_head(str(spelled)) is True
+
+
+def test_doctor_hint_quotes_the_path_and_verifies_integrity_only_at_head(tmp_path: Path) -> None:
+    pending = tmp_path / "sp ace 0013.db"
+    _build_broken_0013(pending)
+    at_head = tmp_path / "sp ace head.db"
+    _build_tampered_head(at_head)
+
+    pending_hint = inspect_database(pending).hint
+    head_hint = inspect_database(at_head, verify_chain=True).hint
+
+    assert f'allbrain doctor --db-path "{pending}"' in pending_hint
+    assert "--verify-integrity" not in pending_hint
+    assert f'allbrain doctor --db-path "{at_head}"' in head_hint
+    assert "--verify-integrity" in head_hint
