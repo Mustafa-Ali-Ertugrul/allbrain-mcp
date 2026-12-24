@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -59,6 +60,7 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(home))
     monkeypatch.delenv("ALLBRAIN_DATABASE_URL", raising=False)
+    monkeypatch.chdir(tmp_path)  # a relative path must never put a file in the repository
     return home
 
 
@@ -270,6 +272,63 @@ def test_start_does_not_leak_database_url_credentials(tmp_path: Path) -> None:
     _assert_clean(everything)
 
 
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (f"postgresql://bob:{_SECRET}@h:notaport/x", "the database URL is not valid"),
+        (f"bob:{_SECRET}@h/x", "the database URL is not valid"),
+        (f"sqlite://bob:{_SECRET}@h/x", "the database URL is not valid"),
+        (f"nosuch://bob:{_SECRET}@h/x", "the database type in the URL is not supported"),
+    ],
+    ids=["bad-port", "no-scheme", "sqlite-with-host", "unknown-type"],
+)
+def test_start_names_the_database_url_problem(url: str, expected: str, tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "allbrain.cli.main", "start", "--project", str(tmp_path), "--database-url", url],
+        input=json.dumps(_INITIALIZE).encode() + b"\n",
+        capture_output=True,
+        env=_env(),
+        timeout=60,
+    )
+    message = json.loads(result.stdout)["error"]["message"]
+    everything = result.stderr.decode("utf-8") + message
+    everything += (tmp_path / "home" / ".allbrain" / "startup.log").read_text(encoding="utf-8")
+
+    assert result.returncode == 1
+    assert f"({expected})" in message
+    assert "db=the configured database URL" in message
+    assert "bob" not in everything
+    assert list(tmp_path.glob("*.startup.log")) == []
+    _assert_clean(everything)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        (None, "the database server refused or failed the connection"),
+        ("SELECT 1", "the database server reported an error, OperationalError"),
+    ],
+    ids=["connecting", "running-a-statement"],
+)
+def test_database_server_errors_have_a_fixed_cause(statement: Any, expected: str) -> None:
+    error = OperationalError(statement, None, Exception(f'password "{_SECRET}" rejected for user "bob"'))
+    line = startup_errors.format_startup_error(error, None, database_url=f"postgresql://bob:{_SECRET}@h/x")
+    assert f"({expected})" in line
+    assert "bob" not in line
+    _assert_clean(line)
+
+
+@pytest.mark.parametrize("url", [None, "postgresql://h/x"])
+def test_other_value_errors_are_not_blamed_on_the_database_url(url: str | None) -> None:
+    unrelated = startup_errors.format_startup_error(ValueError(_SECRET), None, database_url=url)
+    key_check = startup_errors.format_startup_error(
+        ValueError("project 3 has an empty canonical key; refusing to migrate"), None, database_url=url
+    )
+    assert "(ValueError)" in unrelated
+    assert "(project 3 has an empty canonical key; refusing to migrate)" in key_check
+    _assert_clean(unrelated)
+
+
 def test_ui_startup_failure_prints_clean_error_without_traceback(broken_db: Path) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "allbrain.cli.main", "ui", "--port", "0", "--db-path", str(broken_db)],
@@ -352,6 +411,18 @@ def test_start_names_the_sqlite_problem(contents: bytes, tmp_path: Path) -> None
     assert result.exit_code == 1
     assert "not an SQLite database" in result.stderr
     assert db_path.read_bytes() == contents
+
+
+@pytest.mark.parametrize("folder", ["a&b", "a;id", "$(id)", "it's", "two words"])
+def test_suggested_command_quotes_shell_characters_in_the_path(folder: str, tmp_path: Path) -> None:
+    db_path = tmp_path / folder / "x.db"
+    line = startup_errors.format_startup_error(KeyError(), db_path)
+    command = line.partition("; next: ")[2]
+    if os.name == "nt":
+        assert command == f'allbrain doctor --db-path "{db_path}"'
+    else:
+        assert shlex.split(command) == ["allbrain", "doctor", "--db-path", str(db_path)]
+        assert shlex.quote(str(db_path)) in command
 
 
 # --- startup log ---------------------------------------------------------------------

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import threading
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError, DBAPIError
+from sqlalchemy.exc import ArgumentError, DBAPIError, NoSuchModuleError
 
 from allbrain.config import PathTraversalError, allbrain_home, default_db_path
 from allbrain.storage.database import LIVE_MIGRATION_ENV_VAR, LiveDatabaseError, UnknownDatabaseRevisionError
@@ -36,6 +37,7 @@ _MAX_CAUSE_CHARS = 400
 
 _CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _CHAIN_PROBLEM = re.compile(r"project \w+: integrity hash-chain mismatches at stream positions \[[\d, None]*\]")
+_PLAIN_WINDOWS_PATH = re.compile(r"[\w.:\\/~-]+")
 _REVISION = re.compile(r"is at Alembic revision '([\w.-]+)'")
 
 _SQLITE_CAUSES = {
@@ -85,7 +87,42 @@ def _generic_cause(exc: Exception) -> str:
     return _unexpected_cause(exc)
 
 
-def _cause(exc: Exception) -> str:
+def _configured_url(database_url: str | None) -> str:
+    return (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+
+
+def _is_invalid_url(url_text: str) -> bool:
+    """Check the URL itself: its errors are plain ValueErrors that other code raises too."""
+    if not url_text:
+        return False
+    try:
+        url = make_url(url_text)
+        url.get_dialect()().create_connect_args(url)
+    except (ArgumentError, ValueError):
+        return True
+    except Exception:
+        return False  # some other problem; reporting the original error must not fail
+    return False
+
+
+def _database_cause(exc: Exception, url_text: str) -> str | None:
+    """Describe a database URL, SQLite or database server error; None for anything else."""
+    if isinstance(exc, NoSuchModuleError):
+        return "the database type in the URL is not supported"
+    if isinstance(exc, ArgumentError | ValueError) and _is_invalid_url(url_text):
+        return "the database URL is not valid"
+    original = exc.orig if isinstance(exc, DBAPIError) else exc
+    if isinstance(original, sqlite3.Error):
+        code = getattr(original, "sqlite_errorcode", 0) & 0xFF
+        return _SQLITE_CAUSES.get(code) or f"SQLite error, {_unexpected_cause(exc)}"
+    if not isinstance(exc, DBAPIError):
+        return None
+    if exc.statement is None:  # SQLAlchemy had no statement yet: connecting failed
+        return "the database server refused or failed the connection"
+    return f"the database server reported an error, {type(exc).__name__}"
+
+
+def _cause(exc: Exception, url_text: str) -> str:
     if isinstance(exc, PathTraversalError):
         return f"add the project folder to ALLBRAIN_ALLOWED_PROJECT_ROOTS: {exc}"
     if isinstance(exc, UnsafeMergeError):
@@ -94,10 +131,9 @@ def _cause(exc: Exception) -> str:
         return f"this live or developer database needs {LIVE_MIGRATION_ENV_VAR}=1 before it is upgraded"
     if isinstance(exc, UnknownDatabaseRevisionError):
         return _revision_cause(exc)
-    original = exc.orig if isinstance(exc, DBAPIError) else exc
-    if isinstance(original, sqlite3.Error):
-        code = getattr(original, "sqlite_errorcode", 0) & 0xFF
-        return _SQLITE_CAUSES.get(code) or f"SQLite error, {_unexpected_cause(exc)}"
+    database_cause = _database_cause(exc, url_text)
+    if database_cause is not None:
+        return database_cause
     if isinstance(exc, ImportError) and exc.name:
         return f"the Python package {exc.name} cannot be imported"
     if isinstance(exc, OSError) and exc.strerror:
@@ -107,10 +143,12 @@ def _cause(exc: Exception) -> str:
 
 def _database_file(db_path: str | Path | None, database_url: str | None) -> Path | None:
     """Return the SQLite file in use, or None for a server or in-memory database."""
-    url_text = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
+    url_text = _configured_url(database_url)
     try:
         if not url_text:
             return Path(db_path or default_db_path()).expanduser().resolve()
+        if _is_invalid_url(url_text):
+            return None  # sqlite://user:pw@host/x parses, but x is not a file in use
         url = make_url(url_text)
         if url.get_backend_name() != "sqlite" or not url.database or url.database.startswith((":", "file:")):
             return None
@@ -119,7 +157,17 @@ def _database_file(db_path: str | Path | None, database_url: str | None) -> Path
         return None
 
 
-def format_startup_error(exc: Exception, db_file: Path | None, *, sandbox: bool = False) -> str:
+def _shell_quote(path: str) -> str:
+    """Quote *path* for pasting into the platform's shells."""
+    if os.name != "nt":
+        return shlex.quote(path)
+    # A Windows path cannot contain a double quote.
+    return path if _PLAIN_WINDOWS_PATH.fullmatch(path) else f'"{path}"'
+
+
+def format_startup_error(
+    exc: Exception, db_file: Path | None, *, database_url: str | None = None, sandbox: bool = False
+) -> str:
     """Return the failure as one line that is safe to show, log and send."""
     if sandbox:
         label, command = "temporary sandbox database", "allbrain doctor"
@@ -128,8 +176,8 @@ def format_startup_error(exc: Exception, db_file: Path | None, *, sandbox: bool 
         label, command = "the configured database URL", "allbrain doctor --database-url <the same URL>"
     else:
         label = str(db_file)
-        command = "allbrain doctor --db-path " + (f'"{label}"' if " " in label else label)
-    cause = _cause(exc)
+        command = f"allbrain doctor --db-path {_shell_quote(label)}"
+    cause = _cause(exc, _configured_url(database_url))
     if len(cause) > _MAX_CAUSE_CHARS:
         cause = cause[:_MAX_CAUSE_CHARS] + "..."
     return _CONTROL_CHARS.sub(" ", f"AllBrain startup failed ({cause}); db={label}; next: {command}")
@@ -211,7 +259,7 @@ def handle_startup_failure(
 ) -> None:
     """Report *exc* on stderr, in the startup log and, for ``start``, to the MCP client."""
     db_file = None if sandbox else _database_file(db_path, database_url)
-    line = format_startup_error(exc, db_file, sandbox=sandbox)
+    line = format_startup_error(exc, db_file, database_url=database_url, sandbox=sandbox)
     if sys.stderr is not None:  # print(file=None) would write to stdout
         with suppress(OSError):
             print(line, file=sys.stderr, flush=True)
