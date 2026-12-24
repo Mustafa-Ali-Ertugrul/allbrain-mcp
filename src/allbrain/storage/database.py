@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import os
 import sqlite3
 import threading
@@ -15,6 +16,7 @@ from alembic.script.revision import ResolutionError
 from alembic.util.exc import CommandError
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, create_engine
 
@@ -247,25 +249,126 @@ _KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
 """Absolute paths of real runtime databases that must never migrate implicitly."""
 
 
-_PRE_CODEC_MERGE_REVISIONS = frozenset(
+_PRE_0013_KEY_REVISIONS = frozenset(
     {
-        "0001_initial",
-        "0002_stream_position",
-        "0003_composite_indices",
-        "0004_integrity_meta_columns",
-        "0005_agent_ux_primitives",
-        "0006_batch_receipts",
-        "0007_queue_project_scope",
-        "0008_project_path_identity",
+        "0009_project_path_codec_identity",
+        "0010_event_aborted_status",
+        "0011_message_receipts",
+        "0012_receipt_schema_validation",
     }
 )
-"""Revisions whose pending upgrade crosses a destructive project merge."""
+"""Revisions after the destructive 0008/0009 merges whose pending ``0013`` key check can fail."""
 
 
 def _run_merge_preflight(engine: Engine) -> None:
     """Fail closed before any merge mutation when hash chains/receipts conflict."""
     with engine.connect() as connection:
         run_merge_preflight(connection)
+
+
+def _pending_revisions(script_dir: ScriptDirectory, current_revision: str) -> set[str]:
+    """Return every migration revision between head and *current_revision*."""
+    return {revision.revision for revision in script_dir.iterate_revisions("head", current_revision)}
+
+
+def _run_0012_receipt_schema_preflight(engine: Engine) -> None:
+    migration = importlib.import_module("allbrain.storage.migrations.versions.0012_receipt_schema_validation")
+    with engine.connect() as connection:
+        violations = migration._validate_agent_message_receipt_schema(connection)
+    if violations:
+        raise migration.ReceiptSchemaError(violations)
+
+
+def _run_pre_0011_receipt_schema_preflight(engine: Engine) -> None:
+    """Preflight 0012 drift for older DBs, ignoring indexes that 0011 creates."""
+    migration = importlib.import_module("allbrain.storage.migrations.versions.0012_receipt_schema_validation")
+    with engine.connect() as connection:
+        if migration._RECEIPT_TABLE not in set(inspect(connection).get_table_names()):
+            return
+        violations = migration._validate_agent_message_receipt_schema(connection)
+    repaired_indexes = {
+        f"index {name!r} is missing from {migration._RECEIPT_TABLE}" for name in migration._EXPECTED_INDEXES
+    }
+    remaining = [violation for violation in violations if violation not in repaired_indexes]
+    if remaining:
+        raise migration.ReceiptSchemaError(remaining)
+
+
+def _run_0013_canonical_key_preflight(engine: Engine) -> None:
+    migration = importlib.import_module("allbrain.storage.migrations.versions.0013_canonical_key")
+    with engine.connect() as connection:
+        inspector = inspect(connection)
+        if migration._TABLE_NAME not in set(inspector.get_table_names()):
+            return
+        rows = migration._read_project_rows(connection)
+        migration._validate_keys(rows)
+        columns = {column["name"] for column in inspector.get_columns(migration._TABLE_NAME)}
+        if migration._KEY_COLUMN in columns:
+            migration._validate_existing_key_schema(connection, rows)
+
+
+def _pre_0009_projects_are_stable(engine: Engine) -> bool:
+    """Return True when pending 0008/0009 merges would leave every project row unchanged."""
+    migration9 = importlib.import_module("allbrain.storage.migrations.versions.0009_project_path_codec_identity")
+    migration8 = importlib.import_module("allbrain.storage.migrations.versions.0008_project_path_identity")
+    with engine.connect() as connection:
+        inspector = inspect(connection)
+        if "project" not in set(inspector.get_table_names()):
+            return False
+        columns = {column["name"] for column in inspector.get_columns("project")}
+        if "next_event_position" not in columns:
+            # 0001_initial lacks this column, so 0009's grouping helper cannot
+            # run; skip the pre-backup key check and let 0013 remain the backstop.
+            return False
+        groups = migration9._collect_project_groups(connection)
+    for members in groups.values():
+        if len(members) != 1:
+            return False
+        member = members[0]
+        if member["repair"] is not None:
+            return False
+        if migration8._has_mojibake_markers(member["path"]):
+            return False
+    return True
+
+
+def _run_pre_backup_preflights(engine: Engine, current_revision: str, pending_revisions: set[str]) -> None:
+    """Run every read-only check for pending migrations before any backup is written."""
+    if "0014_merge_preflight_guard" in pending_revisions:
+        _run_merge_preflight(engine)
+    if "0012_receipt_schema_validation" in pending_revisions:
+        if current_revision == "0011_message_receipts":
+            _run_0012_receipt_schema_preflight(engine)
+        elif "0011_message_receipts" in pending_revisions:
+            _run_pre_0011_receipt_schema_preflight(engine)
+    if "0013_canonical_key" in pending_revisions and (
+        current_revision in _PRE_0013_KEY_REVISIONS
+        or ("0009_project_path_codec_identity" in pending_revisions and _pre_0009_projects_are_stable(engine))
+    ):
+        _run_0013_canonical_key_preflight(engine)
+
+
+def _read_current_revision(engine: Engine, tables: set[str]) -> str | None:
+    """Read the single ``alembic_version`` row, refusing corrupt or empty versions."""
+    if "alembic_version" not in tables:
+        return None
+    rendered = engine.url.render_as_string(hide_password=True)
+    try:
+        with engine.connect() as connection:
+            revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one_or_none()
+    except MultipleResultsFound as exc:
+        raise UnknownDatabaseRevisionError(
+            f"Database at {rendered} has multiple rows in alembic_version; refusing to migrate."
+        ) from exc
+    if revision is None:
+        remaining = sorted(tables - {"alembic_version"})
+        if remaining:
+            raise RuntimeError(
+                f"Database at {rendered} has application tables {remaining} but no alembic_version row; "
+                "refusing to migrate without a recorded revision."
+            )
+        return None
+    return str(revision)
 
 
 class LiveDatabaseError(RuntimeError):
@@ -323,20 +426,33 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
     return None
 
 
+def _sqlite_readonly_uri(db_path: str) -> str:
+    """Return a read-only SQLite URI that creates no WAL/SHM sidecars when idle."""
+    wal = Path(f"{db_path}-wal")
+    shm = Path(f"{db_path}-shm")
+    try:
+        active_wal = (wal.exists() and wal.stat().st_size > 0) or shm.exists()
+    except OSError:
+        active_wal = True
+    query = "mode=ro" if active_wal else "mode=ro&immutable=1"
+    return f"{Path(db_path).resolve().as_uri()}?{query}"
+
+
 def _sqlite_at_head(db_path: str) -> bool:
     """Return True if the SQLite file exists and is already at the Alembic head.
 
     Reads through a read-only stdlib connection so the check never creates,
-    migrates or writes the protected file.
+    migrates or writes the protected file.  Uses ``immutable=1`` when no
+    active WAL exists so opening a clean WAL-mode DB does not create
+    ``-wal``/``-shm`` sidecars.
     """
     if not Path(db_path).is_file():
         return False
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
     head = ScriptDirectory.from_config(config).get_current_head()
-    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     try:
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
+        with closing(sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True)) as conn:
             rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
     except sqlite3.Error:
         return False
@@ -402,12 +518,7 @@ def init_db(engine: Engine) -> None:
         # Read the current revision for every dialect: the unknown-revision
         # guard and the merge preflight below must fail closed on PostgreSQL
         # exactly as on SQLite, before Alembic may cross 0008/0009.
-        current_revision = None
-        if "alembic_version" in tables:
-            with engine.connect() as connection:
-                current_revision = connection.exec_driver_sql(
-                    "SELECT version_num FROM alembic_version"
-                ).scalar_one_or_none()
+        current_revision = _read_current_revision(engine, tables)
         if current_revision is not None:
             script_dir = ScriptDirectory.from_config(config)
             head = script_dir.get_current_head()
@@ -420,8 +531,8 @@ def init_db(engine: Engine) -> None:
                         f"version that knows revision '{current_revision}' (or newer); do not "
                         f"downgrade the database."
                     )
-                if current_revision in _PRE_CODEC_MERGE_REVISIONS:
-                    _run_merge_preflight(engine)
+                pending_revisions = _pending_revisions(script_dir, current_revision)
+                _run_pre_backup_preflights(engine, current_revision, pending_revisions)
                 if is_sqlite:
                     _backup_legacy_sqlite(engine)
         command.upgrade(config, "head")
