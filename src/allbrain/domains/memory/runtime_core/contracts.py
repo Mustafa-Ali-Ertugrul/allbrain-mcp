@@ -35,7 +35,7 @@ class RuntimeContext(Protocol):
 class ObjectiveContext(BaseModel):
     """Validated, forward-compatible objective supplied to decision bridges."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     objective_id: str | None = None
     task_id: str | None = None

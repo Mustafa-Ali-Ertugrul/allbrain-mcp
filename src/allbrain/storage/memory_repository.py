@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, func, or_, text
+from sqlalchemy import Float, String, and_, func, or_, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 from uuid6 import uuid7
 
-from allbrain.domains.memory.memory.semantic_memory import filter_query_tokens
+from allbrain.domains.memory.memory.semantic_memory import filter_query_tokens, normalize_search_text
 from allbrain.models.entities import MemoryRecord, Project, utc_now
 from allbrain.models.schemas import UserInputError
 from allbrain.security.quarantine import classify_memory_payload
@@ -23,6 +24,8 @@ from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
+
+logger = logging.getLogger(__name__)
 
 VALID_MEMORY_KINDS: frozenset[str] = frozenset(
     {
@@ -37,40 +40,10 @@ VALID_MEMORY_KINDS: frozenset[str] = frozenset(
 )
 VALID_MEMORY_SCOPES: frozenset[str] = frozenset({"project", "global"})
 _QUERY_SCOPES: frozenset[str] = frozenset({"project", "global", "all"})
-_EXTENSION_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "py",
-        "pyi",
-        "js",
-        "jsx",
-        "ts",
-        "tsx",
-        "mjs",
-        "cjs",
-        "md",
-        "txt",
-        "rst",
-        "json",
-        "jsonl",
-        "yaml",
-        "yml",
-        "toml",
-        "ini",
-        "cfg",
-        "xml",
-        "html",
-        "htm",
-        "css",
-        "scss",
-        "lock",
-        "csv",
-        "log",
-        "bak",
-        "tmp",
-    }
-)
+# Word stored in every index row. Rows without it were written by an older tokenizer and are indexed again.
+_FTS_TOKENIZER_MARK = "allbrainindexv2"
 
-_CHUNK_RE = re.compile(r"[A-Za-z0-9_]+")
+_CHUNK_RE = re.compile(r"\w+")
 _CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
@@ -78,13 +51,13 @@ _CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 def tokenize_code_aware(text_value: str) -> list[str]:
     """Tokenize code and prose, splitting ``snake_case``, ``camelCase``, and path delimiters.
 
-    Drops bare file-extension stopwords (e.g. ``py``, ``js``, ``ts``, ``md``,
-    ``json``) when at least one non-extension token is present.
+    Accents and Turkish letters are folded, and the extension of a file name
+    is dropped (``auth.py`` gives ``auth``).
     """
     if not text_value:
         return []
     tokens: list[str] = []
-    for chunk in _CHUNK_RE.findall(text_value):
+    for chunk in _CHUNK_RE.findall(normalize_search_text(text_value)):
         for piece in chunk.split("_"):
             if not piece:
                 continue
@@ -93,8 +66,7 @@ def tokenize_code_aware(text_value: str) -> list[str]:
                 lowered = part.lower()
                 if lowered:
                     tokens.append(lowered)
-    non_ext = [token for token in tokens if token not in _EXTENSION_STOPWORDS]
-    return non_ext if non_ext else tokens
+    return tokens
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -221,7 +193,7 @@ def upsert_memory_fts(db: DbSession, record: MemoryRecord) -> None:
                     "content": _fts_field_text(record.content),
                     "rationale": _fts_field_text(record.rationale),
                     "files": _fts_field_text(" ".join(files)),
-                    "tags": _fts_field_text(" ".join(tags)),
+                    "tags": f"{_fts_field_text(' '.join(tags))} {_FTS_TOKENIZER_MARK}",
                 },
             )
     except SQLAlchemyError:
@@ -248,6 +220,13 @@ def _record_tokens(record: MemoryRecord) -> set[str]:
     for part in parts:
         tokens.update(tokenize_code_aware(part))
     return tokens
+
+
+def _require_replaceable(old: MemoryRecord) -> None:
+    if old.status in ("forgotten", "quarantined"):
+        raise UserInputError(f"memory {old.id} is {old.status} and cannot be superseded")
+    if old.status == "superseded":
+        raise UserInputError(f"memory {old.id} was already superseded by {old.superseded_by}; supersede that one")
 
 
 def _validate_memory_fields(
@@ -406,10 +385,13 @@ class MemoryRepository:
                 old = db.get(MemoryRecord, supersedes)
                 if old is None or not self._check_record_ownership(db, old, project_path):
                     raise UserInputError(f"memory {supersedes} does not exist in project")
-                old.status = "superseded"
-                old.superseded_by = memory_id
-                old.updated_at = now
-                db.add(old)
+                _require_replaceable(old)
+                # Suspicious text waits for review, so it must not hide the memory it wants to replace.
+                if not quarantined:
+                    old.status = "superseded"
+                    old.superseded_by = memory_id
+                    old.updated_at = now
+                    db.add(old)
 
             record = MemoryRecord(
                 id=memory_id,
@@ -453,6 +435,16 @@ class MemoryRepository:
             ):
                 return None
             return _memory_to_dict(record)
+
+    def get_statuses(self, memory_ids: set[str]) -> dict[str, str]:
+        """Return the status of each stored memory id."""
+        if not memory_ids:
+            return {}
+        with open_session(self.engine) as db:
+            rows = db.exec(
+                select(MemoryRecord.id, MemoryRecord.status).where(col(MemoryRecord.id).in_(memory_ids))
+            ).all()
+        return {memory_id: status for memory_id, status in rows}
 
     def _build_scope_statement(
         self,
@@ -570,6 +562,12 @@ class MemoryRepository:
                 col(MemoryRecord.updated_at).desc(),
                 col(MemoryRecord.id).desc(),
             )
+            if file_filter is None:
+                if status == "active":
+                    statement = statement.where(
+                        or_(col(MemoryRecord.expires_at).is_(None), col(MemoryRecord.expires_at) > now)
+                    )
+                statement = statement.limit(limit)
             rows = list(db.exec(statement).all())
         return self._filter_listed_rows(rows, status=status, file_filter=file_filter, now=now, limit=limit)
 
@@ -595,7 +593,12 @@ class MemoryRepository:
             statement = self._build_scope_statement(db, project_path=project_path, scope=scope)
             if statement is None:
                 return []
-            statement = statement.where(MemoryRecord.status == "quarantined")
+            # Only the origin project may promote a global memory, so only it sees the unreviewed text.
+            project = self._lookup_project_in_session(db, project_path)
+            statement = statement.where(
+                MemoryRecord.status == "quarantined",
+                MemoryRecord.project_id == (project.id if project is not None else None),
+            )
             statement = statement.order_by(
                 col(MemoryRecord.updated_at).desc(),
                 col(MemoryRecord.id).desc(),
@@ -659,10 +662,7 @@ class MemoryRepository:
             old = db.get(MemoryRecord, old_memory_id)
             if old is None or not self._check_record_ownership(db, old, project_path):
                 raise UserInputError(f"memory {old_memory_id} does not exist in project")
-            if old.status == "forgotten":
-                raise UserInputError(f"memory {old_memory_id} is forgotten and cannot be superseded")
-            if old.status == "quarantined":
-                raise UserInputError(f"memory {old_memory_id} is quarantined and cannot be superseded")
+            _require_replaceable(old)
 
             quarantined = classify_memory_payload(
                 title=raw_title if raw_title is not None else title,
@@ -723,7 +723,7 @@ class MemoryRepository:
     ) -> dict[str, Any] | None:
         with open_write_session(self.engine) as db:
             record = db.get(MemoryRecord, memory_id)
-            if record is None or record.status in ("forgotten", "quarantined"):
+            if record is None or record.status != "active":
                 return None
             if not self._check_record_ownership(db, record, project_path):
                 return None
@@ -753,21 +753,27 @@ class MemoryRepository:
             delete_memory_fts(db, memory_id)
             return _memory_to_dict(record)
 
-    def _query_fts5(self, db: DbSession, unique_tokens: list[str], *, limit: int) -> dict[str, float] | None:
-        if self.engine.dialect.name != "sqlite" or not unique_tokens:
-            return None
-        match_expr = " OR ".join(f'"{tok}"' for tok in unique_tokens)
+    def _refresh_fts_index(self) -> bool:
+        """Index memories whose row is missing or old; return whether the index can answer a search."""
+        if self.engine.dialect.name != "sqlite":
+            return False
+        outdated = text(
+            "SELECT id FROM memoryrecord WHERE status IN ('active', 'superseded') "
+            "AND id NOT IN (SELECT memory_id FROM memory_fts WHERE memory_fts MATCH :mark)"
+        ).bindparams(mark=_FTS_TOKENIZER_MARK)
         try:
-            rows = db.execute(
-                text(
-                    "SELECT memory_id, bm25(memory_fts) AS rank "
-                    "FROM memory_fts WHERE memory_fts MATCH :expr ORDER BY rank LIMIT :lim"
-                ),
-                {"expr": match_expr, "lim": limit},
-            ).fetchall()
+            with open_session(self.engine) as db:
+                if db.execute(outdated).first() is None:
+                    return True
+            with open_write_session(self.engine) as db:
+                for (memory_id,) in db.execute(outdated).fetchall():
+                    record = db.get(MemoryRecord, memory_id)
+                    if record is not None:
+                        upsert_memory_fts(db, record)
+                return db.execute(outdated).first() is None
         except SQLAlchemyError:
-            return None
-        return {str(mid): float(rank) for mid, rank in rows}
+            logger.debug("Memory search index is not usable; scanning memories instead", exc_info=True)
+            return False
 
     def _fetch_search_candidates(
         self,
@@ -777,21 +783,46 @@ class MemoryRepository:
         kind: str | None,
         allowed_statuses: tuple[str, ...],
         unique_tokens: list[str],
-        top_k: int,
+        since_utc: datetime | None,
+        now: datetime,
+        limit: int | None,
     ) -> tuple[list[MemoryRecord], dict[str, float] | None]:
+        use_fts = bool(unique_tokens) and self._refresh_fts_index()
         with open_session(self.engine) as db:
             statement = self._build_scope_statement(db, project_path=project_path, scope=scope)
             if statement is None:
                 return [], None
-            statement = statement.where(col(MemoryRecord.status).in_(allowed_statuses))
+            statement = statement.where(
+                col(MemoryRecord.status).in_(allowed_statuses),
+                or_(col(MemoryRecord.expires_at).is_(None), col(MemoryRecord.expires_at) > now),
+            )
             if kind is not None:
                 statement = statement.where(MemoryRecord.kind == kind)
-            fts_scores = self._query_fts5(db, unique_tokens, limit=max(top_k * 25, 250)) if unique_tokens else None
-            if fts_scores is not None:
-                if not fts_scores:
-                    return [], fts_scores
-                statement = statement.where(col(MemoryRecord.id).in_(list(fts_scores.keys())))
-            return list(db.exec(statement).all()), fts_scores
+            if since_utc is not None:
+                statement = statement.where(col(MemoryRecord.created_at) >= since_utc)
+            if use_fts:
+                # Filter first and cut last, so other projects' memories cannot push out this project's matches.
+                hits = (
+                    text(
+                        "SELECT memory_id, bm25(memory_fts) AS rank FROM memory_fts "
+                        "WHERE memory_fts MATCH :expr LIMIT -1"
+                    )
+                    .bindparams(expr=" OR ".join(f'"{token}"' for token in unique_tokens))
+                    .columns(memory_id=String, rank=Float)
+                    .subquery("hits")
+                )
+                ranked = (
+                    statement.add_columns(hits.c.rank)
+                    .join(hits, hits.c.memory_id == MemoryRecord.id)
+                    .order_by(hits.c.rank)
+                    .limit(limit)
+                )
+                try:
+                    rows = db.execute(ranked).all()
+                    return [row[0] for row in rows], {row[0].id: float(row[1]) for row in rows}
+                except SQLAlchemyError:
+                    logger.debug("Memory search query failed; scanning memories instead", exc_info=True)
+            return list(db.exec(statement).all()), None
 
     @staticmethod
     def _rank_candidates(
@@ -857,6 +888,8 @@ class MemoryRepository:
             raise UserInputError(f"invalid memory kind '{kind}'")
 
         unique_tokens = list(dict.fromkeys(filter_query_tokens(tokenize_code_aware(query))))
+        if query.strip() and not unique_tokens:
+            return []
         file_filter = _normalize_rel_path(file_path) if file_path else None
         since_utc = _as_utc(since) if since is not None else None
         now = utc_now()
@@ -868,7 +901,9 @@ class MemoryRepository:
             kind=kind,
             allowed_statuses=allowed_statuses,
             unique_tokens=unique_tokens,
-            top_k=top_k,
+            since_utc=since_utc,
+            now=now,
+            limit=None if file_filter else max(top_k * 25, 250),
         )
         if not candidates:
             return []

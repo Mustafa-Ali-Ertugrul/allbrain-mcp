@@ -509,3 +509,65 @@ def test_errors_raised_by_the_running_server_are_not_swallowed(tmp_path: Path, m
         cli_main.app, ["start", "--project", str(tmp_path), "--db-path", str(tmp_path / "ok.db")]
     )
     assert isinstance(result.exception, RuntimeError)
+
+
+def test_sandbox_startup_failure_is_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def fail(_project: Any) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("allbrain.cli.sandbox.create_sandbox_engine", fail)
+    monkeypatch.setattr(startup_errors, "maybe_reply_initialize_error", lambda _line: None)
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main.run_mcp_server(project=tmp_path, agent="a", db_path=None, sandbox=True)
+    assert exit_info.value.code == 1
+    assert "temporary sandbox database" in capfd.readouterr().err
+
+
+def test_sandbox_server_creation_failure_is_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError(_SECRET)
+
+    monkeypatch.setattr(cli_main, "create_mcp_server", fail)
+    monkeypatch.setattr(startup_errors, "maybe_reply_initialize_error", lambda _line: None)
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main.run_mcp_server(project=tmp_path, agent="a", db_path=None, sandbox=True)
+    assert exit_info.value.code == 1
+    err = capfd.readouterr().err
+    assert "temporary sandbox database" in err
+    _assert_clean(err)
+
+
+@pytest.mark.parametrize("port", ["taken", 99999])
+def test_ui_reports_a_port_it_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], port: Any
+) -> None:
+    from allbrain.domains.memory.ui import dashboard_server
+
+    monkeypatch.setattr(dashboard_server.HTTPServer, "serve_forever", lambda _self: None)
+    with dashboard_server.HTTPServer(("127.0.0.1", 0), dashboard_server.DashboardHandler) as first:
+        number = first.server_address[1] if port == "taken" else port
+        with pytest.raises(SystemExit) as exit_info:
+            dashboard_server.start_dashboard(port=number, db_path=tmp_path / "ui.db")
+    assert exit_info.value.code == 1
+    assert f"cannot listen on 127.0.0.1:{number}" in capfd.readouterr().err
+
+
+def test_ui_on_a_busy_port_is_one_clean_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    from allbrain.domains.memory.ui import dashboard_server
+
+    def busy(*_args: Any) -> None:
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(dashboard_server, "HTTPServer", busy)
+    with pytest.raises(SystemExit) as exit_info:
+        dashboard_server.start_dashboard(port=8123, db_path=tmp_path / "ui.db")
+    assert exit_info.value.code == 1
+    captured = capfd.readouterr()
+    assert "127.0.0.1:8123 (Address already in use)" in captured.err
+    assert "Token" not in captured.out

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,6 +24,29 @@ _DEPTH_LIMIT_MASK = "[REDACTED_DEPTH_LIMIT]"
 _BACKTICK_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
 _MULTI_SLASH_RE = re.compile(r"/+")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+# Characters a reader does not see, and foreign letters that look like Latin ones.
+_INVISIBLE_CATEGORIES = {"Cf", "Mn", "Me"}  # format characters and marks drawn over a letter
+_INVISIBLE_LETTERS = "\u115f\u1160"
+_LOOKALIKES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u04bb\u0501\u051b\u051d\u0131\u0261"
+    "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0406\u0405\u0408"
+    "\u03b1\u03b9\u03bd\u03bf\u03c1\u03c5\u0391\u0392\u0395\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5",
+    "aeopcyxijshdqwigABEKMHOPCTXISJaivopuABEIKMNOPTY",
+)
+
+
+def visible_text(text: str) -> str:
+    """Return *text* the way a reader sees it: no hidden characters, plain Latin letters."""
+    if text.isascii():
+        return text
+    shown = (
+        char
+        for char in unicodedata.normalize("NFKD", text)
+        if char not in _INVISIBLE_LETTERS and unicodedata.category(char) not in _INVISIBLE_CATEGORIES
+    )
+    return "".join(shown).translate(_LOOKALIKES)
 
 
 def _get_max_input_guard_depth() -> int:
@@ -70,6 +94,14 @@ def sanitize_user_text(text: str) -> str:
     """
     if not isinstance(text, str):
         return text
+    cleaned = _mask_injection(text)
+    visible = visible_text(cleaned)
+    if any(pattern.search(visible) and not pattern.search(cleaned) for pattern in PROMPT_INJECTION_PATTERNS):
+        return _mask_injection(visible)  # a directive was hidden with invisible or look-alike letters
+    return cleaned
+
+
+def _mask_injection(text: str) -> str:
     if _has_directive_injection(text) or "`" not in text:
         return _apply_patterns(text, PROMPT_INJECTION_PATTERNS)
     parts: list[str] = []
@@ -118,19 +150,26 @@ def _sanitize_payload_fields_impl(payload: dict[str, Any], *, depth: int, max_de
     return _sanitize_guard_value(payload, depth=depth, max_depth=resolved_depth)
 
 
+_MAX_PATH_LENGTH = 4096
+
+
 def validate_relative_project_path(path: str) -> str:
     """Validate and normalize a project-relative path or glob lock pattern (fail-closed)."""
     from allbrain.models.schemas import UserInputError
 
     if not isinstance(path, str) or "\x00" in path:
         raise UserInputError("path must be a valid non-empty relative path without null bytes")
+    if len(path) > _MAX_PATH_LENGTH:
+        raise UserInputError(f"path must be at most {_MAX_PATH_LENGTH} characters")
     stripped = path.strip()
     if not stripped:
         raise UserInputError("path must be non-empty")
     cleaned = stripped.replace("\\", "/")
     cleaned = _MULTI_SLASH_RE.sub("/", cleaned)
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
+    if cleaned != ".":  # "src/./a.py" is "src/a.py"; a leading "/" stays and is refused below
+        cleaned = "/".join(segment for segment in cleaned.split("/") if segment != ".")
+    if os.name == "nt":  # "src./a.py" and "src/a.py " open "src/a.py"; two locks must not differ by that
+        cleaned = "/".join(segment.rstrip(" .") or segment for segment in cleaned.split("/"))
     if cleaned not in {"*", "."}:
         cleaned = cleaned.rstrip("/")
     if not cleaned:

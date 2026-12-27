@@ -13,7 +13,7 @@ class WorldHistory:
 
     def events(self, project_path: str | None = None, limit: int = 5000) -> list[EventRead]:
         project = project_path or self.context.project_path
-        return self.context.repository.list_events(project_path=project, limit=limit)
+        return self.context.repository.list_visible_events(project_path=project, limit=limit)
 
     def latest_state(self, project_path: str | None = None, limit: int = 5000) -> WorldState | None:
         state = WorldStateBuilder().build(self.events(project_path=project_path, limit=limit))

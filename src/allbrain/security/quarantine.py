@@ -19,7 +19,8 @@ import logging
 import re
 from typing import Any
 
-from allbrain.security._prompt_rules import PROMPT_INJECTION_PATTERNS
+from allbrain.security._prompt_rules import CODE_LITERAL_PATTERNS, PROMPT_INJECTION_PATTERNS
+from allbrain.security.input_guard import _BACKTICK_SPAN_RE, visible_text
 
 logger = logging.getLogger(__name__)
 
@@ -36,19 +37,40 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     Returns a list of matched pattern strings (empty if clean).
     Uses the shared PROMPT_INJECTION_PATTERNS from _prompt_rules.
     """
-    text = json.dumps(payload, default=str)
-    return [p.pattern for p in PROMPT_INJECTION_PATTERNS if p.search(text)]
+    # The JSON form shows directives written as keys; the raw strings show text that JSON escapes (newlines, quotes).
+    texts = [json.dumps(payload, default=str, ensure_ascii=False), *_raw_strings(payload)]
+    texts += [visible_text(text) for text in texts if not text.isascii()]
+    return [p.pattern for p in PROMPT_INJECTION_PATTERNS if any(p.search(text) for text in texts)]
+
+
+def _raw_strings(value: Any) -> list[str]:
+    """Return every string in a nested payload, dict keys included, without recursion."""
+    found: list[str] = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list | tuple | set):
+            pending.extend(item)
+    return found
 
 
 def classify_memory_payload(*, title: str, content: str, rationale: str | None, tool_name: str) -> bool:
-    """Classify a durable-memory write for prompt-injection quarantine."""
-    injection_matches = scan_prompt_injection(
-        {
-            "content": content,
-            "title": title,
-            "rationale": rationale,
-        }
-    )
+    """Classify a durable-memory write for prompt-injection quarantine.
+
+    Code quoted in backticks (`` `DROP TABLE x` ``) is a note about code, the
+    same rule as in ``sanitize_user_text``. A directive still counts inside
+    backticks.
+    """
+    fields = {"content": content, "title": title, "rationale": rationale}
+    injection_matches = scan_prompt_injection(fields)
+    code_patterns = {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}
+    if injection_matches and code_patterns.issuperset(injection_matches):
+        injection_matches = scan_prompt_injection([_BACKTICK_SPAN_RE.sub("``", text) for text in _raw_strings(fields)])
     if injection_matches:
         logger.warning(
             "security_event",
@@ -68,7 +90,8 @@ def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:
     Does NOT mutate the original payload dict.
     """
     result = dict(payload)
-    meta = dict(result.get(_META_KEY, {}))
+    meta = result.get(_META_KEY)
+    meta = dict(meta) if isinstance(meta, dict) else {}
     meta[_QUARANTINE_KEY] = True
     result[_META_KEY] = meta
     return result

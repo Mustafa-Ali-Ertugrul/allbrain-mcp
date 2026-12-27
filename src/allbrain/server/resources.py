@@ -8,7 +8,7 @@ from typing import Any
 
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
-from allbrain.server.tools._events import load_task_projection
+from allbrain.server.tools._events import load_task_projection, visible_session_events
 from allbrain.storage.database import open_session
 
 logger = logging.getLogger(__name__)
@@ -20,13 +20,16 @@ def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, default=str, sort_keys=True)
 
 
+_RESUME_EVENT_WINDOW = 5000
+
+
 def _project_resume(context: BrainContext) -> dict[str, Any]:
     project = context.repository.get_project_by_path(context.project_path)
     if project is None:
         return {**_ERROR_RESPONSE, "error": "Project not found"}
     events = context.repository.list_visible_events(
         project_path=context.project_path,
-        limit=5000,
+        limit=_RESUME_EVENT_WINDOW,
         exclude_unsafe_summaries=True,
     )
     latest_event_at = (
@@ -48,6 +51,8 @@ def _project_resume(context: BrainContext) -> dict[str, Any]:
         "project_id": project.id,
         "project_path": context.project_path,
         "event_count": len(events),
+        # True: only the newest events were read, so these counts are lower bounds.
+        "counts_truncated": len(events) >= _RESUME_EVENT_WINDOW,
         "session_count": len({e.session_id for e in events}),
         "agent_count": len({e.agent_id for e in events if e.agent_id}),
         "latest_event_at": latest_event_at,
@@ -64,6 +69,7 @@ def _tasks_graph(context: BrainContext) -> dict[str, Any]:
         context,
         project_id=project.id,
         batch_size=5000,
+        include_quarantined=False,
     )
     return {
         "ok": True,
@@ -106,15 +112,7 @@ def _session_summary(context: BrainContext, session_id: int) -> dict[str, Any]:
             return {**_ERROR_RESPONSE, "error": "Session not found"}
         agent_name = session.agent_name
         status = session.status
-    events = [
-        e
-        for e in context.repository.list_visible_events(
-            project_path=context.project_path,
-            limit=5000,
-            exclude_unsafe_summaries=True,
-        )
-        if e.session_id == session_id
-    ]
+    events = visible_session_events(context, session_id)
     summary_data: dict[str, Any] = {}
     summary_event = next(
         (e for e in events if e.type == "session_summary" and isinstance(e.payload, dict)),
@@ -231,32 +229,12 @@ _EVENT_GROUPS: dict[str, list[dict[str, Any]]] = {
             "description": "File added, modified, or deleted",
             "recommended_payload": ["file_path", "change_kind", "attribution"],
         },
-        {
-            "type": "path_locked",
-            "description": "Path lock acquired by an agent",
-            "recommended_payload": ["paths", "owner_agent", "ttl_seconds"],
-        },
-        {
-            "type": "agent_message",
-            "description": "Direct or broadcast agent-to-agent message",
-            "recommended_payload": ["from_agent", "to_agent", "channel", "body"],
-        },
-        {
-            "type": "approval_checkpoint",
-            "description": "Action awaiting human or coordinator review",
-            "recommended_payload": ["action", "summary", "requested_by"],
-        },
     ],
     "memory_and_knowledge": [
         {
-            "type": "memory_created",
-            "description": "Durable knowledge record stored via remember",
-            "recommended_payload": ["memory_id", "kind", "title", "content", "scope", "importance"],
-        },
-        {
             "type": "knowledge_relation_asserted",
             "description": "Edge asserted in the knowledge graph",
-            "recommended_payload": ["source", "target", "relation"],
+            "recommended_payload": ["subject", "predicate", "object", "valid_from"],
         },
     ],
 }

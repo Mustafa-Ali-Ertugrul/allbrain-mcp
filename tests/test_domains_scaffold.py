@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-ARCHITECTURE_DOC = Path("docs/architecture.md")
+ARCHITECTURE_DOC = Path("docs/ARCHITECTURE.md")
 SRC_ROOT = Path("src/allbrain")
 
 INFRA = {
@@ -48,9 +48,7 @@ def test_all_contexts_have_empty_all() -> None:
 
 
 def test_architecture_mapping_matches_filesystem() -> None:
-    """docs/architecture.md must reference only real src/allbrain/ packages."""
-    if not ARCHITECTURE_DOC.exists():
-        pytest.skip("docs/architecture.md not present")
+    """docs/ARCHITECTURE.md must reference only real src/allbrain/ packages."""
     content = ARCHITECTURE_DOC.read_text(encoding="utf-8")
     listed = set(re.findall(r"allbrain\.(\w+)", content))
     domain_modules = listed - INFRA
@@ -78,7 +76,7 @@ def test_architecture_mapping_matches_filesystem() -> None:
             missing.append(mod)
 
     assert not missing, (
-        f"docs/architecture.md references {len(missing)} module(s) not found in src/allbrain/: {missing}"
+        f"docs/ARCHITECTURE.md references {len(missing)} module(s) not found in src/allbrain/: {missing}"
     )
 
 

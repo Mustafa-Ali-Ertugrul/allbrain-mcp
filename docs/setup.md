@@ -2,7 +2,7 @@
 
 This guide connects AllBrain MCP to the major MCP-capable coding clients.
 
-All four clients start the same local stdio MCP server. By default, AllBrain stores shared state in:
+All clients start the same local stdio MCP server. By default, AllBrain stores shared state in:
 
 ```text
 ~/.allbrain/allbrain.db
@@ -228,6 +228,8 @@ Start OpenCode from the repository:
 cd allbrain-mcp
 opencode
 ```
+
+Newer OpenCode versions keep server entries under `mcp.servers`; the place shown above is still accepted.
 
 Open the MCP section and confirm that `allbrain` is enabled.
 

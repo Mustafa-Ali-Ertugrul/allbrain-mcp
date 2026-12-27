@@ -29,12 +29,27 @@ class ResolveConflictsInput(ConflictInput):
     persist: bool = False
 
 
+def _open_conflicts(context: BrainContext, conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Leave out conflicts an earlier resolve_conflicts(persist=True) gave a winner."""
+    settled = set()
+    for event in context.repository.list_visible_events(
+        project_path=context.project_path, types=[_CONFLICT_RESOLVED_EVENT_TYPE], limit=5000
+    ):
+        resolved = event.payload.get("resolved_conflicts")
+        for item in resolved if isinstance(resolved, list) else []:
+            conflict = item.get("conflict") if isinstance(item, dict) and item.get("winner_event_id") else None
+            evidence = conflict.get("evidence_event_ids") if isinstance(conflict, dict) else None
+            if isinstance(evidence, list):
+                settled.add(frozenset(map(str, evidence)))
+    return [conflict for conflict in conflicts if frozenset(conflict["evidence_event_ids"]) not in settled]
+
+
 @handle_tool_errors
 def detect_conflicts_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ConflictInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
-    conflicts = ConflictDetector().detect(events, threshold=data.threshold)
+    conflicts = _open_conflicts(context, ConflictDetector().detect(events, threshold=data.threshold))
     graph = capture_knowledge_graph(context, limit=data.limit)
     conflicts.extend(graph["conflicts"])
     audit_tool_call(
@@ -60,7 +75,7 @@ def resolve_conflicts_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ResolveConflictsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     events = context.repository.list_visible_events(project_path=context.project_path, limit=data.limit)
-    conflicts = ConflictDetector().detect(events, threshold=data.threshold)
+    conflicts = _open_conflicts(context, ConflictDetector().detect(events, threshold=data.threshold))
     agent_view = ParallelContextBuilder().build_agent_view(events)
     resolved = ConflictResolver().resolve(conflicts, events, agent_view)
     response: dict[str, Any] = {"resolved_conflicts": resolved, "count": len(resolved)}
@@ -130,7 +145,8 @@ def register_tools(mcp, context: BrainContext) -> None:
         Args:
             limit: Maximum number of events to scan (default 5000).
             threshold: Similarity threshold for conflict detection (default 0.7).
-            persist: Whether to append a CONFLICT_RESOLVED event (default False).
+            persist: Whether to append a CONFLICT_RESOLVED event (default False). Conflicts
+                it gives a winner are not reported again.
 
         Returns:
             List of resolved conflicts with the chosen resolution, confidence score,

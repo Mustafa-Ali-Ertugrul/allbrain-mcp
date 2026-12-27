@@ -64,12 +64,14 @@ model: [`entities.py`](../src/allbrain/models/entities.py) (`AgentMessageReceipt
 `config.attributes["connection"]` — see `migrations/env.py`), serializes
 concurrent starters with a `<db>.init-lock` file, takes an automatic
 `backup_sqlite` copy when a versioned DB is behind head, then runs
-`command.upgrade(config, "head")`. Server/`start` and most CLI commands
-(including `doctor` and `status`) call `init_db`.
+`command.upgrade(config, "head")`. Server/`start` and the CLI commands that
+write call `init_db`.
 
-> ⚠️ **Consequence:** `allbrain doctor`, `allbrain status`, and starting the
-> server are **not read-only preflight** — each of them migrates a
-> behind-head DB as a side effect. Use the read-only checks in §3 instead.
+> ⚠️ **Consequence:** starting the server migrates a behind-head DB as a side
+> effect. Since 1.2.0 `allbrain doctor` and `allbrain status` only inspect a
+> local SQLite DB: they report a behind-head DB and exit 1 without migrating
+> it. **In older versions they migrate it too**, so use the read-only checks
+> in §3 unless you are sure which version runs.
 
 ---
 
@@ -436,7 +438,7 @@ for this exact path and this exact window.
   (`if ($env:ALLBRAIN_DATABASE_URL) { throw "ALLBRAIN_DATABASE_URL is set — unset it or stop" }`),
   then run
   `uv run --project "<REPO_PATH>" allbrain doctor --db-path "<LIVE_DB_PATH>" --verify-integrity [--project "<project root>"]`
-  (doctor calls `init_db`, which is a no-op at head). Expect PASS on
+  (at head doctor does not migrate anything). Expect PASS on
   migrations/integrity. Record output. The hash-chain integrity audit is
   scoped to `--project` (defaults to the cwd project root): pass
   `--project "<project root>"` for a project that exists in `<LIVE_DB_PATH>`;

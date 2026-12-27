@@ -4,11 +4,13 @@ import contextlib
 import hashlib
 import os
 import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from git import InvalidGitRepositoryError, NoSuchPathError, Repo
+from git import Git, InvalidGitRepositoryError, NoSuchPathError, Repo
 from git.exc import GitCommandError
 
 from allbrain.config import canonicalize_project_path
@@ -57,6 +59,36 @@ def safe_git_env() -> dict[str, str]:
     return env
 
 
+def repo_command_overrides(repo_path: str | Path, env: dict[str, str]) -> dict[str, str]:
+    """Return env entries that switch off every filter and hook command the repository configures.
+
+    Git has no wildcard for ``filter.<name>.*``, so the names are read first;
+    ``git config`` only prints them and runs nothing. The values travel as
+    ``GIT_CONFIG_*`` because ``-c`` cuts a name that contains ``=``.
+    """
+    argv = ["git", "config", "--null", "--name-only", "--get-regexp", r"^(filter|hook)\."]
+    listed = subprocess.run(  # noqa: S603
+        argv, cwd=str(repo_path), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10
+    )
+    if listed.returncode not in (0, 1):  # 1 means nothing is configured
+        raise GitCommandError(argv, listed.returncode, listed.stderr)
+    settings: dict[str, str] = {}
+    for key in listed.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        section = key.rpartition(".")[0]
+        if section.startswith("filter."):
+            settings.update({f"{section}.{name}": "" for name in ("clean", "smudge", "process")})
+            settings[f"{section}.required"] = "false"
+        elif section.startswith("hook."):
+            settings[f"{section}.enabled"] = "false"
+    if settings and Git().version_info[:2] < (2, 31):
+        raise GitCommandError(argv, 1, "git 2.31 or newer is needed to switch off this repository's filter commands")
+    overrides = {"GIT_CONFIG_COUNT": str(len(settings))}
+    for index, (key, value) in enumerate(settings.items()):
+        overrides[f"GIT_CONFIG_KEY_{index}"] = key
+        overrides[f"GIT_CONFIG_VALUE_{index}"] = value
+    return overrides
+
+
 def _normalize_renamed_path(raw_path: str) -> str:
     """Collapse `git log --numstat` rename syntax to the new path.
 
@@ -86,6 +118,7 @@ class GitBrain:
     def __init__(self, project_path: str | Path):
         self.project_path = canonicalize_project_path(project_path)
         self.repo = self._open_repo()
+        self._command_overrides: dict[str, str] | None = None
 
     def close(self) -> None:
         """Release underlying GitPython repo handles cleanly."""
@@ -116,17 +149,22 @@ class GitBrain:
             return empty
 
         specs = self._pathspecs(paths)
-        files = self._changed_files(specs)
-        status = self._sanitized_status(specs)
-        diff = self._sanitized_diff(specs) if include_diff else ""
+        with contextlib.suppress(GitCommandError):
+            self._load_command_overrides()  # once, before the threads need it
+        with ThreadPoolExecutor(max_workers=5) as pool:  # every command starts a process; they do not depend on order
+            branch, head = pool.submit(self._sanitized_branch), pool.submit(self._short_head)
+            status_read, recent = pool.submit(self._sanitized_status, specs), pool.submit(self.get_recent_changes)
+            diff_read = pool.submit(self._sanitized_diff, specs) if include_diff else None
+            files = self._changed_files(specs)
+        status, diff = status_read.result(), diff_read.result() if diff_read else ""
         context: dict[str, Any] = {
             "is_repo": True,
-            "branch": self._sanitized_branch(),
-            "head": self._short_head(),
+            "branch": branch.result(),
+            "head": head.result(),
             "status": status,
             "files": files,
             "dirty_count": len(files),
-            "recent_changes": self.get_recent_changes(),
+            "recent_changes": recent.result(),
             "normalized": self._normalize(status=status, diff=diff, files=files),
         }
         if include_diff:
@@ -139,7 +177,7 @@ class GitBrain:
         return self.build_git_context(include_diff=include_diff, paths=paths)
 
     def get_diff(self, paths: list[str] | None = None) -> dict[str, Any]:
-        """Return the sanitized unstaged working-tree diff, capped at ``_MAX_DIFF_CHARS``."""
+        """Return the sanitized staged and unstaged diff, capped at ``_MAX_DIFF_CHARS``."""
         specs = self._pathspecs(paths)
         if self.repo is None:
             return {"is_repo": False, "diff": "", "diff_truncated": False, "files": []}
@@ -345,7 +383,9 @@ class GitBrain:
         for relative in self._changed_files():
             path = Path(self.project_path, relative)
             marker = "missing"
-            if path.is_file():
+            if path.is_symlink():  # like Git, look at the link itself: it may point at a private file elsewhere
+                marker = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+            elif path.is_file():
                 digest = hashlib.sha256()
                 try:
                     with path.open("rb") as handle:
@@ -409,7 +449,8 @@ class GitBrain:
     # Every git call inside this GitBrain MUST go through _safe_git() so these
     # overrides are applied. Without them, a malicious .git/config can set
     # core.fsmonitor, filter.*.clean, protocol.ext.allow, etc. to execute
-    # arbitrary commands on `git status` / `git diff` / `git log`.
+    # arbitrary commands on `git status` / `git diff` / `git log`. Filters and
+    # hooks with other names are switched off by repo_command_overrides().
     _GIT_CONFIG_OVERRIDES: list[str] = [
         "-c",
         "core.fsmonitor=false",
@@ -427,15 +468,28 @@ class GitBrain:
         "filter.lfs.clean=",
         "-c",
         "diff.external=",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "core.quotePath=false",  # else names like "şeker.py" come back as octal escapes
     ]
 
-    # Hard env overrides — strip global/system config and block interactive prompts.
+    # Hard env overrides — strip global/system config, block interactive prompts,
+    # never contact a remote for missing objects and never write the index.
     _ENV_HARD_OVERRIDES: dict[str, str] = {
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_ALLOW_PROTOCOL": "none",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
     }
+
+    # `git status` would run git inside each submodule under the submodule's own config.
+    _IGNORE_SUBMODULE_CHANGES = "--ignore-submodules=dirty"
 
     @contextlib.contextmanager
     def _git_env(self):
@@ -513,13 +567,19 @@ class GitBrain:
         if self.repo is None:
             raise GitCommandError(["git"], 128, "repo is not initialized")
         argv: list[str] = ["git", *self._GIT_CONFIG_OVERRIDES, *args]
-        result = self.repo.git.execute(
-            argv,
-            env=self._build_git_env(),
-        )
+        env = {**self._build_git_env(), **self._load_command_overrides()}
+        result = self.repo.git.execute(argv, env=env)
         if isinstance(result, bytes):
             return result.decode("utf-8", errors="replace")
         return str(result)
+
+    def _load_command_overrides(self) -> dict[str, str]:
+        if self._command_overrides is None:
+            try:
+                self._command_overrides = repo_command_overrides(self.project_path, self._build_git_env())
+            except (OSError, subprocess.TimeoutExpired) as exc:  # for example git is not installed
+                raise GitCommandError(["git", "config"], 127, str(exc)) from exc
+        return self._command_overrides
 
     # ---- low-level git operations (all sanitized) -------------------------
 
@@ -553,7 +613,9 @@ class GitBrain:
         if self.repo is None:
             return ""
         try:
-            raw = self._safe_git("status", "--short", *(["--", *specs] if specs else []))
+            raw = self._safe_git(
+                "status", "--short", self._IGNORE_SUBMODULE_CHANGES, *(["--", *specs] if specs else [])
+            )
             return sanitize_text(raw)
         except GitCommandError:
             return ""
@@ -562,8 +624,12 @@ class GitBrain:
         if self.repo is None:
             return ""
         tail = ["--", *specs] if specs else []
+        options = ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES)
         try:
-            raw = self._safe_git("diff", "--no-ext-diff", "--no-textconv", *tail)
+            try:
+                raw = self._safe_git(*options, "HEAD", *tail)  # staged and unstaged together
+            except GitCommandError:  # no commit yet
+                raw = self._safe_git(*options, *tail)
             truncated = len(raw) > self._MAX_DIFF_CHARS
             if truncated:
                 raw = raw[: self._MAX_DIFF_CHARS]
@@ -583,19 +649,24 @@ class GitBrain:
         # in a fresh 0-commit repo) does not prevent `git ls-files --others`
         # from returning untracked files.
         commands: tuple[tuple[str, ...], ...] = (
-            ("diff", "--no-ext-diff", "--no-textconv", "--name-only", *tail),
-            ("diff", "--no-ext-diff", "--no-textconv", "--name-only", "HEAD", *tail),
+            ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", *tail),
+            ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", "HEAD", *tail),
             ("ls-files", "--others", "--exclude-standard", *tail),
         )
-        for cmd in commands:
+
+        def read(cmd: tuple[str, ...]) -> list[str]:
             try:
-                for line in self._safe_git(*cmd).splitlines():
-                    p = line.strip()
-                    if p:
-                        files.add(p.replace("\\", "/"))
+                return self._safe_git(*cmd).splitlines()
             except GitCommandError:
-                continue
-        return sorted(file for file in files if file)
+                return []
+
+        with contextlib.suppress(GitCommandError):
+            self._load_command_overrides()  # once, before the threads need it
+        with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+            for lines in pool.map(read, commands):
+                files.update(line.strip().replace("\\", "/") for line in lines)
+        files.discard("")
+        return sorted(files)
 
     # ---- context normalisation (no git calls) -----------------------------
 

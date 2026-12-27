@@ -1,7 +1,7 @@
 """Functional verification test runner for allbrain-mcp v1.0.
 
 Verifies:
-1. MCP Tool Completeness (all 51 registered tools)
+1. MCP Tool Completeness (all registered tools)
 2. Decision Pipeline E2E (Preparation -> Reasoning -> Feedback -> Learning)
 3. Conflict Resolution (ConflictDetector + ConflictResolver multi-agent flow)
 4. Event Sourcing (Append -> Replay -> Snapshot -> Restore)
@@ -28,7 +28,7 @@ from tests._helpers import make_context  # noqa: E402
 
 
 def test_mcp_tool_completeness() -> dict[str, Any]:
-    """Verify all 51 MCP tools are registered and match the documented tool inventory."""
+    """Verify all MCP tools are registered and match the documented tool inventory."""
     with tempfile.TemporaryDirectory() as tmpdir:
         context = make_context(Path(tmpdir))
         mcp = FastMCP("QA-Test")
@@ -42,8 +42,8 @@ def test_mcp_tool_completeness() -> dict[str, Any]:
         context.repository.close()
         return {
             "total_count": len(tool_names),
-            "expected_count": 51,
-            "passed": len(tool_names) == 51,
+            "expected_count": 74,
+            "passed": len(tool_names) == 74,
             "tools": tool_names,
         }
 
@@ -269,7 +269,7 @@ def main() -> int:
     print("[1/5] Verifying MCP Tool Completeness...")
     t1 = test_mcp_tool_completeness()
     status_1 = "PASS" if t1["passed"] else "FAIL"
-    print(f"  -> Count: {t1['total_count']}/51 tools registered [{status_1}]")
+    print(f"  -> Count: {t1['total_count']}/74 tools registered [{status_1}]")
 
     # 2. Decision Pipeline
     print("[2/5] Verifying Decision Pipeline E2E...")

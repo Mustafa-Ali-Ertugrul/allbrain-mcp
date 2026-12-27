@@ -50,6 +50,13 @@ class ReasoningStep:
         state.world_simulation = payload["simulation"]
         if payload.get("blocked"):
             state.transition(RuntimeStatus.BLOCKED, "world_simulation_high_risk")
+            if any(getattr(event, "type", None) == EventType.TASK_CREATED.value for event in state.emitted):
+                # The task was announced before the simulation; nobody will run it now, so do not leave it open.
+                state.publish(
+                    EventType.TASK_FAILED.value,
+                    {"task_id": state.decomposition["task_id"], "reason": "world_simulation_high_risk"},
+                    caused_by=state.last_event_id,
+                )
             state.publish(
                 EventType.PIPELINE_RUN_COMPLETED.value,
                 {
@@ -82,7 +89,11 @@ class ReasoningStep:
             state.track_events(events)
         if options.enable_scenarios:
             state.scenarios, state.last_event_id, events = services.simulation.scenario_step(
-                state.bus, action, state.last_event_id, options.scenarios_limit
+                state.bus,
+                action,
+                state.last_event_id,
+                options.scenarios_limit,
+                options.scenario_recommendation_threshold,
             )
             state.track_events(events)
         if options.enable_foresight:

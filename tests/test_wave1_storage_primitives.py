@@ -157,10 +157,14 @@ def test_git_worktree_resolves_to_main_repo_while_subdirs_and_submodules_stay_is
         encoding="utf-8",
     )
 
+    (main_repo / ".git" / "worktrees" / "feat-auth" / "gitdir").write_text(str(wt_abs / ".git"), encoding="utf-8")
+
     # Relative gitdir worktree
     wt_rel = tmp_path / "wt_rel"
     wt_rel.mkdir()
-    (wt_rel / ".git").write_text("gitdir: ../main_repo/.git/worktrees/feat-auth\n", encoding="utf-8")
+    (wt_rel / ".git").write_text("gitdir: ../main_repo/.git/worktrees/rel\n", encoding="utf-8")
+    (main_repo / ".git" / "worktrees" / "rel").mkdir()
+    (main_repo / ".git" / "worktrees" / "rel" / "gitdir").write_text("../../../../wt_rel/.git\n", encoding="utf-8")
 
     # Submodule (.git/modules/...) must NOT collapse into parent
     submod = tmp_path / "submod"
@@ -206,6 +210,8 @@ def test_git_worktree_falls_back_when_main_repo_outside_allowed_roots(
     wt = allowed / "wt"
     wt.mkdir(parents=True)
     (wt / ".git").write_text(f"gitdir: {(outside / '.git' / 'worktrees' / 'wt').as_posix()}\n", encoding="utf-8")
+
+    (outside / ".git" / "worktrees" / "wt" / "gitdir").write_text(str(wt / ".git"), encoding="utf-8")
 
     monkeypatch.setattr(config_module, "_ALLOWED_PROJECT_ROOTS", [allowed.resolve()])
     canonical_wt = config_module.canonicalize_project_path(wt)

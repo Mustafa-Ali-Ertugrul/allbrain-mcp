@@ -27,6 +27,7 @@ from allbrain.events.integrity import attach_integrity_hash, extract_integrity_h
 from allbrain.storage import create_engine_for_path, init_db
 from allbrain.storage.database import _alembic_config
 from allbrain.storage.merge_preflight import UnsafeMergeError, run_merge_preflight
+from tests._helpers import service_url
 
 _HEAD = "0014_merge_preflight_guard"
 
@@ -460,14 +461,11 @@ def test_alembic_chain_has_single_0014_head(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def _postgres_test_databases() -> tuple[Any, str, str] | None:
-    """Create two throwaway PostgreSQL databases; (admin_engine_factory, url_a, url_b) or None to skip."""
+def _postgres_test_databases() -> tuple[str, str]:
+    """Create two throwaway PostgreSQL databases and return their URLs."""
     from sqlalchemy.engine import make_url
 
-    base_url = os.environ.get("ALLBRAIN_TEST_POSTGRES_URL")
-    if not base_url:
-        return None
-    parsed = make_url(base_url)
+    parsed = make_url(service_url("ALLBRAIN_TEST_POSTGRES_URL"))
     admin_url = parsed.set(database="postgres")
     names = ("allbrain_preflight_pg_unsafe", "allbrain_preflight_pg_clean")
     urls: list[str] = []
@@ -498,10 +496,7 @@ def test_postgres_preflight_gates_init_db_before_merge_crossing() -> None:
     from allbrain.storage import create_engine_for_url
     from allbrain.storage.database import UnknownDatabaseRevisionError
 
-    databases = _postgres_test_databases()
-    if databases is None:
-        pytest.skip("ALLBRAIN_TEST_POSTGRES_URL is not configured")
-    unsafe_url, clean_url = databases
+    unsafe_url, clean_url = _postgres_test_databases()
 
     unsafe = create_engine_for_url(unsafe_url)
     try:
@@ -548,3 +543,28 @@ def test_postgres_preflight_gates_init_db_before_merge_crossing() -> None:
             init_db(clean)
     finally:
         clean.dispose()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["redis://localhost:6379/0", "amqp://a:b@127.0.0.1/", "postgresql+psycopg://a:b@[::1]:5432/db"],
+)
+def test_a_local_test_server_is_accepted(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("ALLBRAIN_TEST_REDIS_URL", url)
+    assert service_url("ALLBRAIN_TEST_REDIS_URL") == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "redis://a:hunter2@db.invalid:6379/0",
+        "redis:///0",
+        "postgresql://a:hunter2@localhost/db?host=db.invalid",
+        "postgresql://localhost#a:hunter2@db.invalid/db",
+    ],
+)
+def test_a_remote_test_server_is_refused(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("ALLBRAIN_TEST_REDIS_URL", url)
+    with pytest.raises(pytest.fail.Exception) as refused:
+        service_url("ALLBRAIN_TEST_REDIS_URL")
+    assert "hunter2" not in str(refused.value)

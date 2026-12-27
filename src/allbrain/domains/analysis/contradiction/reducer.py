@@ -41,13 +41,16 @@ class ContradictionReducer:
         context_key = payload.get("context_key", "default")
         if not isinstance(context_key, str) or not context_key:
             context_key = "default"
-        self._contexts[context_key] = {
+        bucket = {
             "context_key": context_key,
             "contradictions": list(payload.get("contradictions", [])),
             "severity_summary": dict(payload.get("severity_summary", {})),
-            "evidence_event_ids": list(payload.get("evidence_event_ids", [])),
+            "evidence_event_ids": sorted(map(str, payload.get("evidence_event_ids", []))),
             "template_version": int(payload.get("template_version", 1)),
         }
+        # A payload that is no contradiction fails here, on its own event, not in every later snapshot.
+        ContradictionState(analysis_id="", **bucket)
+        self._contexts[context_key] = bucket
 
     def snapshot(self, *, context_key: str = "default") -> ContradictionState:
         bucket = self._contexts.get(context_key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -107,7 +108,7 @@ def _snapshot_lease(context: BrainContext) -> Iterator[bool]:
     if dialect.startswith("postgres"):
         yield from _pg_snapshot_lease(engine, context.project_path)
         return
-    digest = sha256(str(Path(context.project_path).resolve()).encode("utf-8")).hexdigest()[:20]
+    digest = sha256(_lease_name(context.project_path)).hexdigest()[:20]
     lease_path = Path(tempfile.gettempdir()) / f"allbrain-snapshot-{digest}.lock"
     acquired = _try_create_lease(lease_path)
     try:
@@ -117,9 +118,13 @@ def _snapshot_lease(context: BrainContext) -> Iterator[bool]:
             logger.warning("Snapshot lease cleanup failed: %s", lease_path.name)
 
 
+def _lease_name(project_path: str | Path) -> bytes:
+    return os.path.normcase(Path(project_path).resolve()).encode("utf-8")  # C:\Foo and c:\foo are one project
+
+
 def _advisory_lock_key(project_path: str | Path) -> int:
     """Stable signed 63-bit key for pg_try_advisory_lock (bigint)."""
-    digest = sha256(str(Path(project_path).resolve()).encode("utf-8")).digest()
+    digest = sha256(_lease_name(project_path)).digest()
     return int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF
 
 

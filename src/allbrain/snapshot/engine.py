@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from allbrain.security.quarantine import compute_promoted_set, filter_quarantined
+
 
 class Snapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -24,7 +26,9 @@ class SnapshotEngine:
 
     def build_snapshot(self, *, project_id: int, events):
         events_list = list(events)
-        state, metadata = self.builder.build(events_list)
+        # Snapshots feed every later read, so quarantined text must never get into one.
+        promoted_ids = compute_promoted_set(filter_quarantined(events_list))
+        state, metadata = self.builder.build(filter_quarantined(events_list, promoted_ids))
         event_cursor = events_list[-1].id if events_list else None
         return self.snapshot_repo.save(
             project_id=project_id,

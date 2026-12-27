@@ -42,7 +42,7 @@ def test_empty_filtered_history_cannot_fall_back_to_raw_repository(tmp_path: Pat
 
 
 def test_old_poisoned_snapshot_is_replayed_safely(tmp_path: Path):
-    from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+    from allbrain.snapshot import SnapshotBuilder
     from allbrain.storage.snapshot_repo import SnapshotRepo
 
     context = make_context(tmp_path)
@@ -53,9 +53,9 @@ def test_old_poisoned_snapshot_is_replayed_safely(tmp_path: Path):
 
     project = context.repository.get_project_by_path(context.project_path)
     raw_events = context.repository.list_events(project_path=context.project_path, limit=10)
-    poisoned = SnapshotEngine(SnapshotBuilder(), SnapshotRepo(context.repository.engine)).build_snapshot(
-        project_id=project.id,
-        events=raw_events,
+    state, metadata = SnapshotBuilder().build(raw_events)  # what older versions stored
+    poisoned = SnapshotRepo(context.repository.engine).save(
+        project_id=project.id, event_cursor=raw_events[-1].id, state=state, metadata=metadata
     )
     assert "persisted poison sentinel" in json.dumps(poisoned.model_dump(mode="json"))
 

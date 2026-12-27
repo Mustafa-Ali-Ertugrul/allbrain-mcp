@@ -11,6 +11,7 @@ from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
@@ -415,21 +416,23 @@ def run_mcp_server(
             )
         from allbrain.cli.sandbox import cleanup_sandbox, create_sandbox_engine
 
-        engine, repository, sandbox_db = create_sandbox_engine(project_path)
+        with clean_startup_errors(db_path=None, database_url=None, emit_mcp_error=True, sandbox=True):
+            engine, repository, sandbox_db = create_sandbox_engine(project_path)
         try:
-            context = BrainContext(
-                repository=repository,
-                project_path=project_path,
-                active_session=None,
-                agent_name=agent,
-                central_audit_enabled=True,
-            )
-            reconciled = reconcile_stale_sessions(context)
-            if reconciled:
-                console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-            console.log(f"AllBrain MCP started (sandbox) for {project_path}")
-            server = create_mcp_server(context, tool_profile=tool_profile)
-            patch_stdio_newlines_for_windows()
+            with clean_startup_errors(db_path=None, database_url=None, emit_mcp_error=True, sandbox=True):
+                context = BrainContext(
+                    repository=repository,
+                    project_path=project_path,
+                    active_session=None,
+                    agent_name=agent,
+                    central_audit_enabled=True,
+                )
+                reconciled = reconcile_stale_sessions(context)
+                if reconciled:
+                    console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
+                console.log(f"AllBrain MCP started (sandbox) for {project_path}")
+                server = create_mcp_server(context, tool_profile=tool_profile)
+                patch_stdio_newlines_for_windows()
             server.run(transport="stdio", show_banner=False)
         finally:
             cleanup_sandbox(engine, repository, sandbox_db)
@@ -498,7 +501,7 @@ def rebuild_snapshots(
     try:
         project_row = repository.get_project_by_path(project_path)
         if project_row is None or project_row.id is None:
-            console.print(f"No project found for {project_path}")
+            console.print(f"No project found for {escape(str(project_path))}")
             raise typer.Exit(code=1)
         snapshot_repo = SnapshotRepo(engine)
         deleted = snapshot_repo.delete_for_project(project_row.id)
@@ -654,7 +657,7 @@ def status(
                 }
             )
             return
-        console.print(f"Project:  {project_path}")
+        console.print(f"Project:  {escape(str(project_path))}")
         console.print(f"Database: {check.target}")
         console.print("Exists:   False")
         return
@@ -687,7 +690,7 @@ def status(
         )
         return
 
-    console.print(f"Project:  {project_path}")
+    console.print(f"Project:  {escape(str(project_path))}")
     console.print(f"Database: {db_label}")
     console.print("Exists:   True")
     _print_status_summary(
@@ -700,8 +703,6 @@ def status(
 
 
 @app.command()
-@app.command()
-@app.command()
 def events(
     project: Annotated[Path, typer.Option("--project", "-p", help="Project root.")] = Path("."),
     db_path: Annotated[Path | None, typer.Option("--db-path", help="SQLite DB path.")] = None,
@@ -710,15 +711,13 @@ def events(
     agent: Annotated[str | None, typer.Option("--agent", "-a", help="Filter by agent id.")] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
 ) -> None:
-    """List recent events from project memory (latest first)."""
+    """List the most recent events from project memory, the newest last."""
+    effective_url = _effective_database_url(None)
     resolved_db = _resolve_db(db_path)
     project_path = canonicalize_project_path(find_project_root(project))
 
-    _require_ready_database(resolved_db, None)
-
-    from allbrain.storage import BrainRepository, create_engine_for_path
-
-    engine = create_engine_for_path(resolved_db)
+    check = _require_ready_database(resolved_db, effective_url)
+    engine = _open_checked_engine(check, resolved_db, effective_url)
     repository = BrainRepository(engine)
     try:
         with diagnostics.safe_read(console):
@@ -780,6 +779,9 @@ def backup(
         console.print(f"[red]Database not found: {resolved_db}[/red]")
         raise typer.Exit(code=1)
 
+    if output and output.exists() and output.samefile(resolved_db):
+        console.print("[red]--output is the live database; choose another file.[/red]")
+        raise typer.Exit(code=1)
     dest = backup_sqlite(resolved_db)
     if output:
         import shutil
@@ -796,7 +798,9 @@ def _doctor_clients(*, project: Path, json_output: bool, db_path: Path | None = 
     if json_output:
         console.print_json(data=report)
         return
-    console.print(format_clients_report(report))
+    # Names and paths come from config files of the repository: no markup and no terminal control characters.
+    text = "".join(char if char.isprintable() or char == "\n" else "?" for char in format_clients_report(report))
+    console.print(text, markup=False, highlight=False, soft_wrap=True)
 
 
 def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True, console: Console = console) -> bool:
@@ -1075,7 +1079,7 @@ def restart(
         from allbrain.install import CLIENTS, install_client, package_repo_root
 
         repo = package_repo_root()
-        console.print(f"Refreshing client configs under {project_path}")
+        console.print(f"Refreshing client configs under {escape(str(project_path))}")
         for name in CLIENTS:
             console.print(f"[{name}]")
             install_client(
@@ -1149,17 +1153,17 @@ def _select_uninstall_clients(clients: list[str] | None, all_clients: bool, flag
 
 def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
     db = _resolve_db(db_path)
-    paths = [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+    paths = [db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm", ".startup.log", ".init-lock"))]
     try:
         for path in paths:
             if not path.exists():
                 continue
             label = "database" if path == db else "database sidecar"
             if dry_run:
-                console.print(f"  Would delete {label}: {path}")
+                console.print(f"  Would delete {label}: {escape(str(path))}")
             else:
                 path.unlink()
-                console.print(f"  Deleted {label}: {path}")
+                console.print(f"  Deleted {label}: {escape(str(path))}")
         data_dir = db.parent
         if data_dir.exists() and not list(data_dir.iterdir()):
             if dry_run:
@@ -1177,7 +1181,7 @@ def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
 
 def _find_legacy_subfolder_configs(selected: list[str], raw_project: Path) -> list[tuple[str, Path]]:
     """Return ``(client, path)`` for selected project-local AllBrain configs under *raw_project*."""
-    from allbrain.install import _PROJECT_LOCAL_CLIENTS, load_json
+    from allbrain.install import _PROJECT_LOCAL_CLIENTS, load_json, server_tables
     from allbrain.ops.clients import _parse_codex_toml, client_config_locations
 
     found: list[tuple[str, Path]] = []
@@ -1194,8 +1198,7 @@ def _find_legacy_subfolder_configs(selected: list[str], raw_project: Path) -> li
             if name == "codex" or path.suffix == ".toml":
                 configured = _parse_codex_toml(path) is not None
             else:
-                servers = load_json(path).get(container)
-                configured = isinstance(servers, dict) and "allbrain" in servers
+                configured = any("allbrain" in table for table in server_tables(load_json(path), container))
         except (OSError, UnicodeError, ValueError, SystemExit):
             configured = False
         if configured:
@@ -1208,11 +1211,13 @@ def _warn_legacy_subfolder_configs(selected: list[str], raw_project: Path, proje
     if not found:
         return
     console.print(
-        f"[yellow]Note: uninstall targeted the git root ({project_root}) and left "
-        "existing subfolder config(s) untouched:[/yellow]"
+        f"Note: uninstall targeted the git root ({project_root}) and left existing subfolder config(s) untouched:",
+        style="yellow",
+        markup=False,
+        soft_wrap=True,
     )
     for name, path in found:
-        console.print(f"  - {name}: {path}")
+        console.print(f"  - {name}: {path}", markup=False, soft_wrap=True)
     console.print(
         "[yellow]Remove the 'allbrain' entry from those file(s) manually if they are from "
         "an earlier subfolder install.[/yellow]"
@@ -1282,9 +1287,6 @@ def uninstall(
     if not dry_run:
         console.print("Done. Restart affected clients to complete removal.")
 
-    if not dry_run:
-        console.print("Done. Restart affected clients to complete removal.")
-
 
 @app.command("export")
 def export_cmd(
@@ -1300,6 +1302,7 @@ def export_cmd(
     ] = False,
 ) -> None:
     """Export a project's sessions, events, and optional memories to JSONL."""
+    from allbrain.models.schemas import UserInputError
     from allbrain.storage.history_repair import export_project_jsonl
 
     project_path = canonicalize_project_path(find_project_root(project))
@@ -1308,6 +1311,9 @@ def export_cmd(
     try:
         with diagnostics.safe_read(console, sqlite=check.target is not None):
             result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
+    except UserInputError as exc:
+        console.print(f"[red]{escape(str(exc))}. Run export in the project folder or pass --project.[/red]")
+        raise typer.Exit(code=1) from exc
     finally:
         engine.dispose()
     console.print_json(data=result)
@@ -1325,14 +1331,19 @@ def import_cmd(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Validate and report without writing")] = False,
 ) -> None:
     """Import sessions, events, and memories from a JSONL export into a project."""
+    from allbrain.models.schemas import UserInputError
     from allbrain.storage.history_repair import backup_sqlite, import_project_jsonl
     from allbrain.storage.jsonl_controls import load_validated_jsonl_records
 
     if not input_path.exists():
-        console.print(f"[red]Input file not found: {input_path}[/red]")
+        console.print(f"[red]Input file not found: {escape(str(input_path))}[/red]")
         raise typer.Exit(code=1)
 
-    records = load_validated_jsonl_records(input_path)
+    try:
+        records = load_validated_jsonl_records(input_path)
+    except UserInputError as exc:
+        console.print(f"[red]Cannot import {escape(str(input_path))}: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
 
     if dry_run:
         counts = {"sessions": 0, "events": 0, "memories": 0, "ignored_records": 0}
@@ -1848,23 +1859,26 @@ def _scope_stop_reason(scan: _TurnScan) -> str | None:
     )
 
 
-def _open_task_lines(context: BrainContext) -> tuple[list[str], int]:
+def _open_task_lines(context: BrainContext) -> tuple[list[str], int, list[str]]:
+    """Return the newest open-task lines, the number of such tasks, and open task IDs without a usable goal."""
     from allbrain.server.tools.snapshots import resume_project_impl
 
     data = resume_project_impl(context, detail="full").data
     if not isinstance(data, dict):
-        return [], 0
-    merged = data.get("merged_state")
-    refs = merged.get("open_task_refs") if isinstance(merged, dict) else None
-    if isinstance(refs, dict) and refs:
-        items = [(key[3:] if key.startswith("id:") else key, str(label)) for key, label in refs.items()]
+        return [], 0, []
+    without_goal: list[str] = []
+    if "open_task_items" in data:
+        without_goal = data["invalid_open_task_ids"]
+        items = [
+            (item["task_id"], item["goal"]) for item in data["open_task_items"] if item["task_id"] not in without_goal
+        ]
     else:
         items = [("", str(label)) for label in data.get("open_tasks") or []]
     lines = []
-    for task_id, label in items[:_CLAUDE_TASK_CAP]:
+    for task_id, label in items[-_CLAUDE_TASK_CAP:]:  # most recently active tasks come last
         text = f"- {task_id} | {label}" if task_id else f"- {label}"
-        lines.append(text[:_CLAUDE_LINE_CAP])
-    return lines, len(items)
+        lines.append(" ".join(text.split())[:_CLAUDE_LINE_CAP])  # a line break in a goal could forge a rule below
+    return lines, len(items), without_goal
 
 
 def _touch_claude_hook_session(
@@ -1912,18 +1926,20 @@ def _claude_session_start(
     _reconcile_project_sessions(repo, project_path, agent)
     context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
     try:
-        lines, total = _open_task_lines(context)
+        lines, total, without_goal = _open_task_lines(context)
     except Exception:  # a memory read problem must not break the session
-        lines, total = [], -1
+        lines, total, without_goal = [], -1, []
     if total < 0:
         status = "AllBrain: could not read open tasks for this project."
-    elif total == 0:
+    elif total == 0 and not without_goal:
         status = "AllBrain: no open tasks for this project."
     else:
-        status = f"AllBrain: {total} open task(s) for {Path(str(project_path)).name}:"
-        status += "\n" + "\n".join(lines)
+        status = "\n".join([f"AllBrain: {total} open task(s) for {Path(str(project_path)).name}:", *lines])
         if total > len(lines):
             status += f"\n(+{total - len(lines)} more; call resume_project for the full list)"
+    if without_goal:
+        names = ", ".join(" ".join(task_id.split()) for task_id in without_goal[-_CLAUDE_TASK_CAP:])
+        status += f"\n{len(without_goal)} open task(s) without a usable goal: {names}"[:_CLAUDE_LINE_CAP]
     context = f"{status}\n{_CLAUDE_RULES}"
     if total >= 2:
         context += f"\n{_CLAUDE_MULTI_TASK_RULE}"

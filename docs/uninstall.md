@@ -18,7 +18,7 @@ Open `.mcp.json` (project-local or global at `~/.mcp.json`) and delete the `allb
 
 ### OpenCode
 
-Open `opencode.json` (project-local `opencode.json` or global at `~/.config/opencode/opencode.json`) and remove the `allbrain` block from `mcp`.
+Open `opencode.json` (project-local `opencode.json` or global at `~/.config/opencode/opencode.json`) and remove the `allbrain` block from `mcp.servers` (older files: directly from `mcp`).
 
 ### Antigravity
 
@@ -66,10 +66,10 @@ Remove-Item -Recurse -Force allbrain-mcp
 
 ## Remove the database (optional)
 
-The shared database is kept after deleting the repository so that data survives reinstallation. Export first if you want to keep the data:
+The shared database is kept after deleting the repository so that data survives reinstallation. Back it up first if you want to keep the data. The backup holds every project; `allbrain export` writes only the current one:
 
 ```shell
-allbrain export --output allbrain-export.jsonl --db-path ~/.allbrain/allbrain.db
+allbrain backup --output allbrain-backup.db --db-path ~/.allbrain/allbrain.db
 ```
 
 ### Using `allbrain uninstall --delete-data`
@@ -78,7 +78,7 @@ allbrain export --output allbrain-export.jsonl --db-path ~/.allbrain/allbrain.db
 allbrain uninstall --delete-data
 ```
 
-With `--delete-data`, `allbrain uninstall` prints the resolved database path and asks `Delete this database?` before any client configuration is modified. `--yes` skips the prompt. Declining exits with code 0 and changes nothing; a closed stdin at the prompt exits with code 1 and also changes nothing. `--dry-run` reports only and does not prompt. The database's `-wal` and `-shm` sidecar files are deleted as well. If deletion fails with an `OSError`, close running AllBrain processes (`allbrain processes --kill`) and retry.
+With `--delete-data`, `allbrain uninstall` prints the resolved database path and asks `Delete this database?` before any client configuration is modified. `--yes` skips the prompt. Declining exits with code 0 and changes nothing; a closed stdin at the prompt exits with code 1 and also changes nothing. `--dry-run` reports only and does not prompt. The database's `-wal` and `-shm` sidecar files and its `.startup.log` are deleted as well. If deletion fails with an `OSError`, close running AllBrain processes (`allbrain processes --kill`) and retry.
 
 **Script authors:** without `--yes`, a non-interactive `allbrain uninstall --delete-data` invocation will abort with exit code 1 and change nothing.
 

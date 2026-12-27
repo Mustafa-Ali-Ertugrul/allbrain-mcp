@@ -74,7 +74,7 @@ class SimulationOrchestrator:
         resolved = project_path or getattr(context, "project_path", None)
         if resolved:
             try:
-                events = context.repository.list_events(project_path=resolved, limit=limit)
+                events = context.repository.list_visible_events(project_path=resolved, limit=limit)
                 self.world.learn(events)
             except Exception as exc:
                 logger.debug("Failed to load events for world simulation learn: %s", exc, exc_info=True)
@@ -134,8 +134,9 @@ class SimulationOrchestrator:
             payload=current_state.model_dump(mode="json"),
             caused_by=caused_by,
         )
-        generated_payload: dict[str, Any] = {"action": action, "alternatives": []}
-        unknown = not self.counterfactual.generator.generate(action)
+        alternatives = self.counterfactual.generator.generate(action)[:counterfactual_limit]
+        generated_payload: dict[str, Any] = {"action": action, "alternatives": alternatives}
+        unknown = not alternatives
         if unknown:
             generated_payload["reason"] = "unknown_action"
         generated_event = bus.publish(
@@ -143,7 +144,6 @@ class SimulationOrchestrator:
             payload=generated_payload,
             caused_by=observed_event.id,
         )
-        alternatives = self.counterfactual.generator.generate(action)[:counterfactual_limit]
         results_payloads: list[dict[str, Any]] = []
         evaluated_events: list[EventRead] = []
         for alternative in alternatives:
@@ -278,6 +278,7 @@ class SimulationOrchestrator:
         action: str,
         caused_by: str,
         scenarios_limit: int,
+        recommendation_threshold: float = 0.5,
     ) -> tuple[dict[str, Any], str, list[EventRead]]:
         """Run scenario generation step.
 
@@ -286,6 +287,7 @@ class SimulationOrchestrator:
             action: Action to analyze
             caused_by: Causal event ID
             scenarios_limit: Max scenarios to generate
+            recommendation_threshold: Success probability the best case needs to be recommended
 
         Returns:
             Tuple of (scenario payload, last event ID, emitted events)
@@ -330,18 +332,23 @@ class SimulationOrchestrator:
             f"vs expected={analysis.expected_case.prediction.success_probability:.2f}, "
             f"spread={analysis.prediction_spread:.2f}"
         )
-        recommendation_event = bus.publish(
-            type=EventType.SCENARIO_RECOMMENDED.value,
-            payload={
-                "analysis_id": analysis_payload["analysis_id"],
-                "best_case": analysis.best_case.model_dump(mode="json"),
-                "expected_case": analysis.expected_case.model_dump(mode="json"),
-                "rationale": rationale,
-                "template_version": SCENARIO_TEMPLATE_VERSION,
-            },
-            caused_by=evaluated_events[-1].id,
-            impact_score=analysis.prediction_spread,
-        )
+        emitted_events: list[EventRead] = [observed_event, generated_event, *evaluated_events]
+        recommended = analysis.best_case.prediction.success_probability >= recommendation_threshold
+        if recommended:
+            emitted_events.append(
+                bus.publish(
+                    type=EventType.SCENARIO_RECOMMENDED.value,
+                    payload={
+                        "analysis_id": analysis_payload["analysis_id"],
+                        "best_case": analysis.best_case.model_dump(mode="json"),
+                        "expected_case": analysis.expected_case.model_dump(mode="json"),
+                        "rationale": rationale,
+                        "template_version": SCENARIO_TEMPLATE_VERSION,
+                    },
+                    caused_by=evaluated_events[-1].id,
+                    impact_score=analysis.prediction_spread,
+                )
+            )
         summary = {
             "action": action,
             "analysis_id": analysis_payload["analysis_id"],
@@ -355,7 +362,6 @@ class SimulationOrchestrator:
             "confidence_total": analysis.confidence_total,
             "template_version": analysis.template_version,
             "rationale": rationale,
+            "recommendation_emitted": recommended,
         }
-        last_event_id = recommendation_event.id
-        emitted_events: list[EventRead] = [observed_event, generated_event, *evaluated_events, recommendation_event]
-        return summary, last_event_id, emitted_events
+        return summary, emitted_events[-1].id, emitted_events

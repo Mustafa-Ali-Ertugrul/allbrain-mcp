@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from math import isfinite, sqrt
 
 from allbrain.domains.memory.memory.dense import TextEncoder
-from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
+from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, MemoryItem, SemanticMemory
 
 _SIMILAR_WORKFLOW_KINDS: frozenset[str] = frozenset(
     {
@@ -36,6 +36,13 @@ _KIND_PRIORITY: dict[str, int] = {
     "goal": 1,
     "session": 0,
 }
+
+
+def _experience_priority(item: MemoryItem) -> tuple[int, bool]:
+    """Rank by kind; within workflows a finished one has an outcome, an open one only a progress note."""
+    kind = item.tags.get("kind", "")
+    finished = kind != "workflow" or item.tags.get("status") in FINISHED_STATUSES
+    return _KIND_PRIORITY.get(kind, 0), finished
 
 
 def _recency_epoch(timestamp: datetime | None) -> float:
@@ -105,7 +112,7 @@ class MemoryRetriever:
         kinds: set[str] | None = None,
         include_embeddings: bool | None = None,
     ) -> list[dict[str, object]]:
-        """Rank by query coverage, then kind, then similarity, importance, and recency.
+        """Rank by query coverage, kind, finished before open work, then similarity, importance, and recency.
 
         ``score`` remains the cosine similarity for backward compatibility and
         ``match_coverage`` exposes the first sort key. The list is not
@@ -183,7 +190,7 @@ class MemoryRetriever:
         if not query_tokens:
             return []
         query_embedding = self.semantic.embed(query)
-        ranked: list[tuple[float, int, float, float, float, list[str], MemoryItem]] = []
+        ranked: list[tuple[float, tuple[int, bool], float, float, float, list[str], MemoryItem]] = []
         for item in self.items:
             kind = item.tags.get("kind", "")
             if kind not in kinds:
@@ -212,7 +219,7 @@ class MemoryRetriever:
             ranked.append(
                 (
                     len(matched) / len(query_tokens),
-                    _KIND_PRIORITY.get(kind, 0) if prefer_experience else 0,
+                    _experience_priority(item) if prefer_experience else (0, False),
                     self.semantic.similarity(query_embedding, item.embedding),
                     item.importance_score,
                     _recency_epoch(item.timestamp),
@@ -221,7 +228,17 @@ class MemoryRetriever:
                 )
             )
         if prefer_experience:
-            ranked.sort(key=lambda match: (-match[0], -match[1], -match[2], -match[3], -match[4], match[6].id))
+            ranked.sort(
+                key=lambda match: (
+                    -match[0],
+                    -match[1][0],
+                    not match[1][1],
+                    -match[2],
+                    -match[3],
+                    -match[4],
+                    match[6].id,
+                )
+            )
             return [
                 self._result(
                     item,
@@ -252,7 +269,7 @@ class MemoryRetriever:
             return []
         if self.encoder is None:
             raise ValueError("Dense ranking requires an encoder")
-        vectors = self.encoder.encode([query, *(item.content for item in items)])
+        vectors = self.encoder.encode([query, *(item.match_content or item.content for item in items)])
         if len(vectors) != len(items) + 1:
             raise ValueError("Encoder returned an invalid vector count")
         dimension = len(vectors[0])
@@ -264,7 +281,13 @@ class MemoryRetriever:
                 (self.semantic.similarity(normalized[0], vector), item)
                 for vector, item in zip(normalized[1:], items, strict=True)
             ),
-            key=lambda match: (-match[0], -match[1].importance_score, -_recency_epoch(match[1].timestamp), match[1].id),
+            key=lambda match: (
+                -match[0],
+                tuple(-part for part in _experience_priority(match[1])) if include_coverage else (),
+                -match[1].importance_score,
+                -_recency_epoch(match[1].timestamp),
+                match[1].id,
+            ),
         )
         tokens = self.semantic.tokens(query)
         results: list[dict[str, object]] = []

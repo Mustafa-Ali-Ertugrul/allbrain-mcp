@@ -23,6 +23,7 @@ class FailureMemoryStore:
         self._by_fault_type: dict[str, list[FailureRecord]] = {}
         self._experiences: dict[tuple[str, str], RecoveryExperience] = {}
         self._patterns: dict[tuple[str, str], FailurePattern] = {}
+        self._successes: dict[tuple[str, str], int] = {}
 
     def add_record(self, record: FailureRecord) -> None:
         self._records.append(record)
@@ -33,10 +34,9 @@ class FailureMemoryStore:
 
         # Recompute experience for (fault_type, strategy)
         key = (ft, record.recovery_strategy)
-        records = [r for r in self._by_fault_type[ft] if r.recovery_strategy == record.recovery_strategy]
-        attempts = len(records)
-        successes = sum(1 for r in records if r.success)
-        success_rate = successes / attempts if attempts > 0 else 0.0
+        self._successes[key] = self._successes.get(key, 0) + (1 if record.success else 0)
+        attempts = (self._experiences[key].attempts if key in self._experiences else 0) + 1
+        success_rate = self._successes[key] / attempts
         avg_risk = 0.0
         self._experiences[key] = RecoveryExperience(
             fault_type=ft,

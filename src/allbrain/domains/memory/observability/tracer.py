@@ -5,6 +5,7 @@ from collections import defaultdict
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.domains.memory.observability.span import Span
 from allbrain.events import EventType
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 
 
@@ -107,7 +108,7 @@ class Tracer:
                         end_time=event.created_at,
                         latency_ms=_duration_from_payload(event)
                         or _latency_ms(start_event.created_at, event.created_at),
-                        cost_usd=float(event.payload.get("cost_usd", 0.0) or 0.0),
+                        cost_usd=finite_number(event.payload.get("cost_usd")),
                         status=status,
                         parent_span_id=parent_span_id,
                         attributes={"event_id": event.id},
@@ -206,7 +207,7 @@ def _latency_ms(start, end) -> int:
 
 def _duration_from_payload(event: EventRead) -> int | None:
     value = event.payload.get("duration_ms")
-    return int(value) if isinstance(value, int | float) else None
+    return int(finite_number(value)) if isinstance(value, int | float) else None
 
 
 def _status(events: list[EventRead]) -> str:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
+import os
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,14 +22,17 @@ from allbrain.events.schemas import normalize_event_type_name
 from allbrain.models.entities import Event, Project, utc_now
 from allbrain.models.entities import Session as SessionRecord
 from allbrain.models.schemas import EventRead, UserInputError
-from allbrain.security.quarantine import is_quarantined
-from allbrain.security.redaction import sanitize_payload
+from allbrain.security.quarantine import is_effectively_quarantined, is_quarantined
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.event_read import event_to_read
 from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
 from allbrain.storage.session_repository import SessionRepository
+
+_REPEATED_SLASH_RE = re.compile(r"/{2,}")
+_DRIVE_RE = re.compile(r"[A-Za-z]:")
 
 GRAPH_EVENT_TYPES: tuple[str, ...] = (
     EventType.KNOWLEDGE_RELATION_ASSERTED.value,
@@ -47,12 +52,45 @@ def _canonical_event_type(value: str) -> str:
 
 
 def _normalize_filter_path(file_path: str) -> str:
-    normalized = file_path.strip().replace("\\", "/")
+    text = file_path.strip().replace("\\", "/")
+    network = "//" if text.startswith("//") else ""
+    normalized = network + _REPEATED_SLASH_RE.sub("/", text[len(network) :])
     while normalized.startswith("./"):
         normalized = normalized[2:]
     if normalized != "/":
         normalized = normalized.rstrip("/")
     return normalized
+
+
+def _project_file_path(file_path: str, project_root: str) -> str:
+    """One spelling per file: forward slashes, and relative when the file is inside the project."""
+    normalized = _normalize_filter_path(file_path)
+    root = _normalize_filter_path(project_root)
+    inside = normalized[: len(root) + 1]
+    prefix = f"{root}/"
+    if os.name == "nt":
+        inside, prefix = inside.lower(), prefix.lower()
+    if root and inside == prefix:
+        return normalized[len(root) + 1 :] or file_path
+    return file_path if _is_outside_path(normalized) or not normalized else normalized
+
+
+def _is_outside_path(normalized: str) -> bool:
+    return normalized.startswith("/") or _DRIVE_RE.match(normalized) is not None
+
+
+def _text_match(column: Any, query: str) -> Any:
+    """Substring match that ignores case for every letter; SQLite's ``lower()`` only knows ASCII."""
+    column = func.lower(func.coalesce(column, ""))
+    needle = query.lower().replace("i\u0307", "i")  # Python lowercases the dotted capital I to two characters
+    for letter in sorted(set(needle)):
+        upper = letter.upper()
+        if not letter.isascii() and len(upper) == 1 and upper != letter:
+            column = func.replace(column, upper, letter)
+    if "i" in needle or "ı" in needle:
+        needle = needle.replace("ı", "i")
+        column = func.replace(func.replace(column, "İ", "i"), "ı", "i")
+    return column.like(f"%{_escape_like(needle)}%", escape="\\")
 
 
 def _escape_like(value: str) -> str:
@@ -81,36 +119,45 @@ def _event_row_by_id(db: DbSession, event_id: str) -> Event | None:
     return Event(**row._mapping) if row is not None else None
 
 
+def _as_utc(value: datetime) -> datetime:
+    """Stored times are UTC and SQLite compares them without looking at an offset."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def _apply_path_and_text_filters(
     statement: Any,
     *,
     file_path: str | None = None,
+    project_root: str = "",
     text_query: str | None = None,
 ) -> Any:
     if file_path is not None:
-        norm_path = _normalize_filter_path(file_path)
+        norm_path = _normalize_filter_path(_project_file_path(file_path, project_root))
         if norm_path:
             norm_col = func.replace(col(Event.file_path), "\\", "/")
-            escaped = _escape_like(norm_path)
-            prefix_pattern = f"{escaped}%" if norm_path == "/" else f"{escaped}/%"
-            statement = statement.where(
-                or_(
-                    norm_col == norm_path,
-                    norm_col.like(prefix_pattern, escape="\\"),
-                )
-            )
+            spellings = [norm_path]
+            root = _normalize_filter_path(project_root)
+            if root and not _is_outside_path(norm_path):
+                spellings.append(f"{root}/{norm_path}")  # older events kept the full path
+            matches = []
+            for spelling in spellings:
+                escaped = _escape_like(spelling)
+                # Windows file names ignore case, as the folder pattern below already does.
+                matches.append(norm_col.like(escaped, escape="\\") if os.name == "nt" else norm_col == spelling)
+                matches.append(norm_col.like(f"{escaped}%" if spelling == "/" else f"{escaped}/%", escape="\\"))
+            statement = statement.where(or_(*matches))
     if text_query is not None:
         cleaned_query = text_query.strip()
         if cleaned_query:
-            escaped_q = _escape_like(cleaned_query.lower())
-            like_pattern = f"%{escaped_q}%"
-            statement = statement.where(
-                or_(
-                    func.lower(col(Event.payload_json)).like(like_pattern, escape="\\"),
-                    func.lower(func.coalesce(col(Event.task_hint), "")).like(like_pattern, escape="\\"),
-                    func.lower(func.coalesce(col(Event.file_path), "")).like(like_pattern, escape="\\"),
-                )
-            )
+            matches = [
+                _text_match(column, cleaned_query)
+                for column in (col(Event.payload_json), col(Event.task_hint), col(Event.file_path))
+            ]
+            # The payload is stored as JSON, where quotes, backslashes and line breaks are escaped.
+            as_json = _dumps_json(cleaned_query)[1:-1]
+            if as_json != cleaned_query:
+                matches.append(_text_match(col(Event.payload_json), as_json))
+            statement = statement.where(or_(*matches))
     return statement
 
 
@@ -123,6 +170,7 @@ def _apply_event_filters(
     types: list[str] | set[str] | None = None,
     exclude_types: list[str] | set[str] | None = None,
     file_path: str | None = None,
+    project_root: str = "",
     text_query: str | None = None,
     branch: str | None = None,
     since: datetime | None = None,
@@ -145,10 +193,12 @@ def _apply_event_filters(
     if branch is not None:
         statement = statement.where(Event.branch == branch)
     if since is not None:
-        statement = statement.where(col(Event.created_at) >= since)
+        statement = statement.where(col(Event.created_at) >= _as_utc(since))
     if until is not None:
-        statement = statement.where(col(Event.created_at) <= until)
-    return _apply_path_and_text_filters(statement, file_path=file_path, text_query=text_query)
+        statement = statement.where(col(Event.created_at) <= _as_utc(until))
+    return _apply_path_and_text_filters(
+        statement, file_path=file_path, project_root=project_root, text_query=text_query
+    )
 
 
 def _canonical_event_type(value: str) -> str:
@@ -156,6 +206,16 @@ def _canonical_event_type(value: str) -> str:
         return normalize_event_type_name(value)
     except ValueError:
         return value
+
+
+def _require_parent_event(db: DbSession, event_id: str, project_id: int | None) -> None:
+    parent = _event_row_by_id(db, event_id)
+    if (
+        parent is None
+        or (_status_column_available(db) and parent.status != "active")
+        or parent.project_id != project_id
+    ):
+        raise UserInputError(f"caused_by event {event_id} does not exist in project")
 
 
 class EventRepository:
@@ -337,16 +397,15 @@ class EventRepository:
         if session.project_id != project.id:
             raise UserInputError("session_id does not belong to project_path")
         if caused_by is not None:
-            parent = _event_row_by_id(db, caused_by)
-            if (
-                parent is None
-                or (_status_column_available(db) and parent.status != "active")
-                or parent.project_id != project.id
-            ):
-                raise UserInputError(f"caused_by event {caused_by} does not exist in project")
+            _require_parent_event(db, caused_by, project.id)
 
         # Defense-in-depth: always redact secrets from payload at storage layer
         payload = sanitize_payload(payload)
+        source, file_path, agent_id, task_hint, branch = (
+            sanitize_text(value) if value else value for value in (source, file_path, agent_id, task_hint, branch)
+        )
+        if file_path:
+            file_path = _project_file_path(file_path, project.canonical_project_path)
         self._validate_relation_payload(db, project_id=project.id, event_type=type, payload=payload)
         if not isinstance(payload, dict):
             payload = {"value": payload}
@@ -463,6 +522,7 @@ class EventRepository:
                 types=types,
                 exclude_types=exclude_types,
                 file_path=file_path,
+                project_root=project.canonical_project_path,
                 text_query=text_query,
                 branch=branch,
                 since=since,
@@ -596,6 +656,7 @@ class EventRepository:
                     types=types,
                     exclude_types=exclude_types,
                     file_path=file_path,
+                    project_root=project.canonical_project_path,
                     text_query=text_query,
                     since=since,
                 )
@@ -716,6 +777,7 @@ class EventRepository:
                 types=types,
                 exclude_types=exclude_types,
                 file_path=file_path,
+                project_root=project.canonical_project_path,
                 text_query=text_query,
                 branch=branch,
                 since=since,
@@ -785,9 +847,9 @@ class EventRepository:
             if branch is not None:
                 statement = statement.where(Event.branch == branch)
             if since is not None:
-                statement = statement.where(col(Event.created_at) >= since)
+                statement = statement.where(col(Event.created_at) >= _as_utc(since))
             if until is not None:
-                statement = statement.where(col(Event.created_at) <= until)
+                statement = statement.where(col(Event.created_at) <= _as_utc(until))
             return statement
 
         with open_session(self.engine) as db:
@@ -967,8 +1029,10 @@ class EventRepository:
             ).all()
             return {int(session_id): int(count) for session_id, count in rows}
 
-    def latest_session_summaries(self, session_ids: list[int]) -> dict[int, EventRead]:
-        """Return the most recent SESSION_SUMMARY EventRead per session."""
+    def latest_session_summaries(
+        self, session_ids: list[int], *, promoted_ids: set[str] | None = None
+    ) -> dict[int, EventRead]:
+        """Return the most recent visible SESSION_SUMMARY per session; quarantined ones need promotion first."""
         if not session_ids:
             return {}
         with open_session(self.engine) as db:
@@ -985,7 +1049,9 @@ class EventRepository:
             for event in db.exec(statement).all():
                 session_id = event.session_id or 0
                 if session_id not in latest:
-                    latest[session_id] = event_to_read(event)
+                    read = event_to_read(event)
+                    if not is_effectively_quarantined(read, promoted_ids):
+                        latest[session_id] = read
             return latest
 
     def verify_integrity(self, project_path: str | Path | None) -> dict[str, Any]:

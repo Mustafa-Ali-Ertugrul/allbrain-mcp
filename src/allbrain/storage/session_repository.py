@@ -243,6 +243,8 @@ class SessionRepository:
                 comparable_before = before if before.tzinfo is not None else before.replace(tzinfo=UTC)
                 if comparable_started >= comparable_before:
                     continue
+                if db.exec(select(Event.id).where(Event.session_id == session.id).limit(1)).first() is not None:
+                    continue  # it received an event after it was marked empty
                 db.delete(session)
                 deleted += 1
             db.commit()

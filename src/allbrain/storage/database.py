@@ -402,17 +402,13 @@ def _normalize_db_path(path: str | Path) -> Path:
 
 
 def _find_repo_root() -> Path:
-    """Locate the repository working tree from this file's location."""
-    here = Path(__file__).resolve()
-    candidate = here.parent
-    for _ in range(20):
-        if (candidate / ".git").exists():
-            return candidate
-        if candidate.parent == candidate:
-            break
-        candidate = candidate.parent
+    """Locate the AllBrain working tree from this file's location.
+
+    Do not search upwards for ``.git``: for a package installed in a virtualenv
+    that would find the user's own repository and refuse their database.
+    """
     # .../src/allbrain/storage/database.py -> repository root
-    return here.parents[3]
+    return Path(__file__).resolve().parents[3]
 
 
 _REPO_ROOT = _find_repo_root()
@@ -540,19 +536,20 @@ def init_db(engine: Engine) -> None:
         if current_revision is not None:
             script_dir = ScriptDirectory.from_config(config)
             head = script_dir.get_current_head()
-            if current_revision != head:
-                if not _revision_known_to_script_directory(script_dir, current_revision):
-                    raise UnknownDatabaseRevisionError(
-                        f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
-                        f"'{current_revision}', but this code's head migration is '{head}'. "
-                        f"The running code is older than the database: upgrade AllBrain to a "
-                        f"version that knows revision '{current_revision}' (or newer); do not "
-                        f"downgrade the database."
-                    )
-                pending_revisions = _pending_revisions(script_dir, current_revision)
-                _run_pre_backup_preflights(engine, current_revision, pending_revisions)
-                if is_sqlite:
-                    _backup_legacy_sqlite(engine)
+            if current_revision == head:
+                return  # Alembic would take the write lock only to find nothing to do.
+            if not _revision_known_to_script_directory(script_dir, current_revision):
+                raise UnknownDatabaseRevisionError(
+                    f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
+                    f"'{current_revision}', but this code's head migration is '{head}'. "
+                    f"The running code is older than the database: upgrade AllBrain to a "
+                    f"version that knows revision '{current_revision}' (or newer); do not "
+                    f"downgrade the database."
+                )
+            pending_revisions = _pending_revisions(script_dir, current_revision)
+            _run_pre_backup_preflights(engine, current_revision, pending_revisions)
+            if is_sqlite:
+                _backup_legacy_sqlite(engine)
         command.upgrade(config, "head")
 
 

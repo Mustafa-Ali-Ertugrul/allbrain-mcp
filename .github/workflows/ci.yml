@@ -17,8 +17,8 @@ jobs:
     name: Lint (Ruff & Checks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.13"
           enable-cache: true
@@ -35,8 +35,8 @@ jobs:
     name: Security (Bandit & pip-audit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.13"
           enable-cache: true
@@ -47,16 +47,10 @@ jobs:
           # Audit the resolved dependency tree (uv.lock), excluding the project itself
           # and workspace members, which are not distributed on PyPI (e.g.
           # allbrain-agent-runtime 1.1.1). `--strict` is kept: any real
-          # vulnerability or collection failure still fails the job.
-          # The orjson advisories below have no fixed release (3.13.0 is the latest
-          # and is affected); see docs/security-advisory-exceptions.md. Remove each
-          # --ignore-vuln once orjson ships a fix.
+          # vulnerability or collection failure still fails the job. Exceptions
+          # are recorded in docs/security-advisory-exceptions.md.
           uv export --all-groups --no-emit-workspace --format requirements.txt --output-file requirements.txt --frozen
-          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip \
-            --ignore-vuln PYSEC-2026-4403 \
-            --ignore-vuln PYSEC-2026-4404 \
-            --ignore-vuln PYSEC-2026-4405 \
-            --ignore-vuln PYSEC-2026-4406
+          uv run --group dev pip-audit -r requirements.txt --strict --disable-pip
 
   test:
     name: Test (pytest on py${{ matrix.python-version }})
@@ -103,8 +97,8 @@ jobs:
       ALLBRAIN_TEST_REDIS_URL: redis://localhost:6379/0
       ALLBRAIN_TEST_AMQP_URL: amqp://guest:guest@localhost:5672/
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -133,8 +127,8 @@ jobs:
     env:
       ALLBRAIN_TEST_POSTGRES_URL: postgresql+psycopg://allbrain:allbrain@localhost:5432/allbrain
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.13"
           enable-cache: true
@@ -149,8 +143,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [lint]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.13"
           enable-cache: true
@@ -189,8 +183,8 @@ jobs:
       ALLBRAIN_TEST_REDIS_URL: redis://localhost:6379/0
       ALLBRAIN_TEST_AMQP_URL: amqp://guest:guest@localhost:5672/
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.13"
           enable-cache: true
@@ -210,8 +204,8 @@ jobs:
       ALLBRAIN_TEST_REDIS_URL: ""
       ALLBRAIN_TEST_AMQP_URL: ""
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true

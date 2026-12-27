@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from allbrain.models.schemas import UserInputError
 
-_CHUNK_SIZE = 64 * 1024
-_MAX_JSONL_TOTAL_BYTES = 50 * 1024 * 1024
-_MAX_JSONL_RECORDS = 100_000
-_MAX_JSONL_LINE_BYTES = 1_048_576
+# Generous on purpose: `allbrain export` has no limit, and its file may be the
+# only copy left. A 1 MiB payload (the largest accepted) can take several MiB on
+# a line, because its non-ASCII text is escaped twice.
+_MAX_JSONL_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_JSONL_RECORDS = 5_000_000
+_MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
 _INT64_SIGNED_MIN = -(2**63)
 _INT64_UNSIGNED_MAX = 2**64 - 1
@@ -50,6 +53,7 @@ _TIMESTAMP_FIELDS = frozenset(
         "expires_at",
     }
 )
+_EVENT_STATUSES = frozenset({"active", "aborted"})
 _EMBEDDED_JSON_FIELDS = frozenset({"payload_json", "meta_json", "files_json", "tags_json", "embedding_json"})
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -62,30 +66,30 @@ def _reject_constant(value: str) -> Any:
     raise ValueError("non-finite numbers are not allowed")
 
 
-def _read_bounded_text(
-    input_path: Path,
-    *,
-    max_total_bytes: int = _MAX_JSONL_TOTAL_BYTES,
-) -> str:
-    data = bytearray()
+def _iter_bounded_lines(input_path: Path, *, max_total_bytes: int, max_line_bytes: int) -> Iterator[tuple[int, str]]:
+    """Yield ``(line number, text)`` for every non-empty line without reading the whole file at once."""
+    total = 0
     with input_path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_CHUNK_SIZE)
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > max_total_bytes:
+        for lineno, raw in enumerate(iter(lambda: handle.readline(max_line_bytes + 2), b""), start=1):
+            total += len(raw)
+            if total > max_total_bytes:
                 raise JsonlValidationError("JSONL file exceeds maximum total bytes")
-    if b"\x00" in data:
-        raise JsonlValidationError("null byte is not allowed in JSONL input")
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise JsonlValidationError("JSONL input is not valid UTF-8") from exc
+            if b"\x00" in raw:
+                raise JsonlValidationError("null byte is not allowed in JSONL input")
+            try:
+                line = raw.decode("utf-8-sig" if lineno == 1 else "utf-8").strip()
+            except UnicodeDecodeError as exc:
+                if len(raw) > max_line_bytes:
+                    raise JsonlValidationError("JSONL line exceeds maximum bytes") from exc
+                raise JsonlValidationError("JSONL input is not valid UTF-8") from exc
+            if len(line.encode("utf-8")) > max_line_bytes:
+                raise JsonlValidationError("JSONL line exceeds maximum bytes")
+            if line:
+                yield lineno, line
 
 
-def _validate_text(value: str) -> None:
-    if "\x00" in value or _SURROGATE_RE.search(value):
+def _validate_text(value: str, *, allow_nul: bool = False) -> None:
+    if ("\x00" in value and not allow_nul) or _SURROGATE_RE.search(value):
         raise JsonlValidationError("null byte or lone surrogate is not allowed")
 
 
@@ -94,13 +98,13 @@ def _validate_int(value: int) -> None:
         raise JsonlValidationError("integer exceeds 64-bit range")
 
 
-def _validate_json_value(value: Any, *, depth: int) -> None:
+def _validate_json_value(value: Any, *, depth: int, allow_nul: bool = False) -> None:
     if depth > _MAX_JSON_DEPTH:
         raise JsonlValidationError("JSON nesting exceeds maximum depth")
     if value is None:
         return
     if isinstance(value, str):
-        _validate_text(value)
+        _validate_text(value, allow_nul=allow_nul)
     elif isinstance(value, bool):
         return
     elif isinstance(value, int):
@@ -112,11 +116,11 @@ def _validate_json_value(value: Any, *, depth: int) -> None:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise JsonlValidationError("object key is not a string")
-            _validate_text(key)
-            _validate_json_value(item, depth=depth + 1)
+            _validate_text(key, allow_nul=allow_nul)
+            _validate_json_value(item, depth=depth + 1, allow_nul=allow_nul)
     elif isinstance(value, list):
         for item in value:
-            _validate_json_value(item, depth=depth + 1)
+            _validate_json_value(item, depth=depth + 1, allow_nul=allow_nul)
     else:
         raise JsonlValidationError("unsupported JSON value")
 
@@ -185,9 +189,13 @@ def _validate_embedded_json(row: dict[str, Any], field: str) -> None:
         raise JsonlValidationError(f"invalid field type: {field}")
     try:
         parsed = json.loads(value, parse_constant=_reject_constant)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise JsonlValidationError(f"invalid embedded JSON field: {field}") from exc
-    _validate_json_value(parsed, depth=0)
+    if field == "payload_json" and not isinstance(parsed, dict):
+        raise JsonlValidationError("payload_json is not a JSON object")
+    # Stored payloads may hold NUL text (escaped, so it is safe in the column);
+    # refusing it would make a whole export impossible to import.
+    _validate_json_value(parsed, depth=0, allow_nul=field in {"payload_json", "meta_json"})
 
 
 def _validate_session_record(row: dict[str, Any]) -> None:
@@ -210,6 +218,8 @@ def _validate_event_record(row: dict[str, Any]) -> None:
     _validate_int_field(row, "session_id")
     for field in _STRING_FIELDS:
         _validate_optional_string(row, field)
+    if row.get("status") is not None and row["status"] not in _EVENT_STATUSES:
+        raise JsonlValidationError("invalid field value: status")
     _validate_timestamp(row.get("created_at"))
     for field in _EMBEDDED_JSON_FIELDS & frozenset({"payload_json", "meta_json"}):
         _validate_embedded_json(row, field)
@@ -260,7 +270,7 @@ def _validate_record(row: dict[str, Any], lineno: int) -> None:
 def _parse_json_line(line: str, lineno: int) -> dict[str, Any]:
     try:
         value = json.loads(line, parse_constant=_reject_constant)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise JsonlValidationError(f"invalid JSON on line {lineno}") from exc
     if not isinstance(value, dict):
         raise JsonlValidationError(f"expected JSON object on line {lineno}")
@@ -275,18 +285,11 @@ def load_validated_jsonl_records(
     max_line_bytes: int = _MAX_JSONL_LINE_BYTES,
 ) -> list[dict[str, Any]]:
     """Load and validate JSONL records before any database write session is opened."""
-    text = _read_bounded_text(Path(input_path), max_total_bytes=max_total_bytes)
     records: list[dict[str, Any]] = []
-    record_count = 0
-    for lineno, raw_line in enumerate(text.split("\n"), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        record_count += 1
-        if record_count > max_records:
+    lines = _iter_bounded_lines(Path(input_path), max_total_bytes=max_total_bytes, max_line_bytes=max_line_bytes)
+    for lineno, line in lines:
+        if len(records) >= max_records:
             raise JsonlValidationError("JSONL record count exceeds maximum")
-        if len(line.encode("utf-8")) > max_line_bytes:
-            raise JsonlValidationError("JSONL line exceeds maximum bytes")
         row = _parse_json_line(line, lineno)
         _validate_record(row, lineno)
         records.append(row)

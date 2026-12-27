@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from allbrain.domains.analysis.world import WorldModel
+from allbrain.domains.analysis.world import EnvironmentTracker, WorldModel
 from allbrain.domains.reasoning.counterfactual import AlternativeRanker, CounterfactualEngine
 from allbrain.domains.reasoning.counterfactual.models import recommendation_severity
 from allbrain.events import EventType
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 def generate_counterfactual_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = CounterfactualInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     engine = CounterfactualEngine()
     current_state = world_model.observe()
     observation_event = context.repository.append_event(
@@ -39,8 +39,9 @@ def generate_counterfactual_impl(context: BrainContext, **kwargs: Any) -> ToolRe
         source="counterfactual",
         payload=current_state.model_dump(mode="json"),
     )
-    generated_payload: dict[str, Any] = {"action": data.action, "alternatives": []}
-    unknown = not engine.generator.generate(data.action)
+    alternatives = engine.generator.generate(data.action)[: data.counterfactual_limit]
+    generated_payload: dict[str, Any] = {"action": data.action, "alternatives": alternatives}
+    unknown = not alternatives
     if unknown:
         generated_payload["reason"] = "unknown_action"
     generated_event = context.repository.append_event(
@@ -51,7 +52,6 @@ def generate_counterfactual_impl(context: BrainContext, **kwargs: Any) -> ToolRe
         payload=generated_payload,
         caused_by=observation_event.id,
     )
-    alternatives = engine.generator.generate(data.action)[: data.counterfactual_limit]
     results_payloads: list[dict[str, Any]] = []
     for alternative in alternatives:
         result = engine.evaluator.compare(current_state, data.action, alternative)
@@ -104,7 +104,7 @@ def generate_counterfactual_impl(context: BrainContext, **kwargs: Any) -> ToolRe
 def rank_alternatives_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = AlternativeRankingInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     current_state = world_model.observe()
     ranker = AlternativeRanker()
     ranked = ranker.rank(current_state, list(data.actions))
@@ -146,8 +146,10 @@ def register_tools(mcp, context: BrainContext) -> None:
         COUNTERFACTUAL_RECOMMENDATION.
 
         Args:
-            action: The action description to generate counterfactual alternatives for.
-            limit: Max events to consider (default 5000).
+            action: The action to generate alternatives for. Known actions are "deploy" and
+                "delete", spelled exactly so; any other one returns ``unknown_action: true``
+                and no alternatives.
+            limit: Accepted for compatibility; stored events are not used.
             counterfactual_limit: Max number of alternative outcomes to generate (default 3).
 
         Returns:
@@ -170,10 +172,10 @@ def register_tools(mcp, context: BrainContext) -> None:
         """Rank multiple action alternatives by predicted success probability.
 
         Accepts a list of action descriptions and returns them ordered by expected
-        outcome quality, with confidence intervals and supporting evidence. Uses the
-        AlternativeRanker which considers past event patterns and current world state.
+        outcome quality, estimated from fixed rules and the current world state. Actions
+        the rules do not know all get the same default estimate.
 
-        Use this when you have a discrete set of possible actions and need data-driven
+        Use this when you have a discrete set of possible actions and need an
         ordering. For deeper per-action what-if analysis, use `generate_counterfactual`
         instead.
 
@@ -182,11 +184,10 @@ def register_tools(mcp, context: BrainContext) -> None:
         Args:
             actions: List of action descriptions to rank (e.g., ["deploy v2", "rollback",
                     "keep current"]).
-            limit: Max events to consider (default 5000).
+            limit: Accepted for compatibility; stored events are not used.
 
         Returns:
-            Ranked alternatives with success probabilities, confidence intervals,
-            and current world state.
+            Ranked alternatives with success probabilities and current world state.
         """
         result = rank_alternatives_impl(context, actions=actions, limit=limit)
         return result.model_dump(mode="json")

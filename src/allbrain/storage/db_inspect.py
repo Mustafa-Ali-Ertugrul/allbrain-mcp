@@ -8,13 +8,15 @@ committed by a live writer is seen completely or not at all.
 Known limits:
 
 * ``init_db`` can still fail after its backup where its own preflight skips the
-  key checks (unversioned files, revision ``0001``, or pending project merges)
-  or when the schema was altered by hand (dropped tables or columns, extra
-  views or tables).
+  key or receipt-schema checks (unversioned files, revision ``0001``, or
+  pending project merges) or when the schema was altered by hand (dropped
+  tables, columns or indexes, extra views or tables).
 * While another process is running ``init_db``, a brief ``blocked`` is possible.
 * A database that is in use is opened with SQLite's normal locking: it may get
   the usual ``-wal``/``-shm`` handling, and outside WAL mode a writer waits
   until the inspection has finished.
+* SQLite's WAL mode does not work over a network share: a UNC path can hang
+  while another process uses the same file through its local path.
 """
 
 from __future__ import annotations
@@ -62,6 +64,8 @@ _BAD_DATA_ERRORS = (TypeError, ValueError, OverflowError, RecursionError)
 # How the ValueErrors written by migration 0013 start; any other ValueError text may quote row data.
 _KEY_CHECK_PREFIXES = ("project ", "project.", "duplicate ")
 _MAX_READ_ATTEMPTS = 3
+CHANGING_HINT = "The database is changing, try again."
+"""Hint of a report on a database that could not be read because it kept changing."""
 
 
 @dataclass(frozen=True)
@@ -154,7 +158,7 @@ def _inspect_unversioned(
         return refusal
     missing = sorted({"event", "project"} - tables)
     if missing:
-        # No doctor command here: doctor runs init_db, which would alter an unrelated file.
+        # No doctor command here: it has nothing to say about a file that is not AllBrain's.
         problem = f"Unversioned database without the AllBrain table(s) {missing}."
         return replace(
             base, state="blocked", problems=(problem,), hint="This is not an AllBrain database; check the path."
@@ -238,6 +242,14 @@ def _file_state(path: Path) -> list[tuple[int, int] | None]:
 def _inspect_file(path: Path, base: DatabaseReport, script_dir: ScriptDirectory, verify_chain: bool) -> DatabaseReport:
     """Inspect an existing file, reading again if it changed under an ``immutable=1`` connection."""
     target = path.resolve()
+    wal = Path(f"{target}-wal")
+    if target.stat().st_size == 0 and wal.exists() and wal.stat().st_size > 0:
+        # SQLite deletes the -wal of an empty database, even over a read-only connection.
+        return replace(
+            base,
+            problems=("The database file is empty, but its -wal file still holds data.",),
+            hint=f"Copy {wal} to a safe place before starting AllBrain: SQLite deletes it when it opens the database.",
+        )
     for _attempt in range(_MAX_READ_ATTEMPTS):
         before = _file_state(target)
         uri = _sqlite_readonly_uri(str(target))
@@ -247,7 +259,7 @@ def _inspect_file(path: Path, base: DatabaseReport, script_dir: ScriptDirectory,
     return replace(
         base,
         problems=("The database changed during every attempt to read it.",),
-        hint="The database is changing, try again.",
+        hint=CHANGING_HINT,
     )
 
 

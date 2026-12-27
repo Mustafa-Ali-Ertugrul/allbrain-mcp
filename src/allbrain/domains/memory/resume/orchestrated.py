@@ -6,6 +6,7 @@ from allbrain.models.schemas import EventRead
 from allbrain.orchestrator import DeterministicScheduler, TaskGraphBuilder, TaskStateReducer
 from allbrain.orchestrator.metrics import AgentPerformanceReducer
 from allbrain.orchestrator.state import AgentStateBuilder
+from allbrain.orchestrator.task_state import task_last_activity, task_priority
 
 
 class OrchestratedResumeEngine:
@@ -75,7 +76,7 @@ class OrchestratedResumeEngine:
     ) -> dict[str, Any]:
         blocked = [task for task in task_state.get("tasks", {}).values() if task.get("status") in {"blocked", "failed"}]
         if blocked:
-            blocked.sort(key=lambda task: (-int(task.get("priority") or 0), task["task_id"]))
+            blocked.sort(key=lambda task: (-task_priority(task), task["task_id"]))
             task = blocked[0]
             owner = task.get("owner")
             if owner:
@@ -115,8 +116,7 @@ class OrchestratedResumeEngine:
             if task.get("status") not in {"completed", "failed", "deleted"}
         ]
         if open_tasks:
-            open_tasks.sort(key=lambda task: (-int(task.get("priority") or 0), task["task_id"]))
-            task = open_tasks[0]
+            task = max(open_tasks, key=lambda task: (task_priority(task), task_last_activity(task)))
             return {
                 "next_step": f"continue task {task['task_id']}",
                 "required_action": "continue",

@@ -6,6 +6,7 @@ from allbrain.domains.analysis.belief.estimator import (
     _context_key_of,
     _outcome_of,
     _stable_analysis_id,
+    checkpoint_tally,
 )
 from allbrain.domains.analysis.belief.models import BeliefState, OutcomeKind
 from allbrain.domains.analysis.belief.updater import update_state
@@ -33,12 +34,10 @@ class BeliefReducer:
             payload = getattr(event, "payload", None)
             if isinstance(payload, dict):
                 context_key = payload.get("context_key", "default")
-                # Reset bucket with authoritative values; evidence_ids is the full seen set
-                self._contexts[context_key] = {
-                    "successes": payload.get("successes", 0),
-                    "failures": payload.get("failures", 0),
-                    "blocked": payload.get("blocked", 0),
-                }
+                counts = checkpoint_tally(payload)
+                if counts is not None and isinstance(context_key, str):
+                    # Reset bucket with authoritative values; evidence_ids is the full seen set
+                    self._contexts[context_key] = counts
             return
 
         # 2. Incremental Tally: Accumulate task outcomes

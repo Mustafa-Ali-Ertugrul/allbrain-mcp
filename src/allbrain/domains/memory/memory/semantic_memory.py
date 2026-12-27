@@ -5,6 +5,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from math import sqrt
 from typing import Any
 
@@ -40,9 +41,7 @@ class SemanticMemory:
     def embed(self, content: str) -> list[float]:
         vector = [0.0] * VECTOR_SIZE
         for token in _tokens(content):
-            digest = hashlib.sha256(token.encode("utf-8")).digest()
-            index = digest[0] % VECTOR_SIZE
-            vector[index] += 1.0
+            vector[_vector_index(token)] += 1.0
         norm = sqrt(sum(value * value for value in vector)) or 1.0
         return [round(value / norm, 6) for value in vector]
 
@@ -75,9 +74,20 @@ class SemanticMemory:
         return set(_tokens(content))
 
 
+@lru_cache(maxsize=16_384)
+def _vector_index(token: str) -> int:
+    return hashlib.sha256(token.encode("utf-8")).digest()[0] % VECTOR_SIZE
+
+
+# Statuses of workflow items whose task has ended.
+FINISHED_STATUSES = frozenset({"success", "failed"})
+
 _TURKISH_TRANSLATION = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
-_EXTENSION_STOPWORDS = frozenset(
-    {"py", "js", "ts", "tsx", "jsx", "md", "json", "yml", "yaml", "toml", "txt", "db", "sql"}
+# A file extension says nothing about the topic, but the same word in prose ("the lock", "a JSON log") does.
+_FILE_EXTENSION_RE = re.compile(
+    r"(?<=\w)\.(?:pyi?|jsx?|tsx?|mjs|cjs|md|txt|rst|jsonl?|ya?ml|toml|ini|cfg|xml|html?|s?css|lock|csv|log|bak|tmp|db|sql)"
+    r"\b(?!\()",
+    re.IGNORECASE,
 )
 # Function words that carry no retrieval signal. Used only to filter query tokens
 # for keyword scoring, so they cannot match memories on a trivial shared word.
@@ -141,10 +151,18 @@ def filter_query_tokens(tokens: list[str]) -> list[str]:
     return kept if kept else tokens
 
 
-def _split_code_identifier(raw: str) -> list[str]:
+def normalize_search_text(content: str) -> str:
+    """Fold accents and Turkish letters to ASCII and drop file extensions."""
+    if not content.isascii():
+        content = unicodedata.normalize("NFKD", content.translate(_TURKISH_TRANSLATION))
+    if not content.isascii():
+        content = "".join(character for character in content if not unicodedata.combining(character))
+    return _FILE_EXTENSION_RE.sub(" ", content)
+
+
+@lru_cache(maxsize=16_384)  # the same words come back in thousands of events
+def _split_code_identifier(raw: str) -> tuple[str, ...]:
     stripped = raw.strip("_")
-    if not stripped:
-        return []
     subtokens: list[str] = []
     for part in stripped.split("_"):
         if not part:
@@ -154,19 +172,14 @@ def _split_code_identifier(raw: str) -> list[str]:
             lowered = piece.lower()
             if lowered:
                 subtokens.append(lowered)
-    if not subtokens:
-        return []
     compound = stripped.lower()
     if len(subtokens) > 1 and compound not in subtokens:
-        return [compound, *subtokens]
-    return subtokens
+        return (compound, *subtokens)
+    return tuple(subtokens)
 
 
 def _tokens(content: str) -> list[str]:
-    normalized = unicodedata.normalize("NFKD", content.translate(_TURKISH_TRANSLATION))
-    normalized = "".join(character for character in normalized if not unicodedata.combining(character))
     tokens: list[str] = []
-    for raw in re.findall(r"\w+", normalized):
+    for raw in re.findall(r"\w+", normalize_search_text(content)):
         tokens.extend(_split_code_identifier(raw))
-    non_ext = [token for token in tokens if token not in _EXTENSION_STOPWORDS]
-    return non_ext if non_ext else tokens
+    return tokens

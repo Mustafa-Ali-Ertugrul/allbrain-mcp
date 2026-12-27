@@ -69,10 +69,6 @@
       "complexity": 23,
       "lines": 44
     },
-    "allbrain/domains/memory/replay/event_replay_engine.py::EventReplayEngine._apply": {
-      "complexity": 30,
-      "lines": 92
-    },
     "allbrain/domains/memory/replay/event_replay_engine.py::EventReplayEngine.replay": {
       "complexity": 3,
       "lines": 265
@@ -108,10 +104,6 @@
     "allbrain/server/queueing.py::QueueManager.enqueue_pipeline_result": {
       "complexity": 16,
       "lines": 20
-    },
-    "allbrain/server/tools/events.py::list_events_impl": {
-      "complexity": 13,
-      "lines": 109
     },
     "allbrain/server/tools/foresight.py::register_tools": {
       "complexity": 1,

@@ -4,7 +4,6 @@ from typing import Any
 
 from pydantic import ConfigDict, Field
 
-from allbrain.events import EventType
 from allbrain.models.schemas import (
     BaseInputModel,
     ClaimTaskInput,
@@ -66,16 +65,12 @@ def _run(context: BrainContext, operation, **kwargs: Any) -> ToolResult:
 
 
 @handle_tool_errors
-@handle_tool_errors
-@handle_tool_errors
-@handle_tool_errors
-@handle_tool_errors
 def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Claim a task from the distributed queue with validation and rate limiting."""
     check_tool_rate("claim_task")
     data = ClaimTaskInput.model_validate(kwargs)
     coordinator = QueueCoordinator(context)
-    result = _run(
+    return _run(
         context,
         coordinator.claim,
         agent_id=context.agent_name,
@@ -85,38 +80,8 @@ def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         lease_ttl_seconds=data.lease_ttl_seconds,
         include_shared_pool=data.include_shared_pool,
         rescue_expired=data.rescue_expired,
+        record_start=True,
     )
-    claimed = result.data
-    session_id = context.active_session_id
-    if isinstance(claimed, dict) and session_id is not None:
-        node = (claimed.get("payload") or {}).get("node") if isinstance(claimed.get("payload"), dict) else None
-        goal = node.get("goal") if isinstance(node, dict) else None
-        started_payload: dict[str, Any] = {
-            "task_id": claimed["task_id"],
-            "agent_id": context.agent_name,
-            "queue_item_id": claimed["queue_item_id"],
-            "lease_id": claimed["lease_id"],
-        }
-        if isinstance(goal, str) and goal:
-            started_payload["goal"] = goal
-        try:
-            context.repository.append_event(
-                project_path=context.project_path,
-                session_id=session_id,
-                type=EventType.TASK_STARTED.value,
-                source="queue",
-                agent_id=context.agent_name,
-                task_hint=goal if isinstance(goal, str) and goal else claimed["task_id"],
-                payload=started_payload,
-            )
-        except Exception:
-            coordinator.release(
-                queue_item_id=claimed["queue_item_id"],
-                lease_id=claimed["lease_id"],
-                server_instance_id=context.server_instance_id,
-            )
-            raise
-    return result
 
 
 @handle_tool_errors
@@ -259,7 +224,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             artifacts: Optional list of artifact file paths produced by the task.
 
         Returns:
-            Completion confirmation with task_id, output, and artifacts list.
+            The completed queue item (queue_item_id, task_id, state, attempts).
         """
         return complete_task_impl(
             context,
@@ -288,7 +253,7 @@ def register_tools(mcp, context: BrainContext) -> None:
                 Set to False for permanent failure/cancellation.
 
         Returns:
-            Failure confirmation with task_id, reason, and requeue status.
+            The queue item after the failure; ``state`` is "queued" when it was requeued.
         """
         return fail_task_impl(
             context,

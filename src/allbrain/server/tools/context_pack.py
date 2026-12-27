@@ -533,11 +533,22 @@ def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
     changed: list[str] = []
     if not isinstance(project, dict):
         return changed
-    for key in ("open_tasks", "completed", "blocked", "failures", "working_files"):
+    for key in (
+        "open_tasks",
+        "open_task_ids",
+        "invalid_open_task_ids",
+        "completed",
+        "blocked",
+        "failures",
+        "working_files",
+    ):
         items = project.get(key)
         if isinstance(items, list) and len(items) > max_items:
-            project[key] = items[:max_items]
+            # Newest entries come last.
+            project[key] = items[len(items) - max_items :]
             changed.append(f"project.{key}")
+            if key == "open_tasks" and "open_tasks_truncated" in project:
+                project["open_tasks_truncated"] = True
     return changed
 
 

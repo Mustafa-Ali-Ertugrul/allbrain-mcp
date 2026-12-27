@@ -346,9 +346,11 @@ class BrainRepository:
         """Return event counts per session, omitting empty sessions."""
         return self.events.session_event_counts(session_ids)
 
-    def latest_session_summaries(self, session_ids: list[int]) -> dict[int, EventRead]:
-        """Return the most recent SESSION_SUMMARY EventRead per session."""
-        return self.events.latest_session_summaries(session_ids)
+    def latest_session_summaries(
+        self, session_ids: list[int], *, promoted_ids: set[str] | None = None
+    ) -> dict[int, EventRead]:
+        """Return the most recent visible SESSION_SUMMARY per session."""
+        return self.events.latest_session_summaries(session_ids, promoted_ids=promoted_ids)
 
     def verify_integrity(self, project_path: str | Path | None) -> dict[str, Any]:
         """Recompute the per-project payload hash chain and report mismatches."""

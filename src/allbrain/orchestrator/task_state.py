@@ -6,6 +6,7 @@ from typing import Any
 from uuid6 import uuid7
 
 from allbrain.events import EventType
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 
 TASK_EVENT_TYPES = {
@@ -44,6 +45,34 @@ TASK_EVENT_TYPES = {
     EventType.WORKER_STARTED.value,
     EventType.WORKER_STOPPED.value,
 }
+
+
+_DEFAULT_PRIORITY = 3
+
+
+def task_last_activity(task: dict[str, Any]) -> tuple[str, str]:
+    """Sort key: when the task last received an event (oldest first)."""
+    history = task.get("history")
+    last = history[-1] if isinstance(history, list) and history else None
+    if not isinstance(last, dict):
+        return "", ""
+    return str(last.get("created_at") or ""), str(last.get("event_id") or "")
+
+
+def task_priority(task: dict[str, Any]) -> int:
+    """Return a task's priority as a number; a value that is not one counts as the default."""
+    return int(finite_number(task.get("priority"), _DEFAULT_PRIORITY))
+
+
+def _file_list(value: Any, current: list[str]) -> list[str]:
+    """Return stored related_files without duplicates, or the current list when the value is not a list."""
+    if not isinstance(value, list):
+        return current
+    return list(dict.fromkeys(item for item in value if isinstance(item, str)))
+
+
+def _agent_name(value: Any, fallback: str | None) -> str | None:
+    return value if isinstance(value, str) and value else fallback
 
 
 class TaskStateReducer:
@@ -146,6 +175,8 @@ class TaskStateReducer:
         mutate task/dependencies/handoffs in-place for performance.
         """
         task["history"].append({"event_id": event.id, "type": event.type, "created_at": event.created_at.isoformat()})
+        if task["status"] == "deleted" and event.type != EventType.TASK_CREATED.value:
+            return  # A late event from a worker must not bring a deleted task back; creating it again does.
 
         handler = self._handlers.get(event.type)
         if handler:
@@ -158,16 +189,17 @@ class TaskStateReducer:
         payload = event.payload
         task["goal"] = payload.get("goal") or task["goal"]
         task["kind"] = payload.get("kind") or task["kind"]
-        task["related_files"] = list(dict.fromkeys(payload.get("related_files") or task["related_files"]))
-        task["priority"] = payload.get("priority", task["priority"])
+        task["related_files"] = _file_list(payload.get("related_files") or None, task["related_files"])
+        task["priority"] = int(finite_number(payload.get("priority"), task_priority(task)))
         task["status"] = "created"
+        task.pop("deleted_reason", None)
 
     def _handle_task_assigned(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
     ) -> None:
         """Handle TASK_ASSIGNED event - assign agent and update ownership."""
         payload = event.payload
-        agent_id = payload.get("agent_id") or event.agent_id
+        agent_id = _agent_name(payload.get("agent_id"), event.agent_id)
         task["owner"] = agent_id
         if agent_id and (not task["ownership_history"] or task["ownership_history"][-1] != agent_id):
             task["ownership_history"].append(agent_id)
@@ -225,7 +257,7 @@ class TaskStateReducer:
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
     ) -> None:
         """Handle TASK_PRIORITY_CHANGED event - update task priority."""
-        task["priority"] = event.payload.get("new", task["priority"])
+        task["priority"] = int(finite_number(event.payload.get("new"), task_priority(task)))
 
     def _handle_task_updated(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -244,7 +276,7 @@ class TaskStateReducer:
         if "kind" in payload and payload["kind"] is not None:
             task["kind"] = payload["kind"]
         if "related_files" in payload and payload["related_files"] is not None:
-            task["related_files"] = list(dict.fromkeys(payload["related_files"]))
+            task["related_files"] = _file_list(payload["related_files"], task["related_files"])
 
     def _handle_task_deleted(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -297,6 +329,8 @@ class TaskStateReducer:
         """Handle SUBTASK_* events - manage subtask lifecycle."""
         payload = event.payload
         subtask_id = payload.get("node_id")
+        if subtask_id is not None and not isinstance(subtask_id, str):
+            return
         subtasks = task.setdefault("subtasks", {})
         sub = subtasks.setdefault(
             subtask_id,
@@ -430,7 +464,7 @@ class TaskStateReducer:
                 continue
             queue.setdefault(owner, []).append(task_id)
         for task_ids in queue.values():
-            task_ids.sort(key=lambda item: (-int(tasks[item].get("priority", 0)), item))
+            task_ids.sort(key=lambda item: (-task_priority(tasks[item]), item))
         return dict(sorted(queue.items()))
 
     def _finalize(
@@ -441,14 +475,17 @@ class TaskStateReducer:
         handoffs: list[dict[str, Any]],
     ) -> dict[str, Any]:
         queue = self._agent_queue(tasks)
+        # Stored snapshots sort JSON keys, so dict order is creation order only on a
+        # full replay. Ordering by activity gives both paths the same, useful order.
+        recent = sorted(tasks.items(), key=lambda item: task_last_activity(item[1]))
         return {
             "tasks": tasks,
             "dependencies": dependencies,
             "handoffs": handoffs,
             "agent_queue": queue,
             "open_task_ids": [
-                task_id for task_id, task in tasks.items() if task["status"] not in {"completed", "failed", "deleted"}
+                task_id for task_id, task in recent if task["status"] not in {"completed", "failed", "deleted"}
             ],
-            "completed_task_ids": [task_id for task_id, task in tasks.items() if task["status"] == "completed"],
-            "deleted_task_ids": [task_id for task_id, task in tasks.items() if task["status"] == "deleted"],
+            "completed_task_ids": [task_id for task_id, task in recent if task["status"] == "completed"],
+            "deleted_task_ids": [task_id for task_id, task in recent if task["status"] == "deleted"],
         }

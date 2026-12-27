@@ -39,7 +39,9 @@ from allbrain.server.tools._shared import (
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools._tasks import (
     append_selection_decision,
-    get_task_or_raise,
+    get_open_task_or_raise,
+    load_known_tasks,
+    observability_project_and_limit,
 )
 from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.server.tools.projections import split_dangling_edges
@@ -54,6 +56,9 @@ _DEFAULT_PEER_SCORES: dict[str, int] = {
     "testing": 10,
     "architecture": 10,
     "reasoning": 10,
+    "design": 10,
+    "review": 10,
+    "research": 10,
 }
 _STRUCTURED_HANDOFF_FIELDS = (
     "modified_files",
@@ -181,6 +186,9 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("create_task")
     data = CreateTaskInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
+    agent_id = data.agent_id or context.agent_name
+    if data.enqueue and not agent_id:
+        raise UserInputError("agent_id is required when enqueue=true and context has no agent")
     task_id = data.task_id or TaskStateReducer.new_task_id()
     project = context.repository.get_project_by_path(context.project_path)
     with atomic_write(context) as db:
@@ -219,9 +227,6 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     maybe_auto_snapshot(context, project_path=context.project_path)
     payload = event_to_read(event).model_dump(mode="json")
     if data.enqueue:
-        agent_id = data.agent_id or context.agent_name
-        if not agent_id:
-            raise UserInputError("agent_id is required when enqueue=true and context has no agent")
         queue_item = QueueCoordinator(context).enqueue_task(
             task_id=task_id,
             goal=data.goal,
@@ -245,7 +250,7 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     if project is None or project.id is None:
         raise UserInputError("project does not exist")
     task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
-    task = get_task_or_raise(task_state, data.task_id)
+    task = get_open_task_or_raise(task_state, data.task_id)
     assignment = _choose_assignment(
         context,
         task=task,
@@ -281,6 +286,7 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             task_hint=task.get("goal"),
             _session=db,
         )
+        QueueCoordinator(context).manager.route_queued_task(db, data.task_id, assignment["agent_id"])
         audit_tool_call(
             context,
             tool_name="assign_task",
@@ -299,9 +305,25 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     )
 
 
+def _check_new_dependency(task_state: dict[str, Any], task_id: str, depends_on: str) -> None:
+    """Refuse an edge that would make tasks wait for each other forever."""
+    needs: dict[str, set[str]] = {}
+    for edge in task_state.get("dependencies", []):
+        needs.setdefault(str(edge.get("task_id")), set()).add(str(edge.get("depends_on")))
+    pending, seen = [depends_on], set()
+    while pending:
+        current = pending.pop()
+        if current == task_id:
+            raise UserInputError(f"{task_id} cannot depend on {depends_on}: that would be a dependency cycle")
+        if current not in seen:
+            seen.add(current)
+            pending.extend(needs.get(current, ()))
+
+
 @handle_tool_errors
 def add_task_dependency_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = TaskDependencyInput.model_validate(kwargs)
+    _check_new_dependency(load_known_tasks(context, data.task_id, data.depends_on), data.task_id, data.depends_on)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
         event = context.repository.append_event(
@@ -326,6 +348,7 @@ def add_task_dependency_impl(context: BrainContext, **kwargs: Any) -> ToolResult
 @handle_tool_errors
 def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = TaskPriorityInput.model_validate(kwargs)
+    load_known_tasks(context, data.task_id)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
         event = context.repository.append_event(
@@ -337,6 +360,7 @@ def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResul
             importance=data.new,
             _session=db,
         )
+        QueueCoordinator(context).manager.set_queued_priority(db, data.task_id, data.new)
         audit_tool_call(
             context,
             tool_name="change_task_priority",
@@ -422,7 +446,10 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     if project is None or project.id is None:
         raise UserInputError("project does not exist")
     task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
-    task = get_task_or_raise(task_state, data.task_id)
+    task = get_open_task_or_raise(task_state, data.task_id)
+    holder = QueueCoordinator(context).manager.lease_holder(data.task_id)
+    if holder is not None and holder != data.from_agent:
+        raise UserInputError(f"{holder} is working on {data.task_id}; only a handoff from {holder} can move it")
     recommendation = _recommend_handoff(
         context,
         task=task,
@@ -473,7 +500,7 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
 @handle_tool_errors
 def get_task_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    limit = int(kwargs.get("limit", 5000) or 5000)
+    _project_path, limit = observability_project_and_limit(context, kwargs)
     bound_session_id = bind_session_id(context, None)
     project = context.repository.get_project_by_path(context.project_path)
     if project is None or project.id is None:
@@ -494,6 +521,7 @@ def get_task_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("update_task")
     data = UpdateTaskInput.model_validate(kwargs)
+    load_known_tasks(context, data.task_id)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
         event = context.repository.append_event(
@@ -525,6 +553,7 @@ def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def delete_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("delete_task")
     data = DeleteTaskInput.model_validate(kwargs)
+    load_known_tasks(context, data.task_id, include_quarantined=True)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
         event = context.repository.append_event(

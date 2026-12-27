@@ -6,6 +6,7 @@ import contextlib
 import logging
 from contextvars import ContextVar
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from git.exc import GitCommandError
@@ -18,6 +19,7 @@ from allbrain.models.schemas import (
     UserInputError,
     WorkSummaryInput,
 )
+from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.security.redaction import sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
@@ -399,6 +401,19 @@ def _git_info_single(
     return ToolResult(ok=False, error=f"unknown info_type: {info_type}")
 
 
+def _project_paths(context: BrainContext, paths: list[str] | None) -> list[str] | None:
+    """Refuse paths outside the project; git would only answer with an empty result."""
+    if paths is None:
+        return None
+    root = Path(context.project_path).resolve()
+    checked = []
+    for path in paths:
+        if "\x00" not in path and Path(path).is_absolute() and Path(path).resolve().is_relative_to(root):
+            path = Path(path).resolve().relative_to(root).as_posix()
+        checked.append(validate_relative_project_path(path))
+    return checked
+
+
 @handle_tool_errors
 def git_info_impl(
     context: BrainContext,
@@ -411,6 +426,7 @@ def git_info_impl(
     paths: list[str] | None = None,
 ) -> ToolResult:
     info_type_lower = _validate_info_type(info_type)
+    paths = _project_paths(context, paths)
     extra_kwargs: dict[str, Any] = {}
     if include_diff:
         extra_kwargs["include_diff"] = include_diff
@@ -467,7 +483,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             limit: Max commits to return (default 100). Work summaries report
                 ``truncated=true`` when more commits exist in the time window.
             since: Optional inclusive ISO timestamp for "work_summary".
-            until: Optional exclusive ISO timestamp for "work_summary".
+            until: Optional inclusive ISO timestamp for "work_summary".
             include_diff: When true, include full diff text in "status", "context", or "all"
                 (default False to prevent context-bombing).
             paths: Optional list of pathspecs to restrict the git operation to.

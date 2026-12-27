@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from allbrain.domains.analysis.world import WorldModel
+from allbrain.domains.analysis.world import EnvironmentTracker, WorldModel
 from allbrain.domains.reasoning.scenarios import ScenarioAnalysis, ScenarioEngine
 from allbrain.events import EventType
 from allbrain.models.schemas import (
@@ -88,7 +88,7 @@ def generate_scenarios_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = GenerateScenariosInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     engine = ScenarioEngine()
     current_state = world_model.observe()
     context.repository.append_event(
@@ -115,7 +115,7 @@ def evaluate_scenarios_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = EvaluateScenariosInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     engine = ScenarioEngine()
     current_state = world_model.observe()
     context.repository.append_event(
@@ -183,8 +183,8 @@ def register_tools(mcp, context: BrainContext) -> None:
     ) -> dict[str, Any]:
         """Score a set of custom scenarios for a given action.
 
-        Accepts user-defined scenarios (each with a description, context, and outcome
-        details) and returns estimated probabilities and risk scores for each. Unlike
+        Accepts user-defined scenarios (each a set of changes to the current world
+        state) and returns estimated probabilities and risk scores for each. Unlike
         `generate_scenarios` which auto-generates scenarios, this lets you test your
         own hypotheses.
 
@@ -196,8 +196,11 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Args:
             action: The action the scenarios relate to.
-            scenarios: List of custom scenario dicts to evaluate, each containing at
-                      minimum 'description' and optionally 'context' and 'outcome'.
+            scenarios: List of custom scenario dicts. All keys are optional: 'name',
+                'description', 'confidence' (0-1, default 0.25), and the changes to the
+                current world state: 'environment_state_overlay' (dict),
+                'environment_state_remove' (list), 'resources_overlay' (dict),
+                'resources_remove' (list). Without changes a scenario scores like today's state.
             limit: Max events to consider (default 5000).
 
         Returns:

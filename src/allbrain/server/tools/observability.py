@@ -52,6 +52,8 @@ def replay_workflow_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             step_count = int(step_count)
         except (TypeError, ValueError) as exc:
             raise UserInputError(f"invalid step_count: {exc}") from exc
+    if cursor < 0 or (step_count is not None and step_count < 1):
+        raise UserInputError("cursor must be at least 0 and step_count at least 1")
     replay = ObservabilityAPI().replay(
         events,
         workflow_id=kwargs.get("workflow_id"),
@@ -287,7 +289,8 @@ def register_tools(mcp, context: BrainContext) -> None:
             cursor: Starting cursor position for replay (default 0). Only used when
                 view is "replay".
             step_count: Number of steps to replay (None = all). Only used when view
-                is "replay".
+                is "replay". The final state covers all of them; the answer holds at most
+                the newest 200 frames, `frames_omitted` counts the rest.
             deterministic: Whether to enforce seeded deterministic replay (default
                 True). Only used when view is "replay".
             limit: Max events to process (default 5000).
@@ -306,6 +309,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             step_count=step_count,
             deterministic=deterministic,
             limit=limit,
+            include_exports=include_exports,
         )
         return result.model_dump(mode="json")
 

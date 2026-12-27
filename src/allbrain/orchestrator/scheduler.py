@@ -6,6 +6,7 @@ from allbrain.models.schemas import EventRead
 from allbrain.orchestrator.capabilities import CapabilityRegistry
 from allbrain.orchestrator.metrics import AgentPerformanceReducer
 from allbrain.orchestrator.scoring import SchedulerV1
+from allbrain.orchestrator.task_state import task_priority
 
 
 class DeterministicScheduler:
@@ -50,7 +51,7 @@ class DeterministicScheduler:
         capability = self.registry.score(agent_id, task.get("kind") or "implementation") * 6
         queue_size = len(task_state.get("agent_queue", {}).get(agent_id, []))
         availability = max(0, 20 - queue_size * 5)
-        priority_bonus = int(task.get("priority") or 0) * 4
+        priority_bonus = task_priority(task) * 4
         breakdown = {
             "capability": capability,
             "availability": availability,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
 from allbrain.domains.analysis.attention.reducer import AttentionReducer
@@ -57,6 +59,12 @@ from allbrain.domains.reasoning.uncertainty.projection import UncertaintyProject
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
+logger = logging.getLogger(__name__)
+
+# Every frame holds a copy of the whole state, so frames for a long history would be the square of it.
+_MAX_FRAMES = 200
+_MAX_FRAMES_CHARS = 2_000_000
+
 
 class EventReplayEngine:
     def replay(
@@ -67,8 +75,12 @@ class EventReplayEngine:
         step_count: int | None = None,
         deterministic: bool = True,
     ) -> dict[str, Any]:
+        """Replay events up to ``cursor + step_count`` (or all). ``final_state`` covers every one of them;
+        ``frames`` holds the newest steps that fit and ``frames_omitted`` counts the ones left out."""
         ordered = self._ordered(events, deterministic=deterministic)
         end = len(ordered) if step_count is None else min(len(ordered), cursor + step_count)
+        requested = max(0, end - cursor)
+        cursor = max(cursor, end - _MAX_FRAMES)
         state: dict[str, Any] = {
             "tasks": {},
             "decisions": [],
@@ -290,20 +302,7 @@ class EventReplayEngine:
             ("tradeoff", TradeoffReducer()),
             ("value_alignment", ValueAlignmentReducer()),
         ]
-        event_buffers: dict[str, list[EventRead]] = {
-            "collaboration": [],
-            "learning": [],
-            "governance": [],
-            "runtime_core": [],
-            "world": [],
-            "counterfactual": [],
-            "scenarios": [],
-            "foresight": [],
-            "meta_reasoning": [],
-            "uncertainty": [],
-            "knowledge_gaps": [],
-            "information_seeking": [],
-        }
+        event_buffers: dict[str, list[EventRead]] = {key: [] for _matches, key, _rebuild in _BUFFER_DISPATCH}
         for event in ordered[:cursor]:
             _ingest_pre_cursor(state, event, reducers, event_buffers)
         _flush_pre_cursor(state, reducers, event_buffers, cursor)
@@ -319,7 +318,14 @@ class EventReplayEngine:
                     "state": _copy_state(state),
                 }
             )
-        return {"cursor": end, "has_more": end < len(ordered), "frames": frames, "final_state": _copy_state(state)}
+        frames = _newest_frames(frames)
+        return {
+            "cursor": end,
+            "has_more": end < len(ordered),
+            "frames": frames,
+            "frames_omitted": requested - len(frames),
+            "final_state": _copy_state(state),
+        }
 
     def diff(self, left: list[EventRead], right: list[EventRead]) -> dict[str, Any]:
         left_state = self.replay(left)["final_state"]
@@ -343,88 +349,21 @@ class EventReplayEngine:
         event_buffers: dict[str, list[EventRead]],
     ) -> None:
         _apply_reducers(state, event, reducers)
-        if str(getattr(event, "type", "")) == EventType.BELIEF_DRIFT_DETECTED.value:
-            payload = getattr(event, "payload", None)
-            if isinstance(payload, dict):
-                context_key = payload.get("context_key", "default")
-                if not isinstance(context_key, str) or not context_key:
-                    context_key = "default"
-                prev = state["drift"].get(context_key, {"context_key": context_key, "count": 0})
-                state["drift"][context_key] = {"context_key": context_key, "count": int(prev.get("count", 0)) + 1}
-        task_id = event.payload.get("task_id")
-        if isinstance(task_id, str) and task_id:
-            task = state["tasks"].setdefault(task_id, {"task_id": task_id, "status": "unknown"})
-            if event.type == EventType.TASK_CREATED.value:
-                task["status"] = "created"
-                task["goal"] = event.payload.get("goal")
-            elif event.type == EventType.TASK_ASSIGNED.value:
-                task["status"] = "assigned"
-                task["agent_id"] = event.payload.get("agent_id") or event.agent_id
-            elif event.type == EventType.TASK_STARTED.value:
-                task["status"] = "started"
-            elif event.type == EventType.TASK_COMPLETED.value:
-                task["status"] = "completed"
-            elif event.type == EventType.TASK_FAILED.value:
-                task["status"] = "failed"
-                task["failure"] = event.payload.get("reason") or event.payload.get("error")
-                state["failures"].append({"task_id": task_id, "event_id": event.id, "reason": task["failure"]})
-            elif event.type == EventType.TASK_BLOCKED.value:
-                task["status"] = "blocked"
-        if _is_collaboration_event(event):
-            event_buffers["collaboration"].append(event)
-            state["collaboration"] = CollaborationStateBuilder().build(event_buffers["collaboration"])
-        if _is_learning_event(event):
-            event_buffers["learning"].append(event)
-            learning_state = LearningStateBuilder().build(event_buffers["learning"])
-            state["organizational_learning"] = learning_state
-            state["recommendations"] = learning_state["recommendations"]
-            state["policy_updates"] = learning_state["policy_updates"]
-        if _is_governance_event(event):
-            event_buffers["governance"].append(event)
-            state["governance"] = GovernanceStateBuilder().build(event_buffers["governance"])
-        if _is_runtime_core_event(event):
-            event_buffers["runtime_core"].append(event)
-            state["runtime_core"] = RuntimeCoreStateBuilder().build(event_buffers["runtime_core"])
-        if _is_world_event(event):
-            event_buffers["world"].append(event)
-            state["world"] = WorldStateBuilder().build(event_buffers["world"])
-        if _is_counterfactual_event(event):
-            event_buffers["counterfactual"].append(event)
-            state["counterfactual"] = CounterfactualProjection().build(event_buffers["counterfactual"])
-        if _is_scenario_event(event):
-            event_buffers["scenarios"].append(event)
-            state["scenarios"] = ScenarioProjection().build(event_buffers["scenarios"])
-        if _is_foresight_event(event):
-            event_buffers["foresight"].append(event)
-            state["foresight"] = ForesightProjection().build(event_buffers["foresight"])
-        if _is_meta_reasoning_event(event):
-            event_buffers["meta_reasoning"].append(event)
-            state["reasoning"] = MetaReasoningProjection().build(event_buffers["meta_reasoning"])
-        if _is_uncertainty_event(event):
-            event_buffers["uncertainty"].append(event)
-            state["uncertainty"] = UncertaintyProjection().build(event_buffers["uncertainty"])
-        if _is_knowledge_gap_event(event):
-            event_buffers["knowledge_gaps"].append(event)
-            state["knowledge_gaps"] = _build_knowledge_gap_projection(event_buffers["knowledge_gaps"])
-        if _is_information_seeking_event(event):
-            event_buffers["information_seeking"].append(event)
-            state["information_seeking"] = InformationSeekingProjection().build(event_buffers["information_seeking"])
-        if not _is_known_event(event.type):
-            state.setdefault("unknown_events", []).append({"id": event.id, "type": event.type})
-            foundations = state.setdefault(
-                "foundations",
-                {"ordering": "uuid7", "payload_version": 1, "unknown_event_count": 0},
-            )
-            foundations["unknown_event_count"] = int(foundations.get("unknown_event_count", 0)) + 1
-        if event.type == EventType.SELECTION_DECISION.value:
-            state["decisions"].append(
-                {
-                    "task_id": event.payload.get("task_id"),
-                    "agent_id": event.payload.get("agent_id"),
-                    "total_score": event.payload.get("total_score"),
-                    "event_id": event.id,
-                }
-            )
+        _apply_pre_cursor_state(state, event)
+        for matches, buffer_key, rebuild in _BUFFER_DISPATCH:
+            if matches(event):
+                event_buffers[buffer_key].append(event)
+                _rebuild_buffer(state, event_buffers[buffer_key], rebuild)
+
+
+def _newest_frames(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the newest frames that fit in ``_MAX_FRAMES_CHARS``, at least one."""
+    size = 0
+    for position in range(len(frames) - 1, -1, -1):
+        size += len(json.dumps(frames[position], default=str))
+        if size > _MAX_FRAMES_CHARS:
+            return frames[min(position + 1, len(frames) - 1) :]
+    return frames
 
 
 def _is_collaboration_event(event: EventRead) -> bool:
@@ -805,9 +744,41 @@ def _apply_reducers(
     first_pass = "default" not in state.get("workspace", {})
     event_type = str(getattr(event, "type", ""))
     for key, reducer in reducers:
-        reducer.apply(event)
+        _apply_reducer(reducer, event)
         if first_pass or _should_snapshot_reducer(key, reducer, event_type):
-            state[key] = reducer.all_snapshots()
+            _snapshot_reducer(state, key, reducer)
+
+
+def _apply_reducer(reducer: Any, event: EventRead) -> None:
+    """Skip an event the reducer cannot read: payloads are free-form and the log is append-only,
+    so one wrong value would otherwise end every later replay."""
+    try:
+        reducer.apply(event)
+    except Exception as exc:
+        logger.warning("%s skipped event %s: %s", type(reducer).__name__, event.id, type(exc).__name__)
+
+
+def _snapshot_reducer(state: dict[str, Any], key: str, reducer: Any) -> None:
+    try:
+        state[key] = reducer.all_snapshots()
+    except Exception as exc:
+        logger.warning("%s cannot be summarised: %s", type(reducer).__name__, type(exc).__name__)
+
+
+def _rebuild_buffer(state: dict[str, Any], events: list[EventRead], rebuild: Any) -> None:
+    """Rebuild one view; if that fails, leave out the events that fail on their own."""
+
+    def rebuilds(target: dict[str, Any], items: list[EventRead]) -> bool:
+        try:
+            rebuild(target, items)
+        except Exception:
+            return False
+        return True
+
+    if not rebuilds(state, events):
+        events[:] = [event for event in events if rebuilds({}, [event])]
+        logger.warning("replay left out events it cannot read")
+        rebuilds(state, events)
 
 
 def _rebuild_learning_buffer(state: dict[str, Any], events: list[EventRead]) -> None:
@@ -931,7 +902,7 @@ def _ingest_pre_cursor(
     event_buffers: dict[str, list[EventRead]],
 ) -> None:
     for _key, reducer in reducers:
-        reducer.apply(event)
+        _apply_reducer(reducer, event)
     _apply_pre_cursor_state(state, event)
     for matches, buffer_key, _rebuild in _BUFFER_DISPATCH:
         if matches(event):
@@ -947,7 +918,7 @@ def _flush_pre_cursor(
     if cursor <= 0:
         return
     for key, reducer in reducers:
-        state[key] = reducer.all_snapshots()
+        _snapshot_reducer(state, key, reducer)
     for _matches, buffer_key, rebuild in _BUFFER_DISPATCH:
         if event_buffers[buffer_key]:
-            rebuild(state, event_buffers[buffer_key])
+            _rebuild_buffer(state, event_buffers[buffer_key], rebuild)

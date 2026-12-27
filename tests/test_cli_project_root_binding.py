@@ -1272,3 +1272,14 @@ def test_uninstall_boundaries_non_git_nested_and_disallowed_root(
     assert res_dis.exit_code == 0, res_dis.output
     assert "allbrain" not in json.loads((sub_dis / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
     assert "allbrain" in json.loads((outer_dis / ".mcp.json").read_text(encoding="utf-8")).get("mcpServers", {})
+
+
+def test_a_path_with_square_brackets_is_shown_in_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    root, sub = _make_repo(tmp_path / "work[old]")
+    _write_mcp_allbrain(sub, tmp_path / "shared.db")
+    noted = runner.invoke(cli_main.app, ["uninstall", "--claude", "--project", str(sub), "--dry-run"])
+    assert f"git root ({root.resolve()})" in noted.output
+    missing = tmp_path / "a[b].jsonl"
+    refused = runner.invoke(cli_main.app, ["import", str(missing), "--project", str(root)])
+    assert str(missing) in refused.output

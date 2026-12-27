@@ -28,9 +28,6 @@ if TYPE_CHECKING:
 
     from allbrain.storage.db_inspect import DatabaseReport
 
-# inspect_database has no separate state for this; the hint is its documented answer.
-_CHANGING_HINT = "The database is changing, try again."
-
 
 @dataclass(frozen=True)
 class DatabaseCheck:
@@ -193,7 +190,9 @@ def hook_refusal(event: str, report: DatabaseReport) -> tuple[dict[str, Any], in
 
     A database that kept changing while it was read is only busy, so that call is skipped.
     """
-    if report.hint == _CHANGING_HINT:
+    from allbrain.storage.db_inspect import CHANGING_HINT
+
+    if report.hint == CHANGING_HINT:
         return {"event": event, "ok": True, "skipped": True, "reason": report.hint}, 0
     body = {
         "event": event,

@@ -253,12 +253,14 @@ async def test_detect_conflicts_passes_threshold() -> None:
 async def test_connect_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     import allbrain_sdk.client as client_mod
 
-    transport_calls: list[tuple[str, list[str], str | None]] = []
+    transport_calls: list[tuple[str, list[str], str | None, dict[str, str] | None]] = []
     lifecycle_events: list[str] = []
 
     class DummyTransport:
-        def __init__(self, command: str, args: list[str], cwd: str | None = None) -> None:
-            transport_calls.append((command, args, cwd))
+        def __init__(
+            self, command: str, args: list[str], env: dict[str, str] | None = None, cwd: str | None = None
+        ) -> None:
+            transport_calls.append((command, args, cwd, env))
 
     class DummyFastMCPClient:
         def __init__(self, transport: object, *, timeout: float) -> None:
@@ -274,6 +276,8 @@ async def test_connect_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(client_mod, "StdioTransport", DummyTransport)
     monkeypatch.setattr(client_mod, "Client", DummyFastMCPClient)
+    monkeypatch.setenv("ALLBRAIN_ALLOWED_PROJECT_ROOTS", "roots")
+    monkeypatch.setenv("ALLBRAIN_DATABASE_URL", "sqlite:///other.db")
 
     async with AllBrainClient(
         project="proj",
@@ -289,15 +293,18 @@ async def test_connect_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert client._client is None
     assert lifecycle_events == ["enter", "exit"]
-    cmd, args, cwd = transport_calls[0]
+    cmd, args, cwd, env = transport_calls[0]
+    assert env == {"ALLBRAIN_ALLOWED_PROJECT_ROOTS": "roots"}
     assert cmd == "uv"
     assert "--tool-profile" in args and "full" in args
     assert "--db-path" in args and "db.sqlite" in args
     assert cwd == "srv"
 
     # Explicit connect/close
+    monkeypatch.delenv("ALLBRAIN_ALLOWED_PROJECT_ROOTS")
     client2 = AllBrainClient(project=".", agent="worker-2")
     await client2.connect()
+    assert transport_calls[1][3] is None
     assert client2._client is not None
     await client2.close()
     assert client2._client is None

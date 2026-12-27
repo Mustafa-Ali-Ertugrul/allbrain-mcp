@@ -7,10 +7,26 @@ helpers that were previously copy-pasted into 13+ test modules.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
 
 from allbrain.server import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+
+
+def service_url(name: str) -> str:
+    """URL of a test server from the environment; the tests wipe it, so only this machine is accepted."""
+    url = os.environ.get(name)
+    if not url:
+        pytest.skip(f"{name} is not configured")
+    # "?" and "#" can name another server, and not every library reads them the same way.
+    if urlsplit(url).hostname not in {"localhost", "127.0.0.1", "::1"} or "?" in url or "#" in url:
+        # The URL can contain a password, so it is not shown.
+        pytest.fail(f"{name} must point to localhost, without ? or #: these tests delete data")
+    return url
 
 
 def make_context(

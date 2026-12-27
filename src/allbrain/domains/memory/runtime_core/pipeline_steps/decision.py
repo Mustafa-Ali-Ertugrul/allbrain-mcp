@@ -102,12 +102,13 @@ class DecisionPreparationStep:
         task_id = state.decomposition["task_id"]
         objective = state.objective
         caused_by = state.last_event_id
+        goal = next((objective[key] for key in ("goal", "description", "title") if objective.get(key)), task_id)
         state.publish(
             type=EventType.TASK_CREATED.value,
             payload={
                 "run_id": state.run_id,
                 "task_id": task_id,
-                "goal": objective.get("goal") or task_id,
+                "goal": goal,
                 "kind": objective.get("kind", "implementation"),
                 "related_files": objective.get("related_files", []),
                 "priority": int(objective.get("priority", 3) or 3),

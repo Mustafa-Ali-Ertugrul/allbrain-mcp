@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
@@ -10,17 +10,16 @@ from allbrain.domains.collaboration.agents.queues import SQLiteTaskQueue
 from allbrain.domains.collaboration.workflow.models import TaskNode
 from allbrain.storage import BrainRepository, create_engine_for_url, init_db
 from allbrain.storage.database import open_session
+from tests._helpers import service_url
 
 
 @pytest.mark.asyncio
 async def test_postgres_repository_and_queue_contract() -> None:
-    database_url = os.environ.get("ALLBRAIN_TEST_POSTGRES_URL")
-    if not database_url:
-        pytest.skip("ALLBRAIN_TEST_POSTGRES_URL is not configured")
+    database_url = service_url("ALLBRAIN_TEST_POSTGRES_URL")
     engine = create_engine_for_url(database_url)
     init_db(engine)
     repository = BrainRepository(engine)
-    project = "/tmp/allbrain-postgres-contract"
+    project = f"/tmp/allbrain-postgres-{uuid4().hex}"
     session = repository.create_session(project, "postgres-agent")
 
     event = repository.append_event(
@@ -37,7 +36,7 @@ async def test_postgres_repository_and_queue_contract() -> None:
     item = QueueItem(
         node=TaskNode(node_id="pg-node", task_id="pg-task", goal="Exercise queue"),
         agent_id="postgres-agent",
-        workflow_id="pg-workflow",
+        workflow_id=f"pg-workflow-{uuid4().hex}",
     )
     await queue.enqueue(item)
     leased = await queue.dequeue(timeout=0)
@@ -51,9 +50,7 @@ async def test_postgres_repository_and_queue_contract() -> None:
 
 
 def test_postgres_project_index_is_case_insensitive_without_nocase() -> None:
-    database_url = os.environ.get("ALLBRAIN_TEST_POSTGRES_URL")
-    if not database_url:
-        pytest.skip("ALLBRAIN_TEST_POSTGRES_URL is not configured")
+    database_url = service_url("ALLBRAIN_TEST_POSTGRES_URL")
     engine = create_engine_for_url(database_url)
     try:
         init_db(engine)
@@ -71,18 +68,16 @@ def test_postgres_project_index_is_case_insensitive_without_nocase() -> None:
 
 
 def test_postgres_get_or_create_project_is_case_insensitive() -> None:
-    database_url = os.environ.get("ALLBRAIN_TEST_POSTGRES_URL")
-    if not database_url:
-        pytest.skip("ALLBRAIN_TEST_POSTGRES_URL is not configured")
+    database_url = service_url("ALLBRAIN_TEST_POSTGRES_URL")
     engine = create_engine_for_url(database_url)
     repository = BrainRepository(engine)
     try:
         init_db(engine)
-        project = "/tmp/allbrain-postgres-contract"
+        project = f"/tmp/allbrain-postgres-{uuid4().hex}"
         session = repository.create_session(project, "postgres-agent")
         assert session.project_id is not None
         with open_session(engine) as db:
-            found = repository.get_or_create_project(db, "/tmp/ALLBRAIN-POSTGRES-CONTRACT")
+            found = repository.get_or_create_project(db, project.replace("allbrain", "ALLBRAIN"))
         assert found.id == session.project_id
     finally:
         repository.close()

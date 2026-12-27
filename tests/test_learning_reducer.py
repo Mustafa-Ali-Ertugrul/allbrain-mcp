@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
+
 from allbrain.domains.learning.learning import (
     CapabilityLearningReducer,
     make_decayed_payload,
@@ -85,8 +87,7 @@ class TestCapabilityLearningReducer:
         )
         snap = r.snapshot(agent_id="a", task_type="t")
         assert snap.capability_score == 0.4
-        # last_delta is clamped to [0, 1], so negative delta becomes 0.0
-        assert snap.last_delta == 0.0
+        assert snap.last_delta == pytest.approx(-0.3)  # a decay shows as a decay
 
     def test_multiple_agents_isolation(self):
         r = CapabilityLearningReducer()

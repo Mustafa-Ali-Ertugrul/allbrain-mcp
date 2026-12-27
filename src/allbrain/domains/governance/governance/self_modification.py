@@ -164,7 +164,7 @@ class SelfModificationAuthorityEngine:
             decision = "escalate_to_supervision"
             reason = "autonomy_transition_exceeds_governance_band"
         elif (
-            risk_level == "high"
+            risk_level in ("high", "critical")
             or autonomy_assessment["autonomy_impact"] > 1
             or trajectory["trajectory_score"] < self.APPROVE_SCORE
             or alignment_report["alignment_score"] < self.APPROVE_SCORE
@@ -195,9 +195,11 @@ def _risk_level(proposals: list[dict[str, Any]]) -> str:
     order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
     selected = "low"
     for proposal in proposals:
-        risk = str(proposal.get("risk_level", "low"))
-        if order.get(risk, 0) > order[selected]:
-            selected = "high" if risk == "critical" else risk
+        risk = str(proposal.get("risk_level") or "low").strip().lower()
+        if risk not in order:
+            risk = "high"  # An unknown word must not count as harmless.
+        if order[risk] > order[selected]:
+            selected = risk
     return selected
 
 

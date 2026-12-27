@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import time
+
 from allbrain.domains.collaboration.agents.queue import QueueItem
 from allbrain.domains.collaboration.agents.queues.redis import RedisQueueStore, RedisTaskQueue
 
@@ -78,7 +81,11 @@ class RabbitMQTaskQueue(RedisTaskQueue):
     async def dequeue(self, timeout: float | None = None) -> QueueItem | None:
         queue = await self._ensure_amqp()
         if queue:
+            deadline = time.monotonic() + (timeout or 0)
             msg = await queue.get(fail=False, no_ack=False)
+            while msg is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+                msg = await queue.get(fail=False, no_ack=False)
             if msg:
                 item = QueueItem.model_validate_json(msg.body)
                 delivery_tag = msg.delivery_tag
@@ -105,6 +112,16 @@ class RabbitMQTaskQueue(RedisTaskQueue):
                 await message.nack(requeue=requeue)
                 return
         await super().nack(item, requeue=requeue, reason=reason)
+
+    async def recover_expired(self) -> int:
+        if self._amqp_url and HAS_AIO_PIKA:
+            return 0  # the broker itself redelivers messages of a lost connection
+        return await super().recover_expired()
+
+    def qsize(self) -> int:
+        if self._amqp_url and HAS_AIO_PIKA:
+            raise NotImplementedError("RabbitMQ cannot report the queue size here")
+        return super().qsize()
 
     def capabilities(self) -> dict[str, object]:
         cap: dict[str, object] = {

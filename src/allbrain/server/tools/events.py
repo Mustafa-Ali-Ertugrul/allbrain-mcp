@@ -23,6 +23,7 @@ from allbrain.models.schemas import (
     UserInputError,
 )
 from allbrain.security.quarantine import (
+    is_quarantined,
     mark_quarantined,
     scan_prompt_injection,
 )
@@ -38,7 +39,7 @@ from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.server.tools.projections import canonical_open_task_ids
 from allbrain.storage._json import loads as _loads_json
-from allbrain.storage.database import open_write_session
+from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,9 @@ def _effective_exclude_types(data: ListEventsInput) -> set[str] | None:
     return excluded or None
 
 
+_SUMMARY_PAGE_SIZE = 5000
+
+
 def _needs_filtered_summary(data: ListEventsInput, promoted_ids: set[str] | None) -> bool:
     return (
         (not data.include_quarantined and promoted_ids is not None)
@@ -142,6 +146,15 @@ def _scan_raw_batch_quarantine(raw_events: Any) -> set[int]:
     }
 
 
+def _writer_session_id(context: BrainContext, data: SaveEventInput) -> int:
+    """Return the session an event is stored under; a quarantined one always stays with its real writer.
+
+    ``promote_event`` refuses the author. Under another agent's session the author could release it.
+    """
+    session_id = bind_session_id(context, data.session_id)
+    return bind_session_id(context, None) if is_quarantined(data.payload) else session_id
+
+
 def _prepare_batch_events(
     context: BrainContext,
     events_list: list[dict[str, Any]],
@@ -162,7 +175,7 @@ def _prepare_batch_events(
             from allbrain.events.relations import KnowledgeRelationRetraction
 
             KnowledgeRelationRetraction.model_validate(data.payload)
-        prepared.append((data, bind_session_id(context, data.session_id)))
+        prepared.append((data, _writer_session_id(context, data)))
     return prepared
 
 
@@ -395,7 +408,7 @@ def _completed_task_warning(event_type: str, task_id: str, task_view: dict[str, 
         f"task_id {task_id!r} was already completed; this task_updated reopens it. "
         "If this is new work, start a new task_id with task_started instead."
     )
-    open_ids = canonical_open_task_ids(task_view)[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+    open_ids = canonical_open_task_ids(task_view)[-_ORPHAN_TASK_OPEN_HINT_LIMIT:]
     if open_ids:
         return f"{base} {_open_task_hint(open_ids)}If you are continuing one of them, reuse its task_id instead."
     return base
@@ -408,10 +421,16 @@ def _task_event_warnings(context: BrainContext, data: SaveEventInput) -> list[st
     prior task_completed is never an orphan, so the two checks are exclusive.
     The projection is loaded only when such a prior completion exists.
     """
-    if data.type not in ("task_completed", "task_updated"):
+    if data.type not in ("task_started", "task_completed", "task_updated"):
         return []
     task_id = data.payload.get("task_id")
     if not isinstance(task_id, str) or not task_id:
+        return []
+    if _has_prior_task_event(context, task_id, ("task_deleted",)):
+        task = (_load_task_view(context).get("tasks") or {}).get(task_id)
+        if isinstance(task, dict) and task.get("status") == "deleted":
+            return [f"task_id {task_id!r} was deleted and stays deleted; use a new task_id for this work"]
+    if data.type == "task_started":
         return []
     if _has_prior_task_event(context, task_id, ("task_completed",)):
         task_view = _load_task_view(context)
@@ -423,8 +442,8 @@ def _task_event_warnings(context: BrainContext, data: SaveEventInput) -> list[st
 
 
 def _open_task_hint_ids(context: BrainContext) -> list[str]:
-    """Return up to a few open task IDs, from the same projection resume_project reads."""
-    return canonical_open_task_ids(_load_task_view(context))[:_ORPHAN_TASK_OPEN_HINT_LIMIT]
+    """Return the few most recently active open task IDs, from the same projection resume_project reads."""
+    return canonical_open_task_ids(_load_task_view(context))[-_ORPHAN_TASK_OPEN_HINT_LIMIT:]
 
 
 @handle_tool_errors
@@ -465,7 +484,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         from allbrain.events.relations import KnowledgeRelationRetraction
 
         KnowledgeRelationRetraction.model_validate(data.payload)
-    bound_session_id = bind_session_id(context, data.session_id)
+    bound_session_id = _writer_session_id(context, data)
     warnings = _task_event_warnings(context, data)
 
     with open_write_session(context.repository.engine) as db:
@@ -498,8 +517,64 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         result_data = event_to_read(event).model_dump(mode="json")
     if warnings:
         result_data["warnings"] = warnings
-    maybe_auto_snapshot(context, project_path=context.project_path)
+    try:
+        maybe_auto_snapshot(context, project_path=context.project_path)
+    except Exception:  # The event is stored; reporting a failure would make the agent save it again.
+        logger.warning("Automatic snapshot failed after save_event", exc_info=True)
+        result_data.setdefault("warnings", []).append("auto_snapshot_failed")
     return ToolResult(ok=True, data=result_data)
+
+
+def _read_event_page(
+    context: BrainContext, data: ListEventsInput, promoted_ids: set[str] | None, **page: Any
+) -> tuple[list[Any], bool, str | None]:
+    """Return the visible events of one stored page, whether more follow, and where the next page starts."""
+    events, more = context.repository.list_events_paginated(
+        project_path=context.project_path,
+        session_id=data.session_id,
+        agent_id=data.agent_id,
+        type=data.type,
+        types=data.types,
+        exclude_types=_effective_exclude_types(data),
+        file_path=data.file_path,
+        text_query=data.text_query,
+        branch=data.branch,
+        since=data.since,
+        until=data.until,
+        **page,
+    )
+    next_cursor = events[-1].id if (more and events) else None
+    visible = _filter_visible_page(events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids)
+    return visible, more, next_cursor
+
+
+def _filtered_summary(context: BrainContext, data: ListEventsInput, promoted_ids: set[str] | None) -> dict[str, Any]:
+    """Count events page by page, so quarantine and every filter apply to the whole history."""
+    total = 0
+    by_type: dict[str, int] = {}
+    by_agent: dict[str, int] = {}
+    by_date: dict[str, int] = {}
+    first_at = last_at = cursor = None
+    more = True
+    while more:
+        events, more, cursor = _read_event_page(context, data, promoted_ids, cursor=cursor, limit=_SUMMARY_PAGE_SIZE)
+        for event in events:
+            total += 1
+            by_type[event.type] = by_type.get(event.type, 0) + 1
+            agent = event.agent_id or "unknown"
+            by_agent[agent] = by_agent.get(agent, 0) + 1
+            day = event.created_at.date().isoformat()
+            by_date[day] = by_date.get(day, 0) + 1
+            first_at = first_at or event.created_at
+            last_at = event.created_at
+    return {
+        "total": total,
+        "by_type": by_type,
+        "by_agent": by_agent,
+        "by_date": by_date,
+        "first_event_at": first_at,
+        "last_event_at": last_at,
+    }
 
 
 @handle_tool_errors
@@ -519,47 +594,9 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         if not data.include_quarantined
         else None
     )
-    exclude_types = _effective_exclude_types(data)
-
     if data.summary:
         if _needs_filtered_summary(data, promoted_ids):
-            # Preserve quarantine filtering and extended SQL filters on summaries.
-            all_events = context.repository.list_events_paginated(
-                project_path=context.project_path,
-                session_id=data.session_id,
-                agent_id=data.agent_id,
-                type=data.type,
-                types=data.types,
-                exclude_types=exclude_types,
-                file_path=data.file_path,
-                text_query=data.text_query,
-                branch=data.branch,
-                since=data.since,
-                until=data.until,
-                cursor=None,
-                limit=50000,
-            )[0]
-            visible = _filter_visible_page(
-                all_events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids
-            )
-            _total = len(visible)
-            _by_type: dict[str, int] = {}
-            _by_agent: dict[str, int] = {}
-            _by_date: dict[str, int] = {}
-            for e in visible:
-                _by_type[e.type] = _by_type.get(e.type, 0) + 1
-                agent = e.agent_id or "unknown"
-                _by_agent[agent] = _by_agent.get(agent, 0) + 1
-                day = e.created_at.date().isoformat()
-                _by_date[day] = _by_date.get(day, 0) + 1
-            summary = {
-                "total": _total,
-                "by_type": _by_type,
-                "by_agent": _by_agent,
-                "by_date": _by_date,
-                "first_event_at": visible[0].created_at if visible else None,
-                "last_event_at": visible[-1].created_at if visible else None,
-            }
+            summary = _filtered_summary(context, data, promoted_ids)
         else:
             summary = context.repository.summarize_events(
                 project_path=context.project_path,
@@ -572,24 +609,10 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             )
         result_data: Any = ListEventsSummary.model_validate(summary).model_dump(mode="json")
     else:
-        events, has_more = context.repository.list_events_paginated(
-            project_path=context.project_path,
-            session_id=data.session_id,
-            agent_id=data.agent_id,
-            type=data.type,
-            types=data.types,
-            exclude_types=exclude_types,
-            file_path=data.file_path,
-            text_query=data.text_query,
-            branch=data.branch,
-            since=data.since,
-            until=data.until,
-            cursor=data.cursor,
-            limit=data.limit,
-            order=data.order,
+        # A page of hidden events comes back empty with has_more=True; its cursor still moves on.
+        events, has_more, next_cursor = _read_event_page(
+            context, data, promoted_ids, cursor=data.cursor, limit=data.limit, order=data.order
         )
-        next_cursor = events[-1].id if (has_more and events) else None
-        events = _filter_visible_page(events, include_quarantined=data.include_quarantined, promoted_ids=promoted_ids)
         # Defense-in-depth: redact any secrets that may exist in stored
         # payloads (legacy or otherwise) before emitting the page, mirroring
         # get_event and the resource layer so list_events cannot leak existing
@@ -644,12 +667,21 @@ def review_quarantined_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("list_events")
     data = ReviewQuarantinedInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    events = context.repository.list_events(
-        project_path=context.project_path,
-        limit=data.limit * 5,
-    )
+    quarantined: list[Any] = []
+    cursor = None
+    more = True
+    while more and len(quarantined) < data.limit:
+        page, more = context.repository.list_events_paginated(
+            project_path=context.project_path,
+            text_query='"quarantined"',  # every quarantined payload holds this key; the flag itself decides below
+            cursor=cursor,
+            limit=500,
+            order="desc",
+        )
+        cursor = page[-1].id if page else None
+        quarantined.extend(e for e in page if e.quarantined)
+    quarantined = list(reversed(quarantined[: data.limit]))
     promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
-    quarantined = [e for e in events if getattr(e, "quarantined", False)]
     for e in quarantined:
         e.quarantined = e.id not in promoted_ids
     audit_tool_call(
@@ -658,7 +690,9 @@ def review_quarantined_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args={"limit": data.limit},
         session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data=[e.model_dump(mode="json") for e in quarantined[: data.limit]])
+    for event in quarantined:
+        event.payload = sanitize_payload(event.payload)
+    return ToolResult(ok=True, data=[e.model_dump(mode="json") for e in quarantined])
 
 
 @handle_tool_errors
@@ -671,7 +705,10 @@ def promote_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     target = context.repository.get_event(data.event_id)
     if project is None or target is None or target.project_id != project.id:
         return ToolResult(ok=False, error=f"Event {data.event_id} not found")
-    if target.agent_id == context.agent_name:
+    # agent_id is free text from the writer, so the session that wrote the event decides as well.
+    with open_session(context.repository.engine) as db:
+        author = context.repository.get_session(db, target.session_id) if target.session_id is not None else None
+    if context.agent_name in (target.agent_id, author.agent_name if author else None):
         return ToolResult(ok=False, error=f"Event {data.event_id} not found")
     from allbrain.events.schemas import EventType
 

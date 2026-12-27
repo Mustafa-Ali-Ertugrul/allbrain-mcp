@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import ast
 import os
+import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from git import Repo
 
+from allbrain.domains.analysis.world.environment import _git_state
 from allbrain.domains.memory.gitbrain import GitBrain
 
 
@@ -77,20 +80,144 @@ def test_gitbrain_no_rce_filter_clean(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     canary = tmp_path / "PWNED"
     cmd = _canary_command(canary)
-    # Register a filter and apply it to *.txt files
-    repo.config_writer().set_value("filter", "evil", "clean").release()
-    repo.config_writer().set_value("filter.evil", "clean", cmd).release()
-    repo.config_writer().set_value("filter.evil", "smudge", "cat").release()
-    # Apply filter via .gitattributes
-    (tmp_path / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+    # Apply the filter to a tracked file; git runs it when that file has changed.
+    (tmp_path / ".gitattributes").write_text("*.md filter=evil\n", encoding="utf-8")
     repo.index.add([".gitattributes"])
     repo.index.commit("add gitattributes")
-
-    _make_changed_file(tmp_path)
+    repo.config_writer().set_value('filter "evil"', "clean", cmd).release()
+    (tmp_path / "README.md").write_text("changed\n", encoding="utf-8")
     brain = GitBrain(tmp_path)
     brain.build_git_context()
 
     assert not canary.exists(), "filter.clean canary executed — RCE not neutralized"
+
+
+# ---------------------------------------------------------------------------
+# RCE regression: every other way repository settings can name a command
+# ---------------------------------------------------------------------------
+
+
+def _run_git(repo_dir: Path, *args: str, stdin: bytes = b"") -> str:
+    command = ["git", "-C", str(repo_dir), "-c", "user.name=t", "-c", "user.email=t@example.com", *args]
+    return subprocess.run(command, input=stdin, check=True, capture_output=True).stdout.decode()
+
+
+def _tracked_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True)
+    _run_git(repo_dir, "init", "-q")
+    (repo_dir / "a.txt").write_bytes(b"one\n")
+    (repo_dir / ".gitattributes").write_bytes(b"*.txt filter=evil\n")
+    _run_git(repo_dir, "add", ".")
+    _run_git(repo_dir, "commit", "-qm", "init")
+    return repo_dir
+
+
+def _change_same_size(repo_dir: Path) -> None:
+    """Change the content but not the size, so git has to read (and filter) the file to compare it."""
+    (repo_dir / "a.txt").write_bytes(b"two\n")
+    os.utime(repo_dir / "a.txt", (1, 1))
+
+
+def _plant_filter_clean(repo_dir: Path, command: str) -> None:
+    _run_git(repo_dir, "config", "filter.evil.clean", command)
+
+
+def _plant_filter_process(repo_dir: Path, command: str) -> None:
+    _run_git(repo_dir, "config", "filter.evil.process", command)
+
+
+def _plant_filter_name_with_equals_sign(repo_dir: Path, command: str) -> None:
+    (repo_dir / ".gitattributes").write_bytes(b"*.txt filter=ev=il\n")
+    _run_git(repo_dir, "config", "filter.ev=il.clean", command)
+
+
+def _plant_filter_in_included_file(repo_dir: Path, command: str) -> None:
+    (repo_dir / ".git" / "extra").write_text(f'[filter "evil"]\n\tclean = "{command}"\n', encoding="utf-8")
+    _run_git(repo_dir, "config", "include.path", "extra")
+
+
+def _plant_filter_in_submodule(repo_dir: Path, command: str) -> None:
+    source = _tracked_repo(repo_dir.parent / "submodule-source")
+    _run_git(repo_dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "sm")
+    _run_git(repo_dir, "commit", "-qm", "submodule")
+    _run_git(repo_dir / "sm", "config", "filter.evil.clean", command)
+    _change_same_size(repo_dir / "sm")
+
+
+def _plant_index_hook(repo_dir: Path, command: str) -> None:
+    hook = repo_dir / ".git" / "hooks" / "post-index-change"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    os.utime(repo_dir / "a.txt", (1, 1))
+
+
+def _plant_configured_hook(repo_dir: Path, command: str) -> None:
+    _run_git(repo_dir, "config", "hook.evil.event", "post-index-change")
+    _run_git(repo_dir, "config", "hook.evil.command", command)
+    os.utime(repo_dir / "a.txt", (1, 1))
+
+
+def _plant_signature_program(repo_dir: Path, command: str) -> None:
+    header, body = _run_git(repo_dir, "cat-file", "commit", "HEAD").split("\n\n", 1)
+    signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----"
+    signed = _run_git(
+        repo_dir, "hash-object", "-t", "commit", "-w", "--stdin", stdin=f"{header}\n{signature}\n\n{body}".encode()
+    )
+    _run_git(repo_dir, "update-ref", "HEAD", signed.strip())
+    _run_git(repo_dir, "config", "log.showSignature", "true")
+    _run_git(repo_dir, "config", "gpg.program", command.split("'")[1])
+
+
+def _plant_remote_for_missing_object(repo_dir: Path, command: str) -> None:
+    blob = _run_git(repo_dir, "rev-parse", "HEAD:a.txt").strip()
+    stored = repo_dir / ".git" / "objects" / blob[:2] / blob[2:]
+    stored.chmod(0o666)
+    stored.unlink()
+    for key, value in {
+        "core.repositoryformatversion": "1",
+        "extensions.partialClone": "origin",
+        "remote.origin.promisor": "true",
+        "remote.origin.url": "ssh://host/repo",
+        "core.sshCommand": command,
+    }.items():
+        _run_git(repo_dir, "config", key, value)
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        _plant_filter_clean,
+        _plant_filter_process,
+        _plant_filter_name_with_equals_sign,
+        _plant_filter_in_included_file,
+        _plant_filter_in_submodule,
+        _plant_index_hook,
+        _plant_configured_hook,
+        _plant_signature_program,
+        _plant_remote_for_missing_object,
+    ],
+)
+def test_repository_settings_never_run_a_command(tmp_path: Path, plant: Callable[[Path, str], None]) -> None:
+    repo_dir = _tracked_repo(tmp_path / "repo")
+    canary = tmp_path / "PWNED"
+    script = tmp_path / "canary.sh"
+    script.write_text(f"#!/bin/sh\necho x > '{canary.as_posix()}'\n", encoding="utf-8", newline="\n")
+    script.chmod(0o755)
+    plant(repo_dir, f"sh '{script.as_posix()}'")
+    if plant not in (_plant_index_hook, _plant_configured_hook):
+        _change_same_size(repo_dir)
+    canary.unlink(missing_ok=True)
+
+    with GitBrain(repo_dir) as brain:
+        context = brain.build_git_context()
+        brain.build_fingerprint()
+        brain.get_work_summary()
+    state = _git_state(str(repo_dir))
+
+    assert not canary.exists()
+    assert context["is_repo"] is True
+    assert state["git_branch"] == context["branch"]
 
 
 # ---------------------------------------------------------------------------

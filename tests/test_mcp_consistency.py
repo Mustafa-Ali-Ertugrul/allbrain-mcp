@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from allbrain.server.tools._shared import bind_session_id
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.orchestrator import orchestrate_project_impl
 from allbrain.server.tools.projections import rebuild_recovery_decision, slim_resume_view
@@ -45,8 +46,16 @@ def _seed_inconsistent_project(context) -> None:
     assert create_task_impl(context, task_id="objective", goal="objective", kind="reasoning", priority=5).ok
 
     # Synthetic open tasks with no goal, plus dangling dependency edges.
-    assert add_task_dependency_impl(context, task_id="task_456", depends_on="task_999").ok
-    assert add_task_dependency_impl(context, task_id="task_valid2", depends_on="task_ghost").ok
+    # The tool refuses unknown tasks; older databases still hold such events.
+    assert not add_task_dependency_impl(context, task_id="task_valid2", depends_on="task_ghost").ok
+    for task_id, depends_on in (("task_456", "task_999"), ("task_valid2", "task_ghost")):
+        context.repository.append_event(
+            project_path=context.project_path,
+            session_id=bind_session_id(context, None),
+            type="task_dependency_added",
+            source="allbrain",
+            payload={"task_id": task_id, "depends_on": depends_on},
+        )
 
     # Synthetic open task with no goal, plus a dangling agent-to-agent edge.
     assert save_event_impl(
@@ -87,14 +96,14 @@ def test_orchestrate_project_reports_one_canonical_open_task_set(tmp_path: Path)
         data = orchestrated.data
         task_view = data["task_view"]
         canonical_ids = task_view["open_task_ids"]
-        assert len(canonical_ids) == 6
+        assert len(canonical_ids) == 5  # the deleted task stays deleted
         assert len(set(canonical_ids)) == len(canonical_ids)
 
         # global_view must agree with the canonical reducer, not the legacy labels.
         assert data["global_view"]["open_task_count"] == len(canonical_ids)
         assert data["global_view"]["open_tasks"] == canonical_ids
         # open_task_count and invalid_open_task_count must be readable together.
-        assert data["global_view"]["invalid_open_task_count"] == 4
+        assert data["global_view"]["invalid_open_task_count"] == 3
         assert len(canonical_ids) - data["global_view"]["invalid_open_task_count"] == 2
 
         # The owned queue is explicitly a narrower scope, not a competing total.
@@ -140,7 +149,7 @@ def test_orchestrate_project_reports_one_canonical_open_task_set(tmp_path: Path)
         slim = orchestrate_project_impl(context, detail="slim", include_git=False, use_snapshot=False, limit=200)
         assert slim.ok is True, slim.error
         assert slim.data["open_task_count"] == len(canonical_ids)
-        assert slim.data["invalid_open_task_count"] == 4
+        assert slim.data["invalid_open_task_count"] == 3
         assert slim.data["agent_queue_task_count"] == 2
         assert slim.data["agent_queue_scope"] == "open_tasks_with_owner"
         assert slim.data["next_step"] == "continue task task_valid"
@@ -412,7 +421,7 @@ def test_resume_project_task_arrays_match_canonical_counts(tmp_path: Path) -> No
             task_view = orchestrated.data["task_view"]
             open_ids = task_view["open_task_ids"]
             completed_ids = task_view["completed_task_ids"]
-            assert len(open_ids) == 6
+            assert len(open_ids) == 5
             assert len(completed_ids) == 2
             tasks = task_view["tasks"]
             expected_open = [_expected_label(task_id, tasks) for task_id in open_ids]
@@ -426,7 +435,6 @@ def test_resume_project_task_arrays_match_canonical_counts(tmp_path: Path) -> No
                     "objective",
                     "task_456",
                     "8",
-                    "Was deleted",
                 ]
             )
             assert expected_completed == ["Shared completion label", "Shared completion label"]
@@ -436,9 +444,15 @@ def test_resume_project_task_arrays_match_canonical_counts(tmp_path: Path) -> No
                     context, detail=detail, include_git=False, use_snapshot=use_snapshot, limit=200
                 )
                 assert resumed.ok is True, resumed.error
-                assert resumed.data["open_tasks"] == expected_open, (use_snapshot, detail)
                 assert resumed.data["completed"] == expected_completed, (use_snapshot, detail)
-                assert len(resumed.data["open_tasks"]) == resumed.data["open_task_count"]
+                assert resumed.data["open_task_count"] == len(expected_open)
+                if detail == "slim":
+                    # Slim lists workable tasks and only names the others.
+                    assert resumed.data["open_tasks"] == ["Ship the valid task", "Ship the second valid task"]
+                    assert resumed.data["open_task_ids"] == ["task_valid", "task_valid2"]
+                    assert len(resumed.data["invalid_open_task_ids"]) == resumed.data["invalid_open_task_count"] == 3
+                else:
+                    assert resumed.data["open_tasks"] == expected_open, use_snapshot
                 assert len(resumed.data["completed"]) == resumed.data["completed_task_count"]
                 if detail == "full":
                     global_view = resumed.data["global_view"]
@@ -515,16 +529,19 @@ def test_resume_project_exposes_task_ids_for_open_and_completed_tasks(tmp_path: 
                 )
                 assert resumed.ok is True, resumed.error
                 assert resumed.data["open_tasks"] == [
-                    "alpha: fix area() | next: edit the body",
                     "alpha: update README",
+                    "alpha: fix area() | next: edit the body",
                 ], (use_snapshot, detail)
+                if detail == "slim":
+                    assert resumed.data["open_task_ids"] == ["alpha:readme", "alpha:fix-area"], use_snapshot
+                    continue
                 assert resumed.data["open_task_items"] == [
+                    {"task_id": "alpha:readme", "goal": "alpha: update README", "next": None},
                     {
                         "task_id": "alpha:fix-area",
                         "goal": "alpha: fix area() | next: edit the body",
                         "next": "edit the body",
                     },
-                    {"task_id": "alpha:readme", "goal": "alpha: update README", "next": None},
                 ], (use_snapshot, detail)
                 assert resumed.data["completed_items"] == [
                     {"task_id": "alpha:done", "goal": "alpha: done task"},

@@ -48,7 +48,7 @@ class ForesightEngine:
         self.max_horizon = max_horizon
 
     def analyze(self, state: WorldState, action: str, *, limit: int = 5) -> ForesightAnalysis:
-        plans_list = self.planner.generate(action)[:limit]
+        plans_list = [plan for plan in self.planner.generate(action) if len(plan) <= self.max_horizon][:limit]
         if not plans_list:
             empty = _empty_plan(action)
             return ForesightAnalysis(

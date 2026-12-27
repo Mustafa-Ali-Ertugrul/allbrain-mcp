@@ -32,13 +32,14 @@ from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
 )
-from allbrain.server.tools._tasks import observability_project_and_limit
+from allbrain.server.tools._tasks import observability_project_and_limit, whole_number
 from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.server.tools.knowledge_graph import capture_knowledge_graph
 from allbrain.storage.memory_repository import VALID_MEMORY_KINDS, VALID_MEMORY_SCOPES
 
 logger = logging.getLogger(__name__)
 
+_BUILD_MEMORY_MAX_ITEMS = 1000
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
 
@@ -47,6 +48,13 @@ _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
 # not invalidate the cache for the next identical call.
 _GRAPH_CACHE_WATERMARK_IGNORED_TYPES = frozenset({"tool_call", "tool_call_outcome"})
 _GRAPH_CACHE_LOCK = threading.RLock()
+
+
+def _check_memory_files(files: list[str] | None) -> list[str] | None:
+    for item in files or []:
+        if ".." in item.replace("\\", "/").split("/"):
+            raise UserInputError(f"files must not contain '..': {item}")
+    return files
 
 
 class RememberInput(BaseInputModel):
@@ -62,6 +70,11 @@ class RememberInput(BaseInputModel):
     pinned: bool = False
     scope: Literal["project", "global"] = "project"
     supersedes: str | None = Field(default=None, max_length=255)
+
+    @field_validator("files")
+    @classmethod
+    def check_files(cls, value: list[str] | None) -> list[str] | None:
+        return _check_memory_files(value)
 
     @field_validator("pinned", mode="before")
     @classmethod
@@ -80,6 +93,11 @@ class SupersedeMemoryInput(BaseInputModel):
     tags: list[str] | None = Field(default=None, max_length=50)
     importance: int | None = Field(default=None, ge=1, le=5)
     pinned: bool | None = None
+
+    @field_validator("files")
+    @classmethod
+    def check_files(cls, value: list[str] | None) -> list[str] | None:
+        return _check_memory_files(value)
 
     @field_validator("pinned", mode="before")
     @classmethod
@@ -205,57 +223,74 @@ def _emit_memory_side_effects(
         logger.debug("Lightweight memory event write failed", exc_info=True)
 
     if not quarantined:
-        _auto_assert_memory_relations(context, record=record, files=files, session_id=session_id, now_iso=now_iso)
+        _auto_assert_memory_relations(context, record=record, session_id=session_id, now_iso=now_iso)
     return event_id
+
+
+def _memory_relations(record: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+    """Return the (subject, predicate, object, cardinality) edges a memory adds to the knowledge graph."""
+    kind = str(record.get("kind") or "")
+    title = str(record.get("title") or "").strip()[:255]
+    files = [str(path)[:255] for path in (record.get("files") or []) if path]
+    if not title:
+        return []
+    if files:
+        predicate = "decides_on" if kind == "decision" else "documented_for"
+        return [(title, predicate, path, "many") for path in files[:5]]
+    if kind == "decision":
+        return [(f"decision:{record['id']}"[:255], "decided", title, "one")]
+    return []
 
 
 def _auto_assert_memory_relations(
     context: BrainContext,
     *,
     record: dict[str, Any],
-    files: list[str],
     session_id: int,
     now_iso: str,
 ) -> None:
-    kind = str(record.get("kind") or "")
-    title = str(record.get("title") or "").strip()[:255]
-    if not title:
-        return
     try:
-        if files:
-            predicate = "decides_on" if kind == "decision" else "documented_for"
-            for rel_file in files[:5]:
-                context.repository.append_event(
-                    project_path=context.project_path,
-                    session_id=session_id,
-                    type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
-                    source="agent",
-                    payload={
-                        "subject": title,
-                        "predicate": predicate,
-                        "object": rel_file[:255],
-                        "valid_from": now_iso,
-                        "cardinality": "many",
-                    },
-                    agent_id=context.agent_name,
-                )
-        elif kind == "decision":
+        for subject, predicate, target, cardinality in _memory_relations(record):
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session_id,
                 type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
                 source="agent",
                 payload={
-                    "subject": f"decision:{record['id']}"[:255],
-                    "predicate": "decided",
-                    "object": title,
+                    "subject": subject,
+                    "predicate": predicate,
+                    "object": target,
                     "valid_from": now_iso,
-                    "cardinality": "one",
+                    "cardinality": cardinality,
                 },
                 agent_id=context.agent_name,
             )
     except Exception:
         logger.debug("Best-effort KG relation assertion for memory failed", exc_info=True)
+
+
+def _retract_memory_relations(context: BrainContext, memory_id: str, *, session_id: int) -> None:
+    """End the graph edges of a memory that was forgotten or replaced."""
+    try:
+        record = context.repository.memories.get_memory(memory_id, project_path=context.project_path)
+        edges = {(subject, predicate, target) for subject, predicate, target, _ in _memory_relations(record or {})}
+        if not edges:
+            return
+        graph = capture_knowledge_graph(context, limit=500, full_history=True)
+        now_iso = datetime.now(UTC).isoformat()
+        for edge in graph["relations"]:
+            if (edge["subject"], edge["predicate"], edge["object"]) not in edges:
+                continue
+            context.repository.append_event(
+                project_path=context.project_path,
+                session_id=session_id,
+                type=EventType.KNOWLEDGE_RELATION_RETRACTED.value,
+                source="agent",
+                payload={"source_event_id": edge["source_event_id"], "valid_from": now_iso},
+                agent_id=context.agent_name,
+            )
+    except Exception:
+        logger.warning("Could not retract the graph relations of memory %s", memory_id, exc_info=True)
 
 
 @handle_tool_errors
@@ -293,6 +328,12 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         supersedes=data.supersedes,
         quarantined=quarantined,
     )
+    if data.supersedes is not None and not quarantined:
+        _retract_memory_relations(context, data.supersedes, session_id=bound_session_id)
+    if data.supersedes is not None and quarantined:
+        created["warning"] = (
+            f"quarantined, so {data.supersedes} stays active; after promoting this memory, forget the old one"
+        )
     event_id = _emit_memory_side_effects(context, record=created, session_id=bound_session_id, quarantined=quarantined)
     if event_id is not None:
         created["event_id"] = event_id
@@ -329,15 +370,17 @@ def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raw_content=raw_payload["content"],
         raw_rationale=raw_payload["rationale"],
     )
-    if created["status"] == "quarantined":
-        event_id = _emit_memory_side_effects(
-            context,
-            record=created,
-            session_id=bound_session_id,
-            quarantined=True,
-        )
-        if event_id is not None:
-            created["event_id"] = event_id
+    quarantined = created["status"] == "quarantined"
+    if not quarantined:
+        _retract_memory_relations(context, data.old_memory_id, session_id=bound_session_id)
+    event_id = _emit_memory_side_effects(
+        context,
+        record=created,
+        session_id=bound_session_id,
+        quarantined=quarantined,
+    )
+    if event_id is not None:
+        created["event_id"] = event_id
     audit_tool_call(
         context,
         tool_name="supersede_memory",
@@ -359,6 +402,8 @@ def manage_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         updated = context.repository.memories.forget_memory(context.project_path, data.memory_id)
     if updated is None:
         return ToolResult(ok=False, error=f"Memory {data.memory_id} not found", error_code="not_found")
+    if data.action == "forget":
+        _retract_memory_relations(context, data.memory_id, session_id=bound_session_id)
     audit_tool_call(
         context,
         tool_name="manage_memory",
@@ -395,11 +440,22 @@ def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     norm_path = validate_relative_project_path(data.path)
     if _safe_project_file(context.project_path, norm_path) is None:
         raise UserInputError("path resolves outside project root")
-    events = context.repository.list_visible_events(
-        project_path=context.project_path,
-        file_path=norm_path,
-        limit=data.limit,
-    )
+    fetch = data.limit
+    while True:
+        found = context.repository.list_visible_events(
+            project_path=context.project_path,
+            file_path=norm_path,
+            limit=fetch,
+            exclude_unsafe_summaries=True,
+        )
+        # The event a memory left behind repeats its text; hide it once the memory was forgotten or replaced.
+        linked = {str(event.payload["memory_id"]) for event in found if event.payload.get("memory_id")}
+        statuses = context.repository.memories.get_statuses(linked)
+        events = [event for event in found if statuses.get(str(event.payload.get("memory_id")), "active") == "active"]
+        if len(events) >= data.limit or len(found) < fetch:
+            events = events[-data.limit :]
+            break
+        fetch *= 4  # hidden events used up the limit; look further back
     memories = context.repository.memories.list_memories(
         context.project_path,
         scope="all",
@@ -455,7 +511,7 @@ def build_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args={"limit": limit},
         session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data=store.to_dict())
+    return ToolResult(ok=True, data=store.to_dict(include_embedding=False, max_items=_BUILD_MEMORY_MAX_ITEMS))
 
 
 def _search_durable_memories(
@@ -473,40 +529,44 @@ def _search_durable_memories(
 ) -> list[dict[str, Any]]:
     if kind is not None and kind not in VALID_MEMORY_KINDS:
         return []
-    if all_projects and scope != "global":
-        collected: dict[str, dict[str, Any]] = {}
-        for path in context.repository.list_project_paths():
-            try:
-                hits = context.repository.memories.search_memories(
-                    path,
-                    query,
-                    scope=scope,
-                    kind=kind,
-                    file_path=file_path,
-                    since=since_dt,
-                    top_k=top_k,
-                    include_superseded=include_superseded,
-                    include_embeddings=include_embeddings,
-                )
-            except PathTraversalError:
-                continue
-            for hit in hits:
-                hit.setdefault("project", path)
-                existing = collected.get(hit["id"])
-                if existing is None or float(hit.get("score", 0.0)) > float(existing.get("score", 0.0)):
-                    collected[hit["id"]] = hit
-        return sorted(collected.values(), key=lambda item: float(item.get("score", 0.0)), reverse=True)[:top_k]
-    return context.repository.memories.search_memories(
-        context.project_path,
-        query,
-        scope=scope,
-        kind=kind,
-        file_path=file_path,
-        since=since_dt,
-        top_k=top_k,
-        include_superseded=include_superseded,
-        include_embeddings=include_embeddings,
-    )
+
+    def _search(path: str, searched_scope: str) -> list[dict[str, Any]]:
+        return context.repository.memories.search_memories(
+            path,
+            query,
+            scope=searched_scope,
+            kind=kind,
+            file_path=file_path,
+            since=since_dt,
+            top_k=top_k,
+            include_superseded=include_superseded,
+            include_embeddings=include_embeddings,
+        )
+
+    if not all_projects or scope == "global":
+        return _search(context.project_path, scope)
+    # Global memories belong to no project: search them once and leave them without a project label.
+    collected = {hit["id"]: hit for hit in (_search(context.project_path, "global") if scope == "all" else [])}
+    for path in context.repository.list_project_paths():
+        try:
+            hits = _search(path, "project")
+        except PathTraversalError:
+            continue
+        for hit in hits:
+            hit.setdefault("project", path)
+            if hit["id"] not in collected or hit["score"] > collected[hit["id"]]["score"]:
+                collected[hit["id"]] = hit
+    return sorted(
+        collected.values(),
+        key=lambda hit: (
+            hit["score"],
+            hit.get("pinned", False),
+            hit.get("importance", 0),
+            hit.get("updated_at") or "",
+            hit["id"],
+        ),
+        reverse=True,
+    )[:top_k]
 
 
 def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
@@ -582,16 +642,18 @@ def _retrieve_event_memories(
 
 def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[str, Any]:
     query = kwargs.get("query")
-    if not isinstance(query, str) or not query:
+    if not isinstance(query, str) or not query.strip():
         raise UserInputError("query is required")
+    if any("\ud800" <= character <= "\udfff" for character in query):
+        raise UserInputError("query is not valid text")
+    all_projects = _coerce_bool(kwargs.get("all_projects", False))
+    if not isinstance(all_projects, bool):
+        raise UserInputError("all_projects must be true or false")
     _, limit = observability_project_and_limit(context, kwargs)
     top_k_raw = kwargs.get("top_k", 5)
     if top_k_raw is None:
         top_k_raw = 5
-    try:
-        top_k = int(top_k_raw)
-    except (TypeError, ValueError) as exc:
-        raise UserInputError("top_k must be between 1 and 50") from exc
+    top_k = whole_number(top_k_raw, "top_k")
     if top_k < 1 or top_k > 50:
         raise UserInputError("top_k must be between 1 and 50")
     scope = str(kwargs.get("scope", "project") or "project")
@@ -599,11 +661,13 @@ def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[
         raise UserInputError(f"invalid scope '{scope}'; allowed: project, global, all")
     kind_raw = kwargs.get("kind")
     file_path_raw = kwargs.get("file_path")
+    if isinstance(file_path_raw, str) and len(file_path_raw) > 4096:  # SQLite refuses very long LIKE patterns
+        raise UserInputError("file_path must be at most 4096 characters")
     return {
         "query": query,
         "limit": limit,
         "top_k": top_k,
-        "all_projects": bool(kwargs.get("all_projects", False)),
+        "all_projects": all_projects,
         "scope": scope,
         "kind": kind_raw.strip() if isinstance(kind_raw, str) and kind_raw.strip() else None,
         "file_path": file_path_raw.strip() if isinstance(file_path_raw, str) and file_path_raw.strip() else None,
@@ -931,6 +995,21 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         ).model_dump(mode="json")
 
 
+@handle_tool_errors
+def list_quarantined_memories_impl(context: BrainContext, *, scope: str = "project", limit: int = 50) -> ToolResult:
+    if limit < 1 or limit > 100:
+        raise UserInputError("limit must be between 1 and 100")
+    bound_session_id = bind_session_id(context, None)
+    memories = context.repository.memories.list_quarantined_memories(context.project_path, scope=scope, limit=limit)
+    audit_tool_call(
+        context,
+        tool_name="list_quarantined_memories",
+        tool_args={"scope": scope, "limit": limit},
+        session_id=bound_session_id,
+    )
+    return ToolResult(ok=True, data={"memories": memories, "count": len(memories)})
+
+
 def _register_list_quarantined_memories(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
     def list_quarantined_memories(
@@ -942,21 +1021,7 @@ def _register_list_quarantined_memories(mcp: Any, context: BrainContext) -> None
         Quarantined memories are excluded from normal retrieve and context
         until explicitly promoted through ``promote_memory``.
         """
-        if limit < 1 or limit > 100:
-            raise UserInputError("limit must be between 1 and 100")
-        bound_session_id = bind_session_id(context, None)
-        memories = context.repository.memories.list_quarantined_memories(
-            context.project_path,
-            scope=scope,
-            limit=limit,
-        )
-        audit_tool_call(
-            context,
-            tool_name="list_quarantined_memories",
-            tool_args={"scope": scope, "limit": limit},
-            session_id=bound_session_id,
-        )
-        return ToolResult(ok=True, data={"memories": memories, "count": len(memories)}).model_dump(mode="json")
+        return list_quarantined_memories_impl(context, scope=scope, limit=limit).model_dump(mode="json")
 
 
 @handle_tool_errors

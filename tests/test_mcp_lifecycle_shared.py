@@ -166,7 +166,7 @@ def test_cleanup_deletes_only_empty_sessions(tmp_path: Path) -> None:
     remaining = context.repository.list_sessions(project_path=context.project_path, limit=100)
     remaining_ids = {s.id for s in remaining}
     assert empty.id not in remaining_ids, "Empty session should be deleted"
-    assert with_events.id not in remaining_ids, "Closed session should also be deleted"
+    assert with_events.id in remaining_ids, "A session that holds events must stay"
     assert deleted >= 1
 
 

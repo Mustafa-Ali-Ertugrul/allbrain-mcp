@@ -17,8 +17,8 @@ class AgentRanking:
             adv = advanced.get(agent_id, {})
             success_rate = float(perf.get("success_rate", 0.0) or 0.0)
             confidence = float(perf.get("confidence", 0.0) or 0.0)
-            latency_score = _latency_score(int(adv.get("p95_latency_ms", 0) or 0))
-            cost_score = _cost_score(float(adv.get("cost_per_success", 0.0) or 0.0))
+            latency_score = _latency_score(adv.get("p95_latency_ms"))
+            cost_score = _cost_score(adv.get("cost_per_success"))
             efficiency = round(
                 success_rate * 0.45 + confidence * 0.25 + latency_score * 0.15 + cost_score * 0.15,
                 6,
@@ -37,9 +37,16 @@ class AgentRanking:
         return rows
 
 
-def _latency_score(p95_latency_ms: int) -> float:
+_UNMEASURED = 0.5  # an agent without measurements must not outrank a measured one
+
+
+def _latency_score(p95_latency_ms: int | None) -> float:
+    if not p95_latency_ms:
+        return _UNMEASURED
     return max(0.0, min(1.0, 1 - p95_latency_ms / 10_000))
 
 
-def _cost_score(cost_per_success: float) -> float:
+def _cost_score(cost_per_success: float | None) -> float:
+    if not cost_per_success:
+        return _UNMEASURED
     return max(0.0, min(1.0, 1 - cost_per_success))

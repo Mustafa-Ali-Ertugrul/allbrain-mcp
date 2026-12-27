@@ -27,6 +27,7 @@ from allbrain.models.schemas import (
     UserInputError,
 )
 from allbrain.server.context import BrainContext
+from allbrain.server.tools._events import visible_session_events
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools._tasks import observability_project_and_limit
 from allbrain.server.tools.decorators import handle_tool_errors
@@ -144,14 +145,13 @@ def _derive_uncertainty_inputs(events: list[Any], decision_id: str) -> dict[str,
         e for e in events if str(getattr(e, "type", "")) not in {"tool_call", "session_started", "session_closed"}
     ]
     scoped = [e for e in domain_events if _matches_decision(e, decision_id)]
-    active_events = scoped if scoped else domain_events
 
     has_outcomes = any(str(getattr(e, "type", "")) in _OUTCOME_EVENT_TYPES for e in domain_events)
     historical: float | None = observed_success_rate(domain_events) if has_outcomes else None
 
-    indicators = [ind for e in active_events if (ind := _extract_indicator(e)) is not None]
-    sample_count = sum(1 for e in active_events if str(getattr(e, "type", "")) in _SAMPLE_EVENT_TYPES)
-    has_feedback = any(str(getattr(e, "type", "")) in _FEEDBACK_EVENT_TYPES for e in active_events)
+    indicators = [ind for e in scoped if (ind := _extract_indicator(e)) is not None]
+    sample_count = sum(1 for e in scoped if str(getattr(e, "type", "")) in _SAMPLE_EVENT_TYPES)
+    has_feedback = any(str(getattr(e, "type", "")) in _FEEDBACK_EVENT_TYPES for e in scoped)
 
     if indicators:
         evidence = round(sum(indicators) / len(indicators), 6)
@@ -170,6 +170,7 @@ def _derive_uncertainty_inputs(events: list[Any], decision_id: str) -> dict[str,
         "sample_count": sample_count,
         "sample_quality": sample_quality,
         "has_feedback": has_feedback,
+        "matched_events": len(scoped),
     }
 
 
@@ -197,7 +198,7 @@ def estimate_uncertainty_impl(context: BrainContext, **kwargs: Any) -> ToolResul
     audit_tool_call(
         context, tool_name="estimate_uncertainty", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
     )
-    return ToolResult(ok=True, data=estimate.model_dump(mode="json"))
+    return ToolResult(ok=True, data={**estimate.model_dump(mode="json"), "matched_events": derived["matched_events"]})
 
 
 @handle_tool_errors
@@ -216,7 +217,10 @@ def detect_knowledge_gaps_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     audit_tool_call(
         context, tool_name="detect_knowledge_gaps", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
     )
-    return ToolResult(ok=True, data={"gaps": [gap.model_dump(mode="json") for gap in gaps]})
+    return ToolResult(
+        ok=True,
+        data={"gaps": [gap.model_dump(mode="json") for gap in gaps], "matched_events": derived["matched_events"]},
+    )
 
 
 def _lookup_uncertainty_gaps(
@@ -240,12 +244,23 @@ def identify_information_needs_impl(context: BrainContext, **kwargs: Any) -> Too
     data = IdentifyInformationNeedsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    gaps_payload = _lookup_uncertainty_gaps(context, data.decision_id, project_path)
-    if not gaps_payload:
-        return ToolResult(ok=False, error=f"no knowledge gaps found for decision_id '{data.decision_id}'")
     from allbrain.domains.reasoning.uncertainty.models import KnowledgeGap
 
+    gaps_payload = _lookup_uncertainty_gaps(context, data.decision_id, project_path, limit=data.limit)
     gaps = [KnowledgeGap.model_validate(g) for g in gaps_payload]
+    if not gaps:
+        # detect_knowledge_gaps stores nothing, so find the same gaps again from the decision's events.
+        uncertainty = _uncertainty_manager(context, project_path, limit=data.limit)
+        derived = _derive_uncertainty_inputs(uncertainty._calibration_events, data.decision_id)
+        if derived["matched_events"]:
+            gaps = uncertainty.detect_gaps(
+                sample_count=derived["sample_count"],
+                historical=derived["historical"],
+                layer_indicators=derived["layer_indicators"],
+                has_feedback=derived["has_feedback"],
+            )
+    if not gaps:
+        return ToolResult(ok=False, error=f"no knowledge gaps found for decision_id '{data.decision_id}'")
     manager = InformationSeekingManager()
     plan = manager.analyze(gaps, analysis_id=data.decision_id or None)
     audit_tool_call(
@@ -291,9 +306,7 @@ def query_belief_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = QueryBeliefInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     try:
-        events = context.repository.list_events(
-            project_path=context.project_path, limit=data.limit, session_id=bound_session_id
-        )
+        events = visible_session_events(context, bound_session_id)[-data.limit :]
     except Exception:
         events = []
     manager = BeliefManager(prior_alpha=data.prior_alpha, prior_beta=data.prior_beta)
@@ -329,9 +342,7 @@ def estimate_information_gain_v2_impl(context: BrainContext, **kwargs: Any) -> T
     except ValueError:
         return ToolResult(ok=False, error=f"unknown action '{data.action}'")
     try:
-        events = context.repository.list_events(
-            project_path=context.project_path, limit=data.limit, session_id=bound_session_id
-        )
+        events = visible_session_events(context, bound_session_id)[-data.limit :]
     except Exception:
         events = []
     manager = BeliefManager(prior_alpha=data.prior_alpha, prior_beta=data.prior_beta)

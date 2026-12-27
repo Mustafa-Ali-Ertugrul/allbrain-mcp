@@ -132,6 +132,7 @@ class StateMachine:
     def _apply_task_created(self, event: EventRead) -> None:
         key, task = self._task_ref(event)
         if key and task:
+            self._clear_task_blockers(keys={key}, labels={_normalize_task_label(task)})
             self._closed_task_refs.discard(key)
             self._closed_task_labels.discard(_normalize_task_label(task))
             self.state.open_task_refs[key] = task
@@ -140,6 +141,7 @@ class StateMachine:
     def _apply_task_started(self, event: EventRead) -> None:
         key, task = self._task_ref(event)
         if key and task:
+            self._clear_task_blockers(keys={key}, labels={_normalize_task_label(task)})
             self._closed_task_refs.discard(key)
             self._closed_task_labels.discard(_normalize_task_label(task))
             self.state.open_task_refs[key] = task
@@ -172,10 +174,10 @@ class StateMachine:
         if removed:
             self._closed_task_labels.add(_normalize_task_label(removed))
         self._sync_open_tasks()
-        self._clear_task_failures(
-            keys={k for k in (primary_key, key) if k},
-            labels={_normalize_task_label(v) for v in (task, removed) if v},
-        )
+        closed_keys = {k for k in (primary_key, key) if k}
+        closed_labels = {_normalize_task_label(v) for v in (task, removed) if v}
+        self._clear_task_failures(keys=closed_keys, labels=closed_labels)
+        self._clear_task_blockers(keys=closed_keys, labels=closed_labels)
         payload_task_id = event.payload.get("task_id")
         is_id_only = isinstance(payload_task_id, str) and task == payload_task_id
         completed_label = removed if (removed and is_id_only) else task
@@ -189,6 +191,7 @@ class StateMachine:
             self._closed_task_refs.add(ref_key)
             self.state.open_task_refs.pop(ref_key, None)
             self._sync_open_tasks()
+            self._clear_task_blockers(keys={ref_key}, labels=set())
 
     def _apply_task_updated(self, event: EventRead) -> None:
         task_id = event.payload.get("task_id")
@@ -254,6 +257,15 @@ class StateMachine:
             kept_refs.append((f_key, f_label))
         self.state.failures = kept_failures
         self._failure_refs = kept_refs
+
+    def _clear_task_blockers(self, *, keys: set[str], labels: set[str]) -> None:
+        """Drop the blockers of a task that was started again, finished or deleted."""
+
+        def _belongs(blocker: Any) -> bool:
+            key, label = self._failure_ref_from_payload(blocker)
+            return key in keys or (label is not None and _normalize_task_label(label) in labels)
+
+        self.state.blocked = [blocker for blocker in self.state.blocked if not _belongs(blocker)]
 
     def _apply_blocked(self, event: EventRead) -> None:
         self.state.blocked.append(event.payload)

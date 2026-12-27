@@ -60,7 +60,7 @@ Compare AllBrain with [Mem0](https://docs.mem0.ai/), [Zep](https://help.getzep.c
 
 ### Retrieval and temporal relations
 
-For bulk ingestion, `save_events(events=[...])` accepts the same per-event fields as `save_event`, preserving input order in one atomic transaction. The full profile exposes this tool. Batches contain 1–100 events and at most 1 MB of encoded input; individual payload limits still apply. Invalid input or storage failure rolls back the batch. An uncertain response must not be blindly retried: batch saves are not idempotent.
+For bulk ingestion, `save_events(events=[...])` accepts the same per-event fields as `save_event`, preserving input order in one atomic transaction. The full profile exposes this tool. Batches contain 1–100 events and at most 1 MB of encoded input; individual payload limits still apply. Invalid input or storage failure rolls back the batch. An uncertain response is safe to retry only with the same `batch_key`; without one, a retry saves the batch twice.
 
 `retrieve_memory` already builds its index on demand; calling `build_memory` first is unnecessary. Default retrieval uses normalized word overlap and hashed vectors, not a trained language model. SQLite FTS5 is lexical search, not a semantic embedding model.
 

@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote_plus
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,7 @@ _MAX_SANITIZE_DEPTH = _get_max_sanitize_depth()
 _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "anthropic"),
     (re.compile(r"sk-(?!ant-)[a-zA-Z0-9]{40,}", re.IGNORECASE), "openai"),
+    (re.compile(r"sk-(?:proj|svcacct|admin|or)-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "openai_project"),
     (re.compile(r"ghp_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_pat"),
     (re.compile(r"gho_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_oauth"),
     (re.compile(r"ghu_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_user"),
@@ -46,23 +47,33 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"ghs_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_server_to_server"),
     (re.compile(r"github_pat_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "github_pat_fine_grained"),
     (re.compile(r"glpat-[a-zA-Z0-9]{20,}", re.IGNORECASE), "gitlab_pat"),
-    (re.compile(r"AKIA[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key"),
+    (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key"),
     (re.compile(r"xox[baprs]-[a-zA-Z0-9-]+", re.IGNORECASE), "slack_token"),
     # Extended patterns
     (re.compile(r"\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "jwt"),
     (
         re.compile(
-            r"-----BEGIN (?:OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY-----"
-            r"[A-Za-z0-9+/=\s]*?"
-            r"-----END (?:OPENSSH|RSA|EC|DSA|PGP) ?PRIVATE KEY-----",
+            r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+            r"(?:(?!-----BEGIN)[\s\S])*?"
+            r"-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----",
             re.IGNORECASE,
         ),
         "ssh_private_key",
     ),
     (re.compile(r"(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{20,}"), "stripe"),
+    (re.compile(r"\bwhsec_[a-zA-Z0-9+/=]{20,}"), "stripe_webhook"),
     (re.compile(r"\bAC[a-fA-F0-9]{32}\b", re.IGNORECASE), "twilio"),
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "google_api_key"),
-    (re.compile(r"\b(?:authorization:\s*)?bearer\s+[A-Za-z0-9._\-+/=]{10,}", re.IGNORECASE), "bearer_token"),
+    (
+        # In prose ("bearer authentication") the next word is no token: without the header name it needs a digit
+        # or a length no word has.
+        re.compile(
+            r"\bauthorization:\s*bearer\s+[A-Za-z0-9._\-+/=]{10,}"
+            r"|\bbearer\s+(?=[A-Za-z._\-+/=]*[0-9]|[A-Za-z._\-+/=]{21})[A-Za-z0-9._\-+/=]{10,}",
+            re.IGNORECASE,
+        ),
+        "bearer_token",
+    ),
 ]
 
 
@@ -191,13 +202,25 @@ _SAFE_KEY_DENYLIST: set[str] = {
     "primary_key",
     "public_key",
     "keyboard",
+    # Cursors and control objects of APIs, not credentials.
+    "pagination_token",
+    "page_token",
+    "next_page_token",
+    "next_token",
+    "continuation_token",
+    "resume_token",
+    "cancellation_token",
+    "ast_token",
 }
 
 MASK = "********"
 
-# URL-ish strings: scheme:// or query with =
-_URLISH_RE = re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|[?&][^=\s]+=)")
-_EMBEDDED_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#'\"]+@)([^\s/?#@'\"]+)")
+# One ``name=value`` pair of a URL query or fragment, wherever the URL stands in the text.
+_QUERY_PAIR_RE = re.compile(r"([?&#])([^=&?#\s\"'<>]+)=([^&#\s\"'<>]*)")
+# Without a scheme ("//user:pass@host") the colon is required, so a comment like "//me@host" stays.
+_EMBEDDED_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]{0,30}://|(?<![:/])//(?=[^\s/?#'\"@:]*:))([^\s/?#'\"]+@)([^\s/?#@'\"]+)"
+)
 
 
 def _normalize_key(key: str) -> str:
@@ -233,24 +256,18 @@ def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -
     return any(normalized.endswith(suffix) and normalized not in _SAFE_KEY_DENYLIST for suffix in _SENSITIVE_SUFFIXES)
 
 
-def _mask_query_string(query: str, found_types: dict[str, int]) -> str:
-    if not query:
-        return query
-    pairs = parse_qsl(query, keep_blank_values=True)
-    changed = False
-    out: list[tuple[str, str]] = []
-    for name, value in pairs:
-        if _is_sensitive_key(name, for_query=True):
+def _mask_query_pairs(text: str, found_types: dict[str, int]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        separator, name, value = match.groups()
+        plain = unquote_plus(value)
+        if _is_sensitive_key(unquote_plus(name), for_query=True) or (
+            plain != value and _matches_any_secret_pattern(plain)
+        ):
             found_types["query_param"] = found_types.get("query_param", 0) + 1
-            out.append((name, MASK))
-            changed = True
-        else:
-            masked_value = _mask_secrets_patterns(value, found_types)
-            if masked_value != value:
-                changed = True
-            out.append((name, masked_value))
-    # Keep * unescaped so MASK stays readable in logs/tests.
-    return urlencode(out, doseq=True, safe="*") if changed else query
+            return f"{separator}{name}={MASK}"
+        return match.group(0)
+
+    return _QUERY_PAIR_RE.sub(_replace, text)
 
 
 def _mask_embedded_url_userinfo(text: str, found_types: dict[str, int]) -> str:
@@ -261,45 +278,12 @@ def _mask_embedded_url_userinfo(text: str, found_types: dict[str, int]) -> str:
     return _EMBEDDED_URL_USERINFO_RE.sub(_replace, text)
 
 
-def _mask_full_url(text: str, found_types: dict[str, int]) -> str:
-    try:
-        parts = urlsplit(text)
-        new_netloc = parts.netloc
-        if (parts.username is not None or parts.password is not None) and "@" in parts.netloc:
-            _, host_port = parts.netloc.rsplit("@", 1)
-            new_netloc = f"[REDACTED]@{host_port}"
-            found_types["url_userinfo"] = found_types.get("url_userinfo", 0) + 1
-        new_query = _mask_query_string(parts.query, found_types) if parts.query else parts.query
-        if new_netloc != parts.netloc or new_query != parts.query:
-            text = urlunsplit((parts.scheme, new_netloc, parts.path, new_query, parts.fragment))
-        if not parts.netloc and "@" in text:
-            text = _mask_embedded_url_userinfo(text, found_types)
-    except ValueError:
-        if "@" in text:
-            text = _mask_embedded_url_userinfo(text, found_types)
-    return _mask_secrets_patterns(text, found_types)
-
-
 def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
-    """Mask sensitive query params and userinfo in URL-like strings, then pattern-mask."""
-    # Fast path: most event payloads are short non-URL strings.
-    if not text or ("?" not in text and "://" not in text and "&" not in text):
-        return _mask_secrets_patterns(text, found_types)
-    if not _URLISH_RE.search(text):
-        return _mask_secrets_patterns(text, found_types)
-
-    if "://" in text or text.startswith("//"):
-        return _mask_full_url(text, found_types)
-
-    # Bare query string or path?query
-    if "?" in text:
-        path, _, query = text.partition("?")
-        frag = ""
-        if "#" in query:
-            query, _, frag = query.partition("#")
-            frag = "#" + frag
-        new_query = _mask_query_string(query, found_types)
-        text = f"{path}?{new_query}{frag}"
+    """Mask sensitive query params and userinfo of every URL in the text, then pattern-mask."""
+    if "//" in text and "@" in text:
+        text = _mask_embedded_url_userinfo(text, found_types)
+    if "=" in text:
+        text = _mask_query_pairs(text, found_types)
     return _mask_secrets_patterns(text, found_types)
 
 
@@ -332,15 +316,19 @@ def _sanitize_payload_impl(
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
+            key = _mask_secrets_patterns(k, found_types) if isinstance(k, str) else k
+            masked, number = key, len(out)
+            while key in out:  # a masked key must not overwrite another entry
+                key, number = f"{masked}#{number}", number + 1
             if isinstance(k, str) and _is_sensitive_key(k, value=v):
                 found_types["field_name"] = found_types.get("field_name", 0) + 1
-                out[k] = MASK
+                out[key] = MASK
             elif isinstance(v, str):
-                out[k] = _mask_url_or_text(v, found_types)
+                out[key] = _mask_url_or_text(v, found_types)
             else:
-                out[k] = _sanitize_payload_impl(v, found_types, depth=depth + 1, max_depth=max_depth)
+                out[key] = _sanitize_payload_impl(v, found_types, depth=depth + 1, max_depth=max_depth)
         return out
-    if isinstance(obj, list):
+    if isinstance(obj, list | tuple):
         return [_sanitize_payload_impl(v, found_types, depth=depth + 1, max_depth=max_depth) for v in obj]
     if isinstance(obj, str):
         return _mask_url_or_text(obj, found_types)
@@ -376,7 +364,7 @@ def sanitize_text(text: str) -> str:
 # without losing the error type / location.  Example match:
 #   "Input should be a valid string [type=string_type, input_value='sk-abc...', input_type=str]"
 #   → "Input should be a valid string [type=string_type, input_type=str]"
-_PYDANTIC_INPUT_RE = re.compile(r",?\s*input_value=(?:(?!,\s*\w+=|\])[^]])*")
+_PYDANTIC_INPUT_RE = re.compile(r"(?:,\s*)?input_value=(?:.*(?=,\s*input_type=)|[^\n]*)")
 
 
 def sanitize_valerr_msg(msg: str) -> str:

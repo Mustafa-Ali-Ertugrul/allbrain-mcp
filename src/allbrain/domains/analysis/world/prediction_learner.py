@@ -7,6 +7,7 @@ from typing import Any
 
 from allbrain.domains.analysis.world.models import Prediction, WorldState
 from allbrain.domains.analysis.world.prediction import PredictionBridge
+from allbrain.events.numbers import finite_number
 
 SIMILARITY_THRESHOLD = 0.3
 _CONFIDENCE_K: float = 10.0
@@ -32,6 +33,10 @@ def _action_from_events(obs_env: dict[str, str], next_env: dict[str, str]) -> st
     if "tests" in changed:
         return "run_tests"
     return "unknown"
+
+
+def _cost(value: Any) -> float | None:
+    return finite_number(value) if isinstance(value, (int, float)) else None
 
 
 class BetaPredictor:
@@ -141,7 +146,7 @@ class BetaPredictor:
         elif etype == "runtime_feedback_recorded":
             if payload.get("status") != "planned":
                 outcomes.append(event)
-        elif etype == "world_simulation_run":
+        elif etype == "world_simulation_run" and isinstance(payload.get("action"), str | None):
             self._record_action_map(run_actions, payload.get("run_id"), payload.get("action"), overwrite=False)
             target = verified_sims if self._is_verified_simulation(payload) else simulations
             target.append(event)
@@ -175,8 +180,7 @@ class BetaPredictor:
                 )
                 ok = etype == "task_completed"
                 raw_cost = payload.get("cost")
-            cost = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
-            self.update(action, 1.0 if ok else 0.0, 0.0 if ok else 1.0, cost)
+            self.update(action, 1.0 if ok else 0.0, 0.0 if ok else 1.0, _cost(raw_cost))
 
     def learn_from_events(self, events: list[Any]) -> None:
         """Scan the event log and update the Beta posterior for each action.
@@ -240,7 +244,7 @@ class BetaPredictor:
                 success_weight = 1.0 - failure_weight
 
             pred = payload.get("prediction")
-            cost = pred.get("cost") if isinstance(pred, dict) else None
+            cost = _cost(pred.get("cost")) if isinstance(pred, dict) else None
             self.update(action, success_weight, failure_weight, cost, context=obs_context)
 
     # ------------------------------------------------------------------

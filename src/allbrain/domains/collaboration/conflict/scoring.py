@@ -8,6 +8,12 @@ from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
 
+def event_file(event: EventRead) -> str | None:
+    """Return the file an event is about, one spelling per file."""
+    path = event.file_path or event.payload.get("file_path") or event.payload.get("file")
+    return path.replace("\\", "/").removeprefix("./") if isinstance(path, str) and path else None
+
+
 class ConflictScorer:
     def score(self, a: EventRead, b: EventRead) -> dict[str, Any]:
         overlap = self._overlap(a, b)
@@ -55,7 +61,7 @@ class ConflictScorer:
         return exp(-delta_seconds / 120)
 
     def _same_file(self, a: EventRead, b: EventRead) -> bool:
-        return bool(a.file_path and b.file_path and a.file_path == b.file_path)
+        return event_file(a) is not None and event_file(a) == event_file(b)
 
     def _same_task(self, a: EventRead, b: EventRead) -> bool:
         task_a = a.payload.get("task") or a.task_hint

@@ -13,6 +13,7 @@ from allbrain.models.session_summary import build_session_summary
 from allbrain.server.constants import EMPTY_SESSION_TTL_HOURS
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
+from allbrain.server.tools._tasks import whole_number
 from allbrain.server.tools.decorators import handle_tool_errors
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,9 @@ def build_session_report(
         previous_by_agent[session.agent_name] = session.started_at
     session_ids = [session.id or 0 for session in sessions]
     counts = context.repository.session_event_counts(session_ids)
-    summaries = context.repository.latest_session_summaries(session_ids)
+    summaries = context.repository.latest_session_summaries(
+        session_ids, promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path)
+    )
     for session in sessions:
         session_id = session.id or 0
         if counts.get(session_id):
@@ -72,7 +75,7 @@ def build_session_report(
         "statuses": dict(sorted(statuses.items())),
         "rapid_reconnects_under_60s": rapid_reconnects,
         "snapshot_count": context.repository.count_snapshots(project_path=context.project_path),
-        "queue_states": context.repository.queue_state_counts(),
+        "queue_states": context.repository.queue_state_counts(project_path=context.project_path),
         "details": details,
     }
 
@@ -80,7 +83,8 @@ def build_session_report(
 @handle_tool_errors
 def summarize_sessions_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     bound_session_id = bind_session_id(context, None)
-    limit = int(kwargs.get("limit", 150) or 150)
+    raw_limit = kwargs.get("limit")
+    limit = 150 if raw_limit is None or raw_limit == "" else whole_number(raw_limit, "limit")
     include_empty = bool(kwargs.get("include_empty", False))
     detail_limit = int(kwargs.get("detail_limit", 20) or 0)
     report = build_session_report(context, limit=limit, include_empty=include_empty, detail_limit=detail_limit)

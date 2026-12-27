@@ -254,7 +254,7 @@ def resolve_project_by_key(db, identifier: str | Path) -> Project | None:
 
     # 2. alias: case-insensitive key match for case-variant spellings.
     alias = db.exec(select(Project).where(func.lower(Project.key) == func.lower(key))).all()
-    alias = [candidate for candidate in alias if candidate.key != key]
+    alias = [candidate for candidate in alias if candidate.key != key and _may_be_same_directory(key, candidate)]
     project = _unique_project(alias, str(identifier))
     if project is not None:
         return project
@@ -265,7 +265,16 @@ def resolve_project_by_key(db, identifier: str | Path) -> Project | None:
         return project
 
     # 4. legacy: normalized identifier vs normalized stored canonical path.
-    return _unique_project(_legacy_candidates(db, key), str(identifier))
+    legacy = [candidate for candidate in _legacy_candidates(db, key) if _may_be_same_directory(key, candidate)]
+    return _unique_project(legacy, str(identifier))
+
+
+def _may_be_same_directory(key: str, candidate: Project) -> bool:
+    """False only when both folders exist and differ, as ``App`` and ``app`` can on a case-sensitive disk."""
+    try:
+        return os.path.samefile(key, candidate.canonical_project_path)
+    except (OSError, ValueError):
+        return True
 
 
 def _mojibake_alias_project(
@@ -309,7 +318,9 @@ def _resolve_worktree_project_path(canonical_path: str) -> str:
     """Resolve a linked git worktree checkout back to its main repository root.
 
     Only activates when ``<canonical_path>/.git`` is a regular file starting
-    with ``gitdir:`` pointing to ``.../.git/worktrees/<name>``. Normal
+    with ``gitdir:`` pointing to ``.../.git/worktrees/<name>``, and only when that
+    folder names this checkout as its worktree: a downloaded folder with a forged
+    ``.git`` file must not read or write another project's history. Normal
     non-worktree directories, submodules, and unreadable or out-of-root targets
     fall back to *canonical_path*.
     """
@@ -342,6 +353,9 @@ def _resolve_worktree_project_path(canonical_path: str) -> str:
     if gitdir_resolved.parent.name != "worktrees" or gitdir_resolved.parent.parent.name != ".git":
         return canonical_path
 
+    if not _is_registered_worktree(gitdir_resolved, git_marker):
+        return canonical_path
+
     main_root = gitdir_resolved.parent.parent.parent
     if main_root == gitdir_resolved.parent.parent:
         return canonical_path
@@ -350,6 +364,15 @@ def _resolve_worktree_project_path(canonical_path: str) -> str:
         return canonicalize_project_path(main_root)
     except (PathTraversalError, OSError, ValueError):
         return canonical_path
+
+
+def _is_registered_worktree(gitdir: Path, git_marker: Path) -> bool:
+    """Git keeps the path of each worktree's ``.git`` file in ``worktrees/<name>/gitdir``."""
+    try:
+        registered = Path((gitdir / "gitdir").read_text(encoding="utf-8", errors="replace").strip())
+        return os.path.samefile(gitdir / registered, git_marker)  # an absolute path replaces gitdir
+    except (OSError, ValueError):
+        return False
 
 
 def _create_legacy_project(db: DbSession, canonical_path: str, key: str) -> Project:
@@ -412,6 +435,7 @@ class ProjectRepository:
     def __init__(self, engine: Engine, *, owns_engine: bool = False):
         self.engine = engine
         self.owns_engine = owns_engine
+        self._worktree_roots: dict[str, str] = {}
 
     def close(self) -> None:
         if self.owns_engine:
@@ -419,8 +443,14 @@ class ProjectRepository:
 
     def resolve_project_path(self, project_path: str | Path | None) -> str:
         """Canonicalize *project_path* and map linked git worktrees to their main repo."""
-        canonical = canonicalize_project_path(project_path)
-        return _resolve_worktree_project_path(_normalize_project_key(canonical))
+        canonical = _normalize_project_key(canonicalize_project_path(project_path))
+        resolved = _resolve_worktree_project_path(canonical)
+        if resolved != canonical:
+            self._worktree_roots[canonical] = resolved
+        elif canonical in self._worktree_roots and not os.path.lexists(os.path.join(canonical, ".git")):
+            # The worktree was removed while this server still runs; its events stay with the main repository.
+            return self._worktree_roots[canonical]
+        return resolved
 
     def get_or_create_project(self, db: DbSession, project_path: str | Path | None) -> Project:
         """Get existing project or create new one for the given path.
