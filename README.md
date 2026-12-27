@@ -286,6 +286,15 @@ source filtering was added.
 - `minimal` profile: 3 tools (`save_event`, `list_events`, `resume_project`)
 - `core` profile: 11 tools (essential workflow + reasoning + context pack)
 
+## What's New in v1.2.0
+
+* **Working together:** durable memories, path locks, messages between agents and approvals; 74 tools in total.
+* **Safer storage:** a schema upgrade is one transaction with a backup before it, and `doctor` checks a database without changing it.
+* **Security:** programs planted in a repository are not run, `orjson` is gone, and quarantine and redaction cover more cases.
+* **Better recall:** resume starts from the most recent task, and search works for non-English text.
+
+Upgrading from 1.1.x migrates the database, and older versions cannot open it afterwards. Read the [upgrade guide](docs/upgrade.md) first.
+
 ## What's New in v1.1.0
 
 ### Security hardening (threat-model remediation)
@@ -348,7 +357,7 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 
 ## Status
 
-- Latest complete local suite: 3,592 passed, 5 skipped; 81 warnings
+- Latest complete local suite (Windows): 5,283 passed, 20 skipped
 - 74 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)

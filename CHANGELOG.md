@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrates the database, and older versions cannot open it afterwards. 1.1.1 was never published to PyPI, so its changes reach PyPI users with this release.
+
 ### Added
+- **21 new tools (74 in total):** durable memories (`remember`, `supersede_memory`, `manage_memory`, `upsert_relation`, `query_knowledge_graph`, `list_quarantined_memories`, `promote_memory`), path locks (`claim_paths`, `release_paths`, `list_locks`), messages between agents (`send_message`, `read_inbox`, `ack_message`, `wait_for_events`), approvals (`request_approval`, `resolve_approval`, `list_approvals`), and `save_events` (atomic batches), `get_event`, `get_file_history` and `preview_claimable_tasks`.
+- **Tool profiles `coding` and `research`:** `allbrain install` writes `--tool-profile coding` (29 tools) for a new client. Existing entries keep their profile.
+- **CLI commands:** `events`, `processes`, `export`, `import` and `hook`; `--version`, `status --json`, `install --portable` and `install --hooks` (lifecycle hooks for Claude Code, Cursor and Codex), and `start --sandbox` (temporary database).
+- **PostgreSQL by URL:** `--database-url` or `ALLBRAIN_DATABASE_URL`.
+- **More filters:** `list_events` takes `types`, `exclude_types`, `file_path`, `text_query`, `order` and `include_audit`; `retrieve_memory` takes `all_projects`, `scope`, `kind`, `file_path` and `since`; `get_context_pack` takes `max_tokens`; `claim_task` can claim a chosen task or one from the shared pool.
+- **Optional dense retrieval:** the `semantic` extra ranks memories with a local Sentence Transformers model (`ALLBRAIN_MEMORY_BACKEND=dense`). Nothing is downloaded automatically.
 - **`allbrain install --db-path`:** put every selected client on one shared database, with a warning when other configured clients use a different file.
 - **Database-safe restarts:** `allbrain restart --all` reuses the existing shared database, refuses ambiguous database choices before stopping servers, and accepts `--db-path` explicitly.
 
@@ -41,7 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
 - **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
 - **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
-
 - **Task queue:** a claim and its `task_started` event are one transaction, so a failed claim no longer uses up an attempt. A claim keeps the task's current goal, and one task cannot be leased twice. `change_task_priority` and `assign_task` reach rows that already wait in the queue. A reopened prerequisite blocks its dependents again, and a task that used all attempts is recorded as failed.
 - **Task tools accepted anything:** updating, prioritizing or deleting an unknown task created an empty one; dependencies could point to missing tasks or form a cycle; `update_task` without a change was stored. These calls are refused now. A handoff of a task another agent is working on is refused unless `from_agent` is that agent.
 - **Same database, different answers:** full replay and snapshot replay now give the same tasks, failures and blockers. Blockers and failures end when their task does, and one malformed event no longer breaks every later resume.
@@ -82,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `allbrain.core.merge` (`StateMerger`). It was internal; snapshots now store the complete state.
 
 ### Changed
+- **Database schema 0014:** databases from 1.1.0 are at 0003, from 1.1.1 at 0004. The first start backs a SQLite file up as `<db>.bak-<timestamp>` and migrates it. A database whose history fails the integrity check is left unchanged, and the server says why it does not start.
+- **`doctor` and `status` no longer migrate:** they only read a local SQLite file, and exit with 1 when it still needs an upgrade.
+- **Commands use the git root:** a command started in a subfolder binds to the repository, not to the subfolder.
+- **`task_updated` on a completed task reopens it,** with a warning in the response.
+- **Dependencies:** `fastmcp` 3.4.10 and `GitPython` 3.1.58 are the new minimums.
 - **Faster everyday tools:** git information is read with parallel commands, and word splitting, event types and the JSON decoder are reused between events. On a project with 7,600 events, `git_info`, `resume_project`, `get_context_pack` and `retrieve_memory` take about half the time or less.
 - **`database_busy`:** a tool call that could not get the database lock now has this `error_code` and can be retried.
 - `request_approval` and `resolve_approval` say that another agent may decide, not only a human.

@@ -4,7 +4,7 @@ import os
 
 __all__ = ["__version__"]
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 if os.name == "nt":
     # Windows looks for a program in the current folder before PATH, and that folder is
