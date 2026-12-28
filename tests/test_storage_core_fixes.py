@@ -84,27 +84,43 @@ def test_open_write_session_lock_ordering_commit_and_rollback(tmp_path: Path, mo
         engine.dispose()
 
 
-def test_open_write_session_skips_sqlite_lock_for_non_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    engine = create_engine_for_path(tmp_path / "non_sqlite.db")
-    init_db(engine)
-    entered = False
+def test_open_write_session_takes_the_postgres_lock_instead_of_the_sqlite_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace: list[str] = []
 
-    class FailingLock:
+    class TrackingLock:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
         def __enter__(self) -> None:
-            nonlocal entered
-            entered = True
+            trace.append(f"{self.name} enter")
 
         def __exit__(self, exc_type, exc, tb) -> None:
-            return None
+            trace.append(f"{self.name} exit")
 
-    monkeypatch.setattr(database_module, "_SQLITE_WRITE_LOCK", FailingLock())
+    class FakeConnection:
+        def exec_driver_sql(self, statement: str) -> None:
+            trace.append(statement)
+
+    monkeypatch.setattr(database_module, "_SQLITE_WRITE_LOCK", TrackingLock("sqlite"))
+    monkeypatch.setattr(database_module, "_POSTGRES_WRITE_LOCK", TrackingLock("postgres"))
+    engine = create_engine_for_path(tmp_path / "postgres.db")
     monkeypatch.setattr(engine.dialect, "name", "postgresql")
+    monkeypatch.setattr(database_module.Session, "connection", lambda _self: FakeConnection())
     try:
-        with database_module.open_write_session(engine) as db:
-            db.connection().exec_driver_sql("SELECT 1")
-        assert entered is False
+        with database_module.open_write_session(engine):
+            trace.append("body")
     finally:
         engine.dispose()
+
+    assert trace == [
+        "postgres enter",
+        "SET LOCAL lock_timeout = '30s'",
+        f"SELECT pg_advisory_xact_lock({database_module._POSTGRES_WRITE_LOCK_KEY})",
+        "body",
+        "postgres exit",
+    ]
 
 
 def test_sqlite_write_lock_is_reentrant() -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from allbrain.models.schemas import UserInputError
 from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.server.tools.collaboration import claim_paths_impl, wait_for_events_impl
 from allbrain.server.tools.events import promote_event_impl, save_event_impl
@@ -18,6 +19,12 @@ from tests._helpers import make_context, make_context_from_repo
 def test_windows_spellings_of_one_file_are_one_lock() -> None:
     for spelling in ("src./auth.py", "src/auth.py.", "src/auth.py . "):
         assert validate_relative_project_path(spelling) == "src/auth.py"
+    for spelling in ("src/...", "src/ .", "src/. .", "src/.. .", "src/ /...", "src/."):
+        assert validate_relative_project_path(spelling) == "src"
+    assert validate_relative_project_path(".") == "."
+    for spelling in ("..", "src/..", "src/.. /auth.py", ".. /auth.py", "/...", "/.../auth.py"):
+        with pytest.raises(UserInputError):
+            validate_relative_project_path(spelling)
 
 
 @pytest.mark.parametrize(

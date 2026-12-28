@@ -32,6 +32,11 @@ from allbrain.storage.merge_preflight import run_merge_preflight
 # SQLite's lock + PRAGMA busy_timeout), which keeps "database is locked" from
 # surfacing under multi-agent load.
 _SQLITE_WRITE_LOCK = threading.RLock()
+# PostgreSQL has no single writer, but the callers rely on one: they read the held
+# leases, the active path locks or the last event hash and then write. The database
+# lock below orders processes; this one keeps waiting threads from using up the pool.
+_POSTGRES_WRITE_LOCK = threading.RLock()
+_POSTGRES_WRITE_LOCK_KEY = int.from_bytes(b"allbrain", "big")
 
 
 @contextmanager
@@ -674,8 +679,9 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent SQLite writers
     within a single OS process (e.g. a thread pool serving MCP tool calls),
     acquired before checking out a connection or running ``BEGIN IMMEDIATE``
-    and held across commit/rollback and session close. Non-SQLite dialects skip
-    the SQLite lock. Cross-process contention is handled by
+    and held across commit/rollback and session close. PostgreSQL gets the same
+    single writer from an advisory lock that ends with the transaction; waiting
+    for it fails after 30 seconds as well. Cross-process contention is handled by
     ``PRAGMA busy_timeout=30000``, which lets SQLite queue writers for up to
     30 seconds before raising ``"database is locked"``.
 
@@ -687,13 +693,19 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     manager at the call site.
     """
     is_sqlite = engine.dialect.name == "sqlite"
+    is_postgres = engine.dialect.name == "postgresql"
     with ExitStack() as stack:
         if is_sqlite:
             stack.enter_context(_SQLITE_WRITE_LOCK)
+        elif is_postgres:
+            stack.enter_context(_POSTGRES_WRITE_LOCK)
         db = Session(engine, expire_on_commit=False)
         try:
             if is_sqlite:
                 db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            elif is_postgres:
+                db.connection().exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+                db.connection().exec_driver_sql(f"SELECT pg_advisory_xact_lock({_POSTGRES_WRITE_LOCK_KEY})")
             yield db
             db.commit()
         except Exception:

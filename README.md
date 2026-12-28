@@ -357,7 +357,7 @@ AllBrain stores events, sessions, and audit logs in local SQLite. Data never lea
 
 ## Status
 
-- Latest complete local suite (Windows): 5,283 passed, 20 skipped
+- Latest complete local suite (Windows): 5,283 passed, 21 skipped
 - 74 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)

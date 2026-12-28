@@ -228,8 +228,11 @@ def test_non_sqlite_resume_avoids_sqlite_json_function(tmp_path: Path, monkeypat
 
     def reject_sqlite_function(conn, cursor, statement, parameters, execution_context, executemany):
         assert "json_extract" not in statement.lower()
+        if "lock_timeout" in statement or "pg_advisory_xact_lock" in statement:
+            statement = "SELECT 1"  # the database behind the PostgreSQL name is still SQLite
+        return statement, parameters
 
-    sqlalchemy_event.listen(context.repository.engine, "before_cursor_execute", reject_sqlite_function)
+    sqlalchemy_event.listen(context.repository.engine, "before_cursor_execute", reject_sqlite_function, retval=True)
     try:
         monkeypatch.setattr(context.repository.engine.dialect, "name", dialect)
         result = resume_project_impl(context, include_git=False, use_snapshot=True, detail="full")

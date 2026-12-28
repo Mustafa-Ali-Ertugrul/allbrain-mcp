@@ -58,7 +58,8 @@ Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrat
 - **`list_events`:** `since` and `until` compare in UTC and the summary counts the whole history.
 - **Conflicts:** `resolve_conflicts(persist=True)` had no effect on later calls; a conflict with a winner is not reported again. Two spellings of one path are the same file.
 - **Planning tools:** `explain_decision` and `estimate_confidence` could describe an older run with the same `plan_id`; they use the newest one. A small `max_horizon` returned an error, `scenario_recommendation_threshold` was ignored, bad scenario values were internal errors, and the world state came from the server's folder instead of the project.
-- **Path locks:** `SRC` and `src/auth.py`, `src/./auth.py` and `src/auth.py`, `src/**/*.py` and `src/app.py`, and on Windows `src./app.py` and `src/app.py` now overlap, so two agents cannot lock the same file.
+- **PostgreSQL with several agents:** two processes writing at the same moment could both claim one task or lock one file, and the event hash chain could break. Writers now take turns, as they do on SQLite.
+- **Path locks:** `SRC` and `src/auth.py`, `src/./auth.py` and `src/auth.py`, `src/**/*.py` and `src/app.py`, and on Windows `src./app.py` and `src/app.py`, or `src/...` and `src`, now overlap, so two agents cannot lock the same file.
 - **Dashboard:** one stalled client no longer blocks every other one, errors are JSON answers, `--host ::1` works, and a blank `ALLBRAIN_DASHBOARD_TOKEN` counts as unset. Promoting an event that is not quarantined answers 409.
 - **Bad arguments:** lone surrogates, integers beyond 64 bits and similar values are `user_input_error` instead of an internal error.
 - **Client config files** keep their comments, BOM, line endings and permissions when `allbrain install` or `uninstall` edits them.

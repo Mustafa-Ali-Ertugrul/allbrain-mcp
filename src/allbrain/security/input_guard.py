@@ -153,6 +153,14 @@ def _sanitize_payload_fields_impl(payload: dict[str, Any], *, depth: int, max_de
 _MAX_PATH_LENGTH = 4096
 
 
+def _trim_windows_segment(segment: str) -> str:
+    """Drop the dots and spaces Windows ignores at the end of a name; "src/..." opens "src"."""
+    trimmed = segment.rstrip(" .")
+    if trimmed or not segment:
+        return trimmed
+    return ".." if segment.rstrip(" ") == ".." else "."
+
+
 def validate_relative_project_path(path: str) -> str:
     """Validate and normalize a project-relative path or glob lock pattern (fail-closed)."""
     from allbrain.models.schemas import UserInputError
@@ -166,10 +174,10 @@ def validate_relative_project_path(path: str) -> str:
         raise UserInputError("path must be non-empty")
     cleaned = stripped.replace("\\", "/")
     cleaned = _MULTI_SLASH_RE.sub("/", cleaned)
+    if os.name == "nt":  # "src./a.py" and "src/a.py " open "src/a.py"; two locks must not differ by that
+        cleaned = "/".join(_trim_windows_segment(segment) for segment in cleaned.split("/"))
     if cleaned != ".":  # "src/./a.py" is "src/a.py"; a leading "/" stays and is refused below
         cleaned = "/".join(segment for segment in cleaned.split("/") if segment != ".")
-    if os.name == "nt":  # "src./a.py" and "src/a.py " open "src/a.py"; two locks must not differ by that
-        cleaned = "/".join(segment.rstrip(" .") or segment for segment in cleaned.split("/"))
     if cleaned not in {"*", "."}:
         cleaned = cleaned.rstrip("/")
     if not cleaned:
