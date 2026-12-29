@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sys
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import col, select
+from sqlmodel import Session, col, select
 from uuid6 import uuid7
 
 from allbrain.events import EventType
@@ -29,6 +30,11 @@ def _current_project_id(context: BrainContext) -> int | None:
     """
     project = context.repository.get_project_by_path(context.project_path)
     return project.id if project is not None else None
+
+
+def _write_session(context: BrainContext, session: Session | None) -> AbstractContextManager[Session]:
+    """Join the caller's write transaction, or open one that commits at the end of the block."""
+    return nullcontext(session) if session is not None else open_write_session(context.repository.engine)
 
 
 def _find_existing_queue_item(db, key: str, project_id: int) -> QueueItemRecord | None:
@@ -79,6 +85,7 @@ class QueueManager:
         node_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         idempotency_prefix: str = "task",
+        _session: Session | None = None,
     ) -> dict[str, Any]:
         """Enqueue a worker-claimable item scoped to *agent_id* and the current project.
 
@@ -117,7 +124,7 @@ class QueueManager:
         }
         key = f"{idempotency_prefix}:p{project_id}:{resolved_workflow}:{task_id}:{agent_id}"
         try:
-            with open_write_session(self.context.repository.engine) as db:
+            with _write_session(self.context, _session) as db:
                 existing = _find_existing_queue_item(db, key, project_id)
                 if existing is not None:
                     return _record_data(existing)
@@ -140,10 +147,12 @@ class QueueManager:
                     record,
                     {"queue_backend": "sqlite", "idempotency_key": key},
                 )
-                db.commit()
+                db.flush()
                 db.refresh(record)
                 return _record_data(record)
         except IntegrityError:
+            if _session is not None:
+                raise
             with open_session(self.context.repository.engine) as db:
                 existing = _find_existing_queue_item(db, key, project_id)
                 if existing is not None:
@@ -196,6 +205,7 @@ class QueueManager:
         goal: str | None = None,
         metadata_update: dict[str, Any] | None = None,
         enqueue_if_missing: bool = True,
+        _session: Session | None = None,
     ) -> dict[str, Any] | None:
         """Release any active lease for *task_id* and requeue it for *to_agent*.
 
@@ -209,7 +219,7 @@ class QueueManager:
         now = utc_now()
         project_id = _current_project_id(self.context)
         if project_id is not None:
-            with open_write_session(self.context.repository.engine) as db:
+            with _write_session(self.context, _session) as db:
                 records = list(
                     db.exec(
                         select(QueueItemRecord)
@@ -234,7 +244,7 @@ class QueueManager:
                                 record,
                                 {"lease_id": old_lease, "reassigned_to": to_agent, "queue_backend": "sqlite"},
                             )
-                    db.commit()
+                    db.flush()
                     db.refresh(targets[-1])
                     return _record_data(targets[-1])
         if not enqueue_if_missing:
@@ -246,6 +256,7 @@ class QueueManager:
             workflow_id=task_id,
             metadata=metadata_update,
             idempotency_prefix="task",
+            _session=_session,
         )
 
 
@@ -883,6 +894,7 @@ class QueueCoordinator:
         goal: str | None = None,
         metadata_update: dict[str, Any] | None = None,
         enqueue_if_missing: bool = True,
+        _session: Session | None = None,
     ) -> dict[str, Any] | None:
         return self.manager.reassign_task_queue_item(
             task_id,
@@ -890,6 +902,7 @@ class QueueCoordinator:
             goal=goal,
             metadata_update=metadata_update,
             enqueue_if_missing=enqueue_if_missing,
+            _session=_session,
         )
 
     def claim(self, **kwargs: Any) -> dict[str, Any] | None:

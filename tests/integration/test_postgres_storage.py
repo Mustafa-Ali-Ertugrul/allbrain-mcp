@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import text, update
+from sqlmodel import col
 
 from allbrain.domains.collaboration.agents.queue import QueueItem
 from allbrain.domains.collaboration.agents.queues import SQLiteTaskQueue
 from allbrain.domains.collaboration.workflow.models import TaskNode
+from allbrain.models.entities import Session, utc_now
 from allbrain.server.queueing import QueueCoordinator
 from allbrain.storage import BrainRepository, create_engine_for_url, init_db
 from allbrain.storage.database import open_session
@@ -89,6 +93,44 @@ def test_postgres_get_or_create_project_is_case_insensitive() -> None:
         repository.close()
 
 
+def test_postgres_server_time_zone_does_not_shift_locks_and_leases(tmp_path: Path) -> None:
+    admin = create_engine_for_url(service_url("ALLBRAIN_TEST_POSTGRES_URL")).execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    database = f"allbrain_tz_{uuid4().hex}"
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f"CREATE DATABASE {database}")
+        conn.exec_driver_sql(f"ALTER DATABASE {database} SET timezone TO 'America/New_York'")
+    engine = create_engine_for_url(admin.url.set(database=database).render_as_string(hide_password=False))
+    root = tmp_path / f"project-{uuid4().hex}"
+    root.mkdir()
+    try:
+        init_db(engine)
+        repository = BrainRepository(engine)
+        locks = [
+            bool(
+                repository.collab.claim_paths(root, paths=["src/x.py"], owner_agent=agent, ttl_seconds=300)["acquired"]
+            )
+            for agent in ("agent_a", "agent_b")
+        ]
+        assert locks == [True, False]
+        queue = QueueCoordinator(make_context_from_repo(repository, root, agent="agent_a"))
+        queue.enqueue_task(task_id="t", goal="Write the report", agent_id="any", workflow_id="w")
+        claim = queue.claim(agent_id="agent_a", server_instance_id="srv_a", task_id="t", lease_ttl_seconds=300)
+        assert claim is not None
+        queue.renew(
+            queue_item_id=claim["queue_item_id"],
+            lease_id=claim["lease_id"],
+            server_instance_id="srv_a",
+            lease_ttl_seconds=300,
+        )
+    finally:
+        engine.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE {database} WITH (FORCE)")
+        admin.dispose()
+
+
 def test_postgres_writers_in_two_processes_take_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One task, one path lock and one hash chain, although PostgreSQL lets writers run side by side."""
 
@@ -154,6 +196,55 @@ def test_postgres_writers_in_two_processes_take_turns(tmp_path: Path, monkeypatc
     finally:
         for engine in engines:
             engine.dispose()
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE {database} WITH (FORCE)")
+        admin.dispose()
+
+
+def test_postgres_heartbeat_during_stale_cleanup_keeps_the_session(tmp_path: Path) -> None:
+    admin = create_engine_for_url(service_url("ALLBRAIN_TEST_POSTGRES_URL")).execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    database = f"allbrain_stale_{uuid4().hex}"
+    with admin.connect() as conn:
+        conn.exec_driver_sql(f"CREATE DATABASE {database}")
+    engine = create_engine_for_url(admin.url.set(database=database).render_as_string(hide_password=False))
+    root = tmp_path / f"project-{uuid4().hex}"
+    root.mkdir()
+
+    def lock_waits() -> int:
+        # A new statement on the autocommit engine: pg_stat_activity does not change within a transaction.
+        with admin.connect() as conn:
+            return conn.execute(
+                text("SELECT count(*) FROM pg_stat_activity WHERE datname = :name AND wait_event_type = 'Lock'"),
+                {"name": database},
+            ).scalar_one()
+
+    try:
+        init_db(engine)
+        repository = BrainRepository(engine)
+        session_id = repository.create_session(root, "postgres-agent").id or 0
+        repository.touch_session(session_id, at=utc_now() - timedelta(hours=2))
+        with ThreadPoolExecutor(1) as pool:
+            with engine.begin() as heartbeat:  # commits, or rolls back when an assertion fails, before the pool waits
+                heartbeat.execute(
+                    update(Session).where(col(Session.id) == session_id).values(last_heartbeat_at=utc_now())
+                )
+                cleanup = pool.submit(
+                    repository.reconcile_stale_sessions,
+                    project_path=root,
+                    stale_before=utc_now() - timedelta(minutes=30),
+                )
+                deadline = time.monotonic() + 10
+                while not lock_waits():
+                    assert time.monotonic() < deadline, "the cleanup never waited for the heartbeat"
+                    time.sleep(0.05)
+            assert cleanup.result(timeout=10) == []
+        with open_session(engine) as db:
+            stored = db.get(Session, session_id)
+        assert stored is not None and stored.status == "active"
+    finally:
+        engine.dispose()
         with admin.connect() as conn:
             conn.exec_driver_sql(f"DROP DATABASE {database} WITH (FORCE)")
         admin.dispose()

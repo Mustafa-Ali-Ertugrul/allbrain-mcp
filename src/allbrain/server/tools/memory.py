@@ -640,12 +640,18 @@ def _retrieve_event_memories(
     return workflows, failures, backend
 
 
+def _reject_null_bytes(*values: Any) -> None:
+    if any(isinstance(value, str) and "\x00" in value for value in values):
+        raise UserInputError("null byte (\\x00) is not allowed in input")
+
+
 def _parse_retrieve_args(context: BrainContext, kwargs: dict[str, Any]) -> dict[str, Any]:
     query = kwargs.get("query")
     if not isinstance(query, str) or not query.strip():
         raise UserInputError("query is required")
     if any("\ud800" <= character <= "\udfff" for character in query):
         raise UserInputError("query is not valid text")
+    _reject_null_bytes(*(kwargs.get(name) for name in ("query", "kind", "file_path", "scope", "since")))
     all_projects = _coerce_bool(kwargs.get("all_projects", False))
     if not isinstance(all_projects, bool):
         raise UserInputError("all_projects must be true or false")
@@ -1031,6 +1037,7 @@ def promote_memory_impl(context: BrainContext, memory_id: str) -> ToolResult:
     The memory must be quarantined and in scope. Self promotion is not
     allowed: the calling agent cannot promote a memory it created.
     """
+    _reject_null_bytes(memory_id)
     bound_session_id = bind_session_id(context, None)
     updated = context.repository.memories.promote_memory(
         context.project_path,

@@ -153,6 +153,13 @@ def create_engine_for_url(database_url: str) -> Engine:
         )
     else:
         kwargs.update({"pool_size": 5, "max_overflow": 10})
+    if url.get_backend_name() == "postgresql":
+        # The timestamp columns have no time zone and are read back as UTC, but PostgreSQL
+        # stores aware values in the zone of the connection. connect_args replaces options
+        # from the URL, so keep those; the last -c wins.
+        url_options = url.query.get("options", ())
+        options = [url_options] if isinstance(url_options, str) else list(url_options)
+        kwargs["connect_args"] = {"options": " ".join([*options, "-c timezone=UTC"])}
     engine = create_engine(database_url, **kwargs)
     if url.get_backend_name() == "sqlite":
         event.listen(engine, "connect", _set_sqlite_pragmas)

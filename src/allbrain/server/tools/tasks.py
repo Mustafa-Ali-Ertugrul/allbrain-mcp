@@ -260,6 +260,7 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         metrics=metrics,
     )
     with atomic_write(context) as db:
+        get_open_task_or_raise(load_known_tasks(context, data.task_id), data.task_id)
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -323,9 +324,9 @@ def _check_new_dependency(task_state: dict[str, Any], task_id: str, depends_on: 
 @handle_tool_errors
 def add_task_dependency_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = TaskDependencyInput.model_validate(kwargs)
-    _check_new_dependency(load_known_tasks(context, data.task_id, data.depends_on), data.task_id, data.depends_on)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
+        _check_new_dependency(load_known_tasks(context, data.task_id, data.depends_on), data.task_id, data.depends_on)
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -372,6 +373,12 @@ def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResul
     return ToolResult(ok=True, data=event_to_read(event).model_dump(mode="json"))
 
 
+def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str) -> None:
+    holder = QueueCoordinator(context).manager.lease_holder(task_id)
+    if holder is not None and holder != from_agent:
+        raise UserInputError(f"{holder} is working on {task_id}; only a handoff from {holder} can move it")
+
+
 def _append_handoff_events(
     context: BrainContext,
     *,
@@ -381,7 +388,7 @@ def _append_handoff_events(
     assignment: dict[str, Any],
     resolved_to: str,
     handoff_extras: dict[str, Any],
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any, Any, dict[str, Any] | None]:
     handoff_payload = {
         "task_id": data.task_id,
         "from_agent": data.from_agent,
@@ -391,6 +398,8 @@ def _append_handoff_events(
         **handoff_extras,
     }
     with atomic_write(context) as db:
+        get_open_task_or_raise(load_known_tasks(context, data.task_id), data.task_id)
+        _check_handoff_lease(context, data.task_id, data.from_agent)
         handoff_event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -435,7 +444,22 @@ def _append_handoff_events(
             session_id=bound_session_id,
             _session=db,
         )
-    return handoff_event, assigned_event, decision_event
+        queue_meta: dict[str, Any] = {
+            "handoff_from": data.from_agent,
+            "handoff_to": resolved_to,
+            "handoff_event_id": handoff_event.id,
+            **({"handoff_reason": data.reason} if data.reason is not None else {}),
+            **handoff_extras,
+        }
+        queue_item = QueueCoordinator(context).reassign_task_queue_item(
+            task_id=data.task_id,
+            to_agent=resolved_to,
+            goal=task.get("goal"),
+            metadata_update=queue_meta,
+            enqueue_if_missing=True,
+            _session=db,
+        )
+    return handoff_event, assigned_event, decision_event, queue_item
 
 
 @handle_tool_errors
@@ -447,9 +471,7 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
     task_state, metrics = load_task_projection(context, project_id=project.id, batch_size=data.limit)
     task = get_open_task_or_raise(task_state, data.task_id)
-    holder = QueueCoordinator(context).manager.lease_holder(data.task_id)
-    if holder is not None and holder != data.from_agent:
-        raise UserInputError(f"{holder} is working on {data.task_id}; only a handoff from {holder} can move it")
+    _check_handoff_lease(context, data.task_id, data.from_agent)
     recommendation = _recommend_handoff(
         context,
         task=task,
@@ -462,7 +484,7 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     handoff_extras = {
         field: getattr(data, field) for field in _STRUCTURED_HANDOFF_FIELDS if getattr(data, field) is not None
     }
-    handoff_event, assigned_event, decision_event = _append_handoff_events(
+    handoff_event, assigned_event, decision_event, queue_item = _append_handoff_events(
         context,
         bound_session_id=bound_session_id,
         data=data,
@@ -470,20 +492,6 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         assignment=recommendation["assignment"],
         resolved_to=resolved_to,
         handoff_extras=handoff_extras,
-    )
-    queue_meta: dict[str, Any] = {
-        "handoff_from": data.from_agent,
-        "handoff_to": resolved_to,
-        "handoff_event_id": handoff_event.id,
-        **({"handoff_reason": data.reason} if data.reason is not None else {}),
-        **handoff_extras,
-    }
-    queue_item = QueueCoordinator(context).reassign_task_queue_item(
-        task_id=data.task_id,
-        to_agent=resolved_to,
-        goal=task.get("goal"),
-        metadata_update=queue_meta,
-        enqueue_if_missing=True,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
     return ToolResult(

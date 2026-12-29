@@ -13,3 +13,8 @@ event log because replay, causal links, sessions, and queue leases are relationa
 Writes to one PostgreSQL database run one at a time, as on SQLite: task claims,
 path locks and the event hash chain need a single writer. Reads are not affected.
 A writer that waits longer than 30 seconds gets an error.
+
+AllBrain connects with the startup option `-c timezone=UTC`, whatever the time
+zone of the server is. PgBouncer refuses startup options unless it is configured
+with `ignore_startup_parameters = options`; it then drops them, so set the time
+zone of the database itself to UTC.

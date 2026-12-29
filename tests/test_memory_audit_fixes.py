@@ -25,6 +25,7 @@ from allbrain.server.tools.memory import (
     get_file_history_impl,
     list_quarantined_memories_impl,
     manage_memory_impl,
+    promote_memory_impl,
     remember_impl,
     retrieve_memory_impl,
     supersede_memory_impl,
@@ -185,6 +186,30 @@ def test_bad_search_arguments_are_user_errors(tmp_path: Path, bad: dict[str, Any
     result = retrieve_memory_impl(make_context(tmp_path), **{"query": "x", **bad})
     assert not result.ok
     assert result.error_code == "user_input_error"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"query": "a\x00b"},
+        {"kind": "fa\x00ct"},
+        {"file_path": "src/a\x00b.py"},
+        {"scope": "pro\x00ject"},
+        {"since": "2026-01-01T00:00:00+00:00\x00"},
+    ],
+)
+def test_null_byte_in_search_arguments_is_a_user_error(tmp_path: Path, bad: dict[str, Any]) -> None:
+    result = retrieve_memory_impl(make_context(tmp_path), **{"query": "x", **bad})
+    assert not result.ok
+    assert result.error_code == "user_input_error"
+    assert result.error == "null byte (\\x00) is not allowed in input"
+
+
+def test_null_byte_in_memory_id_is_a_user_error(tmp_path: Path) -> None:
+    result = promote_memory_impl(make_context(tmp_path), memory_id="mem\x001")
+    assert not result.ok
+    assert result.error_code == "user_input_error"
+    assert result.error == "null byte (\\x00) is not allowed in input"
 
 
 # --- event-derived memory ---------------------------------------------------

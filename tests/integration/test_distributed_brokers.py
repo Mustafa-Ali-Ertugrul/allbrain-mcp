@@ -107,7 +107,7 @@ async def test_queue_size_and_waiting(make_queue) -> None:
     assert time.monotonic() - started < 0.2
     started = time.monotonic()
     assert await queue.dequeue(timeout=0.3) is None
-    assert time.monotonic() - started >= 0.3
+    assert time.monotonic() - started >= 0.25  # Windows timers may fire one clock tick (about 16 ms) early
     for name in ("a", "b"):
         await queue.enqueue(_item(name))
     assert queue.qsize() == 2
