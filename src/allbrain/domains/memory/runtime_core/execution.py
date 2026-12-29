@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.events.numbers import finite_number
+
 
 class ExecutionPlanningBridge:
     def plan(
         self, objective: dict[str, Any], economic: dict[str, Any], decomposition: dict[str, Any]
     ) -> dict[str, Any]:
-        confidence = float(objective.get("confidence", economic.get("confidence", 0.75)) or 0.75)
+        confidence = finite_number(objective.get("confidence"), finite_number(economic.get("confidence"), 0.75))
         if economic["risk_level"] in {"high", "critical"}:
             strategy = "safe_execution"
         elif confidence < 0.55:

@@ -28,6 +28,6 @@ class EconomicEvaluationBridge:
             risk_adjusted_value=risk_adjusted_value,
             risk_level=risk_level,
             decision=decision,
-            confidence=objective.economic_confidence or objective.confidence,
+            confidence=objective.confidence if objective.economic_confidence is None else objective.economic_confidence,
             engine_id=self.engine_id,
         )

@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from allbrain.domains.collaboration.conflict.scoring import ConflictScorer
+from allbrain.domains.collaboration.conflict.scoring import ConflictScorer, event_file
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
@@ -15,6 +15,10 @@ CONFLICT_EVENT_TYPES = {
     EventType.TASK_BLOCKED.value,
 }
 
+# Comparing every pair is quadratic: thousands of events on one file would take minutes and gigabytes.
+_MAX_NEIGHBOURS = 50
+MAX_CONFLICTS = 1000
+
 
 def _conflict_key(event: EventRead) -> str:
     """Derive a bucketing key for conflict detection.
@@ -23,7 +27,7 @@ def _conflict_key(event: EventRead) -> str:
     L2 (task-level) conflicts are grouped by task hint / task payload.
     Falls back to the event id when neither is available.
     """
-    file_path = event.file_path or event.payload.get("file_path") or event.payload.get("file")
+    file_path = event_file(event)
     if file_path:
         return f"file:{file_path}"
     task = event.payload.get("task") or event.task_hint
@@ -119,6 +123,7 @@ class ConflictDetector:
         self.scorer = scorer or ConflictScorer()
 
     def detect(self, events: list[EventRead], threshold: float = 0.7) -> list[dict[str, Any]]:
+        """Return conflicts, oldest first; only the newest ``MAX_CONFLICTS`` when there are more."""
         conflicts: list[dict[str, Any]] = []
         bounds = _build_boundaries(events)
         # Bucket candidates by file/task key so we only compare events that
@@ -130,9 +135,10 @@ class ConflictDetector:
             if _agent_of(event) == "allbrain" or event.source == "git_observer":
                 continue
             buckets[_conflict_key(event)].append((idx, event))
-        for bucket in buckets.values():
-            for pos, (idx_a, a) in enumerate(bucket):
-                for idx_b, b in bucket[pos + 1 :]:
+        for bucket in sorted(buckets.values(), key=lambda items: items[-1][0], reverse=True):
+            for pos in range(len(bucket) - 1, 0, -1):
+                idx_b, b = bucket[pos]
+                for idx_a, a in reversed(bucket[max(0, pos - _MAX_NEIGHBOURS) : pos]):
                     if _agent_of(a) == _agent_of(b):
                         continue
                     level = self.scorer.level(a, b)
@@ -146,7 +152,7 @@ class ConflictDetector:
                     conflicts.append(
                         {
                             "level": level,
-                            "file": a.file_path if level == "L1" else None,
+                            "file": event_file(a) if level == "L1" else None,
                             "task": (a.payload.get("task") or a.task_hint) if level == "L2" else None,
                             "agents": sorted({_agent_of(a), _agent_of(b)}),
                             "score": score["score"],
@@ -154,4 +160,6 @@ class ConflictDetector:
                             "evidence_event_ids": [a.id, b.id],
                         }
                     )
-        return conflicts
+                    if len(conflicts) == MAX_CONFLICTS:
+                        return conflicts[::-1]
+        return conflicts[::-1]

@@ -26,6 +26,31 @@ def get_task_or_raise(task_state: dict[str, Any], task_id: str) -> dict[str, Any
     return task
 
 
+def get_open_task_or_raise(task_state: dict[str, Any], task_id: str) -> dict[str, Any]:
+    """Return a task that can still be given to an agent."""
+    task = get_task_or_raise(task_state, task_id)
+    if task.get("status") == "deleted":
+        raise UserInputError(f"Task {task_id} was deleted; create a new task instead")
+    if task.get("status") == "completed":
+        raise UserInputError(f"Task {task_id} is completed; reopen it with update_task first")
+    return task
+
+
+def load_known_tasks(context: BrainContext, *task_ids: str, include_quarantined: bool = False) -> dict[str, Any]:
+    """Load the task projection and refuse ids no earlier event introduced, instead of inventing empty tasks."""
+    from allbrain.server.tools._events import load_task_projection
+
+    project = context.repository.get_project_by_path(context.project_path)
+    if project is None or project.id is None:
+        raise UserInputError("project does not exist")
+    task_state, _metrics = load_task_projection(
+        context, project_id=project.id, batch_size=5000, include_quarantined=include_quarantined
+    )
+    for task_id in task_ids:
+        get_task_or_raise(task_state, task_id)
+    return task_state
+
+
 def append_selection_decision(
     context: BrainContext,
     *,
@@ -63,10 +88,23 @@ def append_selection_decision(
     )
 
 
+def whole_number(value: Any, name: str) -> int:
+    """Read an integer argument; clients may send it as text."""
+    try:
+        number = int(value) if isinstance(value, str) else value
+    except ValueError:
+        number = None
+    if type(number) is not int:
+        raise UserInputError(f"{name} must be a whole number")
+    return number
+
+
 def observability_project_and_limit(context: BrainContext, kwargs: dict[str, Any]) -> tuple[str, int]:
     project_path = context.project_path
     raw_limit = kwargs.get("limit", 5000)
-    limit = 5000 if raw_limit is None or raw_limit == "" or raw_limit is False else int(raw_limit)
+    if raw_limit is None or raw_limit == "" or raw_limit is False:
+        raw_limit = 5000
+    limit = whole_number(int(raw_limit) if raw_limit is True else raw_limit, "limit")
     if limit < 1 or limit > 50000:
         raise UserInputError("limit must be between 1 and 50000")
     return project_path, limit

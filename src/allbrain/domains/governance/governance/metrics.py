@@ -39,7 +39,8 @@ class GovernanceMetrics:
                     alignment_scores.append(float(payload["alignment_score"]))
                 if isinstance(payload.get("identity_consistency_score"), int | float):
                     identity_scores.append(float(payload["identity_consistency_score"]))
-                constitutional_violations += len(payload.get("constitutional_violations", []) or [])
+                violations = payload.get("constitutional_violations")
+                constitutional_violations += len(violations) if isinstance(violations, list) else 0
             elif event.type == "governance_post_check_completed" and payload.get("constitutional_violation"):
                 constitutional_violations += 1
 

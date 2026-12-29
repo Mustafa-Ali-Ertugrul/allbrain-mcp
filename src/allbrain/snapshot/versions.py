@@ -4,7 +4,9 @@ SNAPSHOT_SCHEMA_VERSION = "7.2"
 # still carry deleted/completed tasks, so they must be rebuilt by full replay.
 # 7.4: task_updated on a completed task reopens it (status "started"). 7.3
 # snapshots kept such tasks completed, so they are not reducer-compatible.
-REDUCER_VERSION = "7.4"
+# 7.5: quarantined events are left out and a deleted task stays deleted. 7.4
+# snapshots can hold quarantined task text, so they are not reducer-compatible.
+REDUCER_VERSION = "7.5"
 COMPRESSION_VERSION = "1.1"
 
 COMPATIBLE_SNAPSHOT_SCHEMA_VERSIONS = {"3.1", "4.0", "5.0", "6.0", "7.0", "7.1", SNAPSHOT_SCHEMA_VERSION}

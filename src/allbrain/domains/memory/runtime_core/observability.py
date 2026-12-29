@@ -90,7 +90,7 @@ class ObservabilityCollector:
             return 0.7
 
         try:
-            events = context.repository.list_events(project_path=resolved, limit=5000)
+            events = context.repository.list_visible_events(project_path=resolved, limit=5000)
         except Exception as exc:
             logger.debug("Failed to collect historical event rate: %s", exc, exc_info=True)
             return 0.7

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -100,9 +101,12 @@ class AllBrainClient:
         ]
         if self.config.db_path is not None:
             args.extend(["--db-path", str(self.config.db_path)])
+        # MCP hands a server only a few basic variables; without this one the setting has no effect.
+        roots = os.environ.get("ALLBRAIN_ALLOWED_PROJECT_ROOTS")
         transport = StdioTransport(
             self.config.command,
             args,
+            env={"ALLBRAIN_ALLOWED_PROJECT_ROOTS": roots} if roots else None,
             cwd=str(self.config.server_cwd) if self.config.server_cwd is not None else None,
         )
         client = Client(transport, timeout=self.config.timeout_seconds)
@@ -192,9 +196,7 @@ class AllBrainClient:
         )
         return [EventRecord.model_validate(item) for item in page.get("events", [])]
 
-    async def save_events(
-        self, events: list[dict[str, Any]], batch_key: str | None = None
-    ) -> dict[str, Any]:
+    async def save_events(self, events: list[dict[str, Any]], batch_key: str | None = None) -> dict[str, Any]:
         """Atomically append 1-100 events (each item accepts ``save_event`` fields).
 
         ``batch_key`` is an optional, typed, bounded, opaque idempotency key at
@@ -210,9 +212,7 @@ class AllBrainClient:
             arguments["batch_key"] = batch_key
         return dict(await self._call("save_events", arguments))
 
-    async def list_quarantined_memories(
-        self, *, scope: str = "project", limit: int = 50
-    ) -> dict[str, Any]:
+    async def list_quarantined_memories(self, *, scope: str = "project", limit: int = 50) -> dict[str, Any]:
         """List quarantined durable memories for security review.
 
         Quarantined memories are excluded from normal retrieve/context until
@@ -225,11 +225,7 @@ class AllBrainClient:
         Returns:
             ``{"memories": [...], "count": n}`` for the reviewable set.
         """
-        return dict(
-            await self._call(
-                "list_quarantined_memories", {"scope": scope, "limit": limit}
-            )
-        )
+        return dict(await self._call("list_quarantined_memories", {"scope": scope, "limit": limit}))
 
     async def promote_memory(self, memory_id: str) -> dict[str, Any]:
         """Promote a quarantined durable memory back to active status.

@@ -2,6 +2,12 @@
 
 This roadmap outlines the targets for the upcoming versions, distinguishing between new features and technical debt reduction.
 
+## v1.2.0 — Prepared, not released yet
+
+* Durable memories, path locks, agent messages and approvals (74 tools).
+* One-transaction schema upgrades to 0014, with read-only checks before them.
+* Storage, security, queue, search and resume fixes from the local audit rounds. See [CHANGELOG.md](../CHANGELOG.md).
+
 ## v1.1.1 (2026-09-24) — Shipped
 
 * **Zombie-Session Defense:** ✅ DONE

@@ -4,6 +4,7 @@ from collections import defaultdict
 from typing import Any
 
 from allbrain.events import EventType
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 from allbrain.orchestrator.metrics import AgentPerformanceReducer
 
@@ -18,8 +19,8 @@ class AdvancedMetrics:
                 continue
             duration = event.payload.get("duration_ms")
             if isinstance(duration, int | float):
-                latencies[agent_id].append(int(duration))
-            costs[agent_id] += float(event.payload.get("cost_usd", 0.0) or 0.0)
+                latencies[agent_id].append(int(finite_number(duration)))
+            costs[agent_id] += finite_number(event.payload.get("cost_usd"))
         performance = AgentPerformanceReducer().reduce(events)
         return {
             "agents": {

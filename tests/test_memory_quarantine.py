@@ -337,7 +337,7 @@ def test_global_promotion_requires_origin_project_reviewer(tmp_path: Path) -> No
                 kind="fact",
                 title="poisoned",
                 content=_INJECTION,
-                scope="project",
+                scope="global",
             )
             assert injected.ok is True
             assert injected.data["status"] == "quarantined"

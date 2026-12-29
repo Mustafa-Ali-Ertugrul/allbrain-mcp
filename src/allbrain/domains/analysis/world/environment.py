@@ -12,27 +12,10 @@ import psutil
 from pydantic import ConfigDict
 
 from allbrain.domains.analysis.world.models import SimulationResult, WorldState
-from allbrain.domains.memory.gitbrain.parser import safe_git_env
+from allbrain.domains.memory.gitbrain.parser import GitBrain, repo_command_overrides, safe_git_env
 
 SimulationResult.model_config = ConfigDict(extra="ignore")
 SimulationResult.model_rebuild(force=True)
-
-_GIT_CONFIG_OVERRIDES: tuple[str, ...] = (
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.preloadindex=false",
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "protocol.file.allow=never",
-    "-c",
-    "filter.lfs.required=false",
-    "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.clean=",
-)
 
 # Watchdog deadline for a git subprocess.  ``proc.wait(timeout=...)`` does not
 # reliably interrupt on Windows, so a watchdog timer kills the process after
@@ -42,15 +25,8 @@ _GIT_COMMAND_TIMEOUT_S = 2.0
 
 
 def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = safe_git_env()
-    env.update(
-        {
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-        }
-    )
+    env = {**safe_git_env(), **GitBrain._ENV_HARD_OVERRIDES}
+    env.update(repo_command_overrides(cwd, env))
     import tempfile
 
     out_path = err_path = None
@@ -61,7 +37,7 @@ def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]
             err_path = err_f.name
         with open(out_path, "r+") as out, open(err_path, "r+") as errf:
             proc = subprocess.Popen(  # noqa: S603
-                ["git", *_GIT_CONFIG_OVERRIDES, *args],
+                ["git", *GitBrain._GIT_CONFIG_OVERRIDES, *args],
                 cwd=str(cwd),
                 env=env,
                 stdout=out,
@@ -108,7 +84,7 @@ def _git_state(project_path: str | None = None) -> dict[str, str]:
             if head_proc.returncode != 0:
                 return {}
             branch = "detached"
-        status_proc = _safe_git_command(target, "status", "--porcelain")
+        status_proc = _safe_git_command(target, "status", "--porcelain", GitBrain._IGNORE_SUBMODULE_CHANGES)
         if status_proc.returncode != 0:
             return {}
         dirty = bool(status_proc.stdout.strip())
@@ -127,8 +103,14 @@ def _disk_available(project_path: str | None = None) -> bool:
         return True
 
 
-def _internet_reachable() -> bool:
-    """Quick check: can we connect to a well-known host using a per-socket timeout?"""
+def _internet_reachable() -> bool | None:
+    """Check whether a well-known host answers, only when the user allowed it.
+
+    AllBrain is local-first, so without ``ALLBRAIN_ALLOW_NETWORK_PROBES=1`` it
+    opens no connection and reports ``None`` (unknown).
+    """
+    if os.environ.get("ALLBRAIN_ALLOW_NETWORK_PROBES", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
     try:
         with socket.create_connection(("github.com", 443), timeout=2):
             return True
@@ -150,6 +132,7 @@ class EnvironmentTracker:
         except Exception:
             disk_percent = 0.0
 
+        internet = _internet_reachable()
         return WorldState(
             timestamp=datetime.now(UTC),
             system_state={
@@ -160,7 +143,7 @@ class EnvironmentTracker:
             },
             environment_state=_git_state(resolved_path),
             resources={
-                "internet": _internet_reachable(),
+                **({"internet": internet} if internet is not None else {}),
                 "disk_available": _disk_available(resolved_path),
             },
         )

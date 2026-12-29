@@ -179,8 +179,10 @@ class SessionRepository:
             return []
         reconciled: list[Session] = []
         with open_write_session(self.engine) as db:
+            # Heartbeats do not take the writer lock: on PostgreSQL, FOR UPDATE waits for a running
+            # one and reads the row it committed. SQLite has one writer and ignores the clause.
             sessions = db.exec(
-                select(Session).where(Session.project_id == project.id, Session.status == "active")
+                select(Session).where(Session.project_id == project.id, Session.status == "active").with_for_update()
             ).all()
             expired: list[Session] = []
             for session in sessions:
@@ -243,6 +245,8 @@ class SessionRepository:
                 comparable_before = before if before.tzinfo is not None else before.replace(tzinfo=UTC)
                 if comparable_started >= comparable_before:
                     continue
+                if db.exec(select(Event.id).where(Event.session_id == session.id).limit(1)).first() is not None:
+                    continue  # it received an event after it was marked empty
                 db.delete(session)
                 deleted += 1
             db.commit()

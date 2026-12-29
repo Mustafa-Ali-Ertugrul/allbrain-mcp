@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,23 @@ def test_get_file_history_blocks_symlink_escape(tmp_path: Path) -> None:
         pytest.skip(f"Symlink creation unavailable in this environment: {exc}")
 
     res = get_file_history_impl(context, path="escape.py", include_symbols=True)
+    assert res.ok is False
+    assert res.error_code == "user_input_error"
+    assert res.data is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist only on Windows")
+def test_get_file_history_blocks_junction_escape(tmp_path: Path) -> None:
+    import _winapi
+
+    context = make_context(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("SECRET = 'leak'\n", encoding="utf-8")
+    # Unlike a symlink, a junction needs no privilege.
+    _winapi.CreateJunction(str(outside), str(Path(context.project_path) / "escape"))
+
+    res = get_file_history_impl(context, path="escape/secret.py", include_symbols=True)
     assert res.ok is False
     assert res.error_code == "user_input_error"
     assert res.data is None

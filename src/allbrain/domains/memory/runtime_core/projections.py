@@ -4,6 +4,7 @@ from collections import Counter
 from typing import Any
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 
 
@@ -60,7 +61,7 @@ class RuntimeCoreMetrics:
         total = max(1, len(runs))
         counts = Counter(str(run.get("status", "UNKNOWN")) for run in runs)
         confidences = [
-            float(run.get("final_decision", {}).get("confidence"))
+            min(1.0, max(0.0, finite_number(run.get("final_decision", {}).get("confidence"))))
             for run in runs
             if isinstance(run.get("final_decision", {}).get("confidence"), int | float)
         ]

@@ -29,8 +29,11 @@ closed for the resulting broken chain instead of silently reanchoring it.
 from __future__ import annotations
 
 import json
+import sqlite3
 import unicodedata
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, cast
 
 import sqlalchemy as sa
 
@@ -55,9 +58,34 @@ def run_merge_preflight(connection: sa.Connection) -> None:
 
     Read-only: performs SELECTs only and mutates nothing.
     """
-    problems = merge_preflight_problems(connection)
+    with _sqlite_snapshot(connection):
+        problems = merge_preflight_problems(connection)
     if problems:
         raise UnsafeMergeError(problems)
+
+
+@contextmanager
+def _sqlite_snapshot(connection: sa.Connection) -> Iterator[None]:
+    """Read everything in the block from one SQLite snapshot.
+
+    The sqlite3 driver opens no transaction for SELECT, so a batch that a live
+    writer commits between two loads would look like a receipt claiming missing
+    events. The transaction ends here: kept open, it would make the migration's
+    first write fail once another process has committed.
+    """
+    if connection.dialect.name != "sqlite":
+        yield
+        return
+    driver = cast(sqlite3.Connection, connection.connection.driver_connection)
+    if driver.in_transaction:
+        yield
+        return
+    connection.exec_driver_sql("BEGIN")
+    try:
+        yield
+    finally:
+        if driver.in_transaction:  # SQLite ends it itself on some errors; do not hide the original one
+            connection.exec_driver_sql("ROLLBACK")
 
 
 _PROJECT_REQUIRED_COLUMNS = frozenset({"id", "canonical_project_path"})
@@ -94,17 +122,30 @@ def merge_preflight_problems(connection: sa.Connection) -> list[str]:
         else:
             problems.append(problem)
     problems.extend(_hash_chain_problems(events_by_project))
-    problems.extend(_merge_seam_problems(projects, events_by_project))
+    # Once 0008 and 0009 have run, similar paths are separate projects that nothing will merge.
+    # The checks still run then, so unreadable stored values keep blocking the upgrade.
+    merges_pending = _merges_pending(connection, tables)
+    seam_problems = _merge_seam_problems(projects, events_by_project)
+    problems.extend(seam_problems if merges_pending else [])
     if "batchreceiptrecord" in tables:
         problem = _schema_problem(connection, "batchreceiptrecord", _RECEIPT_REQUIRED_COLUMNS)
         if problem is None:
             receipts = _load_receipts(connection)
             event_project = _event_project_map(events_by_project)
             problems.extend(_receipt_event_problems(receipts, event_project))
-            problems.extend(_receipt_collision_problems(projects, receipts))
+            collision_problems = _receipt_collision_problems(projects, receipts)
+            problems.extend(collision_problems if merges_pending else [])
         else:
             problems.append(problem)
     return problems
+
+
+def _merges_pending(connection: sa.Connection, tables: set[str]) -> bool:
+    """Return False once the merging migrations 0008 and 0009 are both behind us."""
+    if "alembic_version" not in tables:
+        return True
+    revisions = connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalars().all()
+    return not revisions or any(str(revision) < "0009" for revision in revisions)
 
 
 def _table_names(connection: sa.Connection) -> set[str]:

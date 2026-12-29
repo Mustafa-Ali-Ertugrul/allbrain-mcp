@@ -72,6 +72,8 @@ def get_ui_replay_view_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             step_count = int(step_count)
         except (TypeError, ValueError) as exc:
             raise UserInputError(f"invalid step_count: {exc}") from exc
+    if cursor < 0 or (step_count is not None and step_count < 1):
+        raise UserInputError("cursor must be at least 0 and step_count at least 1")
     events = filter_observability_events(
         context.repository.list_visible_events(project_path=context.project_path, limit=limit),
         workflow_id=kwargs.get("workflow_id"),

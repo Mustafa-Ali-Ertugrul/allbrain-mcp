@@ -60,13 +60,12 @@ def test_failed_task_started_write_releases_lease_for_reclaim(tmp_path: Path, mo
     failed_lease_id = failed_payloads[0]["lease_id"]
 
     with open_session(context.repository.engine) as db:
-        failed_lease = db.get(WorkerLeaseRecord, failed_lease_id)
-        assert failed_lease is not None
-        assert failed_lease.state != "active"
+        assert db.get(WorkerLeaseRecord, failed_lease_id) is None  # claim and start are one transaction
         record = db.get(QueueItemRecord, queued["queue_item_id"])
         assert record is not None
         assert record.state == "queued"
         assert record.lease_id is None
+        assert record.attempts == 0
 
     assert _active_leases(context, queued["queue_item_id"]) == []
 

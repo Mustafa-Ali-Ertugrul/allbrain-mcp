@@ -8,10 +8,10 @@ from typing import Any
 
 from fastmcp.prompts import Message, PromptResult
 
-from allbrain.security.quarantine import filter_quarantined
+from allbrain.security.quarantine import filter_quarantined, wrap_untrusted
 from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
-from allbrain.server.tools._events import load_events_through_cursor, load_task_projection
+from allbrain.server.tools._events import load_events_through_cursor, load_task_projection, visible_session_events
 from allbrain.storage.database import open_session
 
 logger = logging.getLogger(__name__)
@@ -64,18 +64,14 @@ def _load_visible_resume_events(context: BrainContext, event_limit: int) -> list
 
 
 def _load_visible_session_events(context: BrainContext, session_id: int, limit: int = 500) -> list[Any]:
-    events = context.repository.list_visible_events(
-        project_path=context.project_path,
-        limit=max(limit, 5000),
-        exclude_unsafe_summaries=True,
-    )
-    return [e for e in events if e.session_id == session_id][-limit:]
+    return visible_session_events(context, session_id)[-limit:]
 
 
 def register_prompts(mcp: Any, context: BrainContext) -> None:
     @mcp.prompt
     def resume_project(limit: str = "5000") -> PromptResult:
-        event_limit = _as_int(limit, 5000)
+        # The summary always covers the whole history; ``limit`` is accepted for older clients and only pages the read.
+        event_limit = min(max(_as_int(limit, 5000), 500), 5000)
         project = context.repository.get_project_by_path(context.project_path)
         if project is None:
             return PromptResult(
@@ -88,6 +84,7 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
             context,
             project_id=project.id,
             batch_size=event_limit,
+            include_quarantined=False,
         )
         recent_types = sorted({e.type for e in events[-20:]}) if events else []
         summary = _json_text(
@@ -101,7 +98,9 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
         return PromptResult(
             [
                 Message(
-                    sanitize_text(f"Resume work on project at {context.project_path}. Context summary:\n{summary}")
+                    sanitize_text(
+                        f"Resume work on project at {context.project_path}. Context summary:\n{wrap_untrusted(summary)}"
+                    )
                 ),
                 Message(
                     sanitize_text(
@@ -131,6 +130,7 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
             context,
             project_id=project.id,
             batch_size=5000,
+            include_quarantined=False,
         )
         tasks_dict = task_state.get("tasks", {})
         task = tasks_dict.get(task_id)
@@ -141,7 +141,7 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
                 Message(
                     sanitize_text(
                         f"Handoff task {task_id} from agent {from_agent}. "
-                        f"Reason: {reason_text}\nTask state:\n{task_info}"
+                        f"Reason: {reason_text}\nTask state:\n{wrap_untrusted(task_info)}"
                     )
                 ),
                 Message(
@@ -184,7 +184,10 @@ def register_prompts(mcp: Any, context: BrainContext) -> None:
         return PromptResult(
             [
                 Message(
-                    sanitize_text(f"Investigate conflict in session {sid} (agent: {agent_name}).\nContext:\n{summary}")
+                    sanitize_text(
+                        f"Investigate conflict in session {sid} (agent: {agent_name}).\n"
+                        f"Context:\n{wrap_untrusted(summary)}"
+                    )
                 ),
                 Message(
                     sanitize_text(

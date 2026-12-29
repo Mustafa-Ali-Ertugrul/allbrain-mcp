@@ -68,7 +68,7 @@ class ObservabilityBuilder:
         decision_by_event = {
             decision.get("assignment_event_id"): decision
             for decision in decisions or self.selection_decisions(events)
-            if decision.get("assignment_event_id")
+            if isinstance(decision.get("assignment_event_id"), str)
         }
         timelines: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for event in events:

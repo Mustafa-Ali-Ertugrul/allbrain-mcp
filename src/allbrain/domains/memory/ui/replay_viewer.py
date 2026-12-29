@@ -22,6 +22,7 @@ class ReplayViewer:
             "cursor": replay["cursor"],
             "has_more": replay["has_more"],
             "frames": replay["frames"],
+            "frames_omitted": replay["frames_omitted"],
             "current_state": replay["final_state"],
             "diff": diff,
             "diff_highlights": _diff_highlights(diff),

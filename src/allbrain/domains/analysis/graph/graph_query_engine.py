@@ -31,7 +31,9 @@ class GraphQueryEngine:
         return sum(
             float(node.get("cost_usd", 0.0) or 0.0)
             for node in nodes.values()
-            if node.get("task_id") == workflow_id or str(node.get("id", "")).startswith(task_prefix)
+            if node.get("task_id") == workflow_id
+            or str(node.get("id", "")) == task_prefix
+            or str(node.get("id", "")).startswith(f"{task_prefix}:")
         )
 
     def most_expensive_agent(self) -> dict[str, Any] | None:

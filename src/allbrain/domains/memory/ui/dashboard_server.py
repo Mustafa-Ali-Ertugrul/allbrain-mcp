@@ -5,20 +5,25 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import sys
 import urllib.parse
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from http.server import HTTPServer as _BaseHTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from typing import Any
 
 from allbrain.cli._startup_errors import clean_startup_errors
-from allbrain.config import default_db_path
+from allbrain.config import PathTraversalError, default_db_path
 from allbrain.domains.memory.ui import GraphExplorer, MetricsDashboard
 from allbrain.events import EventType
 from allbrain.models.schemas import UserInputError
 from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 from allbrain.security.quarantine import is_effectively_quarantined
+from allbrain.security.redaction import sanitize_payload
 from allbrain.storage import BrainRepository, init_db
 from allbrain.storage.collab_repository import VALID_APPROVAL_DECISIONS, VALID_APPROVAL_STATUSES
 from allbrain.storage.database import resolve_engine
@@ -28,7 +33,13 @@ _MAX_EVENTS_LIMIT = 1000
 _MAX_POST_BODY_BYTES = 64 * 1024
 _MAX_DISCARD_BODY_BYTES = 1024 * 1024
 _ACTIVE_HEARTBEAT_WINDOW = timedelta(minutes=5)
+_STALLED_CLIENT_SECONDS = 10
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# The page is one inline document, so it needs inline script and style; everything else stays on this server.
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -108,7 +119,7 @@ async function api(path, options) {
   const r = await fetch(withProject(path), fetchOpts);
   if (r.status === 401) {
     document.getElementById('subtitle').textContent =
-      'unauthorized — set sessionStorage.ab_token to the bearer token printed at startup, '
+      'unauthorized — set sessionStorage.ab_token to the bearer token printed at startup, ' +
       'or call the API with Authorization: Bearer <token>';
     throw new Error('unauthorized');
   }
@@ -122,7 +133,8 @@ async function apiPost(path, body) {
     body: JSON.stringify(body),
   });
 }
-function esc(s) { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; }
+const ESCAPES = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ESCAPES[c]); }
 
 function showTab(name) {
   document.querySelectorAll('.tab-content').forEach(el => el.style.display = 'none');
@@ -355,6 +367,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     auth_token: str | None = None
     allowed_origins: set[str] = set()
     db_path: Path | None = None
+    _answered = False
 
     def _send_cors_headers(self) -> bool:
         """Emit ACAO/Vary only for explicitly allowlisted origins; never reflect arbitrary ones."""
@@ -371,12 +384,54 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # CORS: only explicitly allowlisted origins (ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS)
         # get an ACAO header; the bundled HTML page is same-origin and needs none.
         self._send_cors_headers()
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(json.dumps(data, default=str, indent=2).encode())
+
+    def _send_security_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._answered = True
+        super().send_response(code, message)
+
+    def _known_host(self) -> bool:
+        """Refuse a foreign ``Host`` on a loopback server: a web page could point its own name here (DNS rebinding)."""
+        address = getattr(self.server, "server_address", None)
+        if not isinstance(address, tuple) or address[0] not in _LOOPBACK_HOSTS:
+            return True
+        host = self.headers.get("Host")
+        if host is None:
+            return True
+        name = urllib.parse.urlsplit(f"//{host}").hostname
+        allowed = {urllib.parse.urlsplit(origin).hostname for origin in self.allowed_origins}
+        return name in _LOOPBACK_HOSTS or name in allowed
+
+    def _guarded(self, route: Callable[[], None]) -> None:
+        """Answer every request: a bad project path or a failing query must not drop the connection."""
+        self._answered = False
+        try:
+            if not self._known_host():
+                return self._send_json({"error": "unknown Host header"}, 421)
+            route()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except (UserInputError, PathTraversalError) as exc:
+            self._send_json({"error": str(exc)}, 400)
+        except Exception as exc:
+            sys.stderr.write(f"[dashboard] request failed: {type(exc).__name__}\n")
+            if self._answered:
+                self.close_connection = True  # a second answer would corrupt the first one
+            else:
+                self._send_json({"error": "internal error"}, 500)
 
     def _send_html(self, html: str) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(html.encode())
 
@@ -452,7 +507,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if resolved is None:
             return []
         events = self.repo.list_visible_events(project_path=resolved, limit=limit)
-        return [EventRead.model_validate(e).model_dump(mode="json") for e in events]
+        return [_redacted_event(EventRead.model_validate(e)) for e in events]
 
     def _dashboard_project_path(self) -> str | None:
         """Resolve the project the dashboard displays.
@@ -522,6 +577,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return parsed, None
 
     def do_GET(self) -> None:
+        self._guarded(self._route_get)
+
+    def do_POST(self) -> None:
+        self._guarded(self._route_post)
+
+    def _route_get(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/index.html"):
             return self._send_html(_HTML_PAGE)
@@ -547,7 +608,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "not found"}, 404)
         handler()
 
-    def do_POST(self) -> None:
+    def _route_post(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if not path.startswith("/api/"):
             self._discard_request_body()
@@ -600,7 +661,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     select(func.count()).select_from(SessionModel).where(col(SessionModel.project_id) == project_id)
                 ).scalar_one()
                 event_count = conn.execute(
-                    select(func.count()).select_from(EventModel).where(col(EventModel.project_id) == project_id)
+                    select(func.count())
+                    .select_from(EventModel)
+                    .where(col(EventModel.project_id) == project_id, col(EventModel.status) == "active")
                 ).scalar_one()
         sessions = self.repo.list_sessions(project_path=project_path, limit=500) if project_path else []
         seen: dict[str, int] = {}
@@ -691,7 +754,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._send_json({"project": None, "events": [], "count": 0})
         raw_events = self.repo.list_events(project_path=project_path, limit=500)
         promoted_ids = self.repo.get_promoted_event_ids(project_path=project_path)
-        quarantined = [ev.model_dump(mode="json") for ev in raw_events if is_effectively_quarantined(ev, promoted_ids)]
+        quarantined = [_redacted_event(ev) for ev in raw_events if is_effectively_quarantined(ev, promoted_ids)]
         self._send_json({"project": project_path, "events": quarantined, "count": len(quarantined)})
 
     def _post_quarantine_promote(self, body: dict[str, Any]) -> None:
@@ -709,6 +772,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         target = self.repo.get_event(event_id)
         if project is None or target is None or target.project_id != project.id:
             return self._send_json({"error": f"event {event_id} not found in selected project"}, 404)
+        if not is_effectively_quarantined(target, self.repo.get_promoted_event_ids(project_path=project_path)):
+            return self._send_json({"error": f"event {event_id} is not quarantined"}, 409)
         session = self.repo.create_session(project_path, "dashboard-ui")
         try:
             lifted = self.repo.append_event(
@@ -840,6 +905,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[dashboard] {message}\n")
 
 
+def _redacted_event(event: Any) -> dict[str, Any]:
+    """Dump an event; rows written before redaction existed can still hold secrets."""
+    data = event.model_dump(mode="json")
+    data["payload"] = sanitize_payload(data.get("payload"))
+    return data
+
+
 def _constant_time_eq(supplied: str, expected: str) -> bool:
     """Constant-time string comparison that tolerates non-ASCII input."""
     return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
@@ -907,6 +979,27 @@ def _print_startup(host: str, port: int, token: str, *, file: Any = None) -> Non
         _safe_write(line, file=out)
 
 
+class HTTPServer(ThreadingMixIn, _BaseHTTPServer):
+    """HTTP server that reports a busy port on Windows, where SO_REUSEADDR lets two servers share one.
+
+    Each request has its own thread, so one stalled client cannot block the others.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], handler: Any) -> None:
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(server_address, handler)
+
+    def get_request(self) -> tuple[Any, Any]:
+        connection, address = super().get_request()
+        connection.settimeout(_STALLED_CLIENT_SECONDS)
+        return connection, address
+
+    allow_reuse_address = os.name != "nt"
+
+
 def start_dashboard(
     host: str = "127.0.0.1",
     port: int = 8080,
@@ -938,12 +1031,21 @@ def start_dashboard(
     # ALLBRAIN_DASHBOARD_TOKEN to pin your own for scripted access.
     # All `/api/*` endpoints require an `Authorization: Bearer <token>` header;
     # the query-string `token` fallback has been removed.
-    token = os.environ.get("ALLBRAIN_DASHBOARD_TOKEN") or secrets.token_urlsafe(24)
+    token = os.environ.get("ALLBRAIN_DASHBOARD_TOKEN", "").strip() or secrets.token_urlsafe(24)
     DashboardHandler.auth_token = token
     allowed = os.environ.get("ALLBRAIN_DASHBOARD_ALLOWED_ORIGINS", "")
     DashboardHandler.allowed_origins = {origin.strip() for origin in allowed.split(",") if origin.strip()}
 
-    server = HTTPServer((host, port), DashboardHandler)
+    try:
+        server = HTTPServer((host, port), DashboardHandler)
+    except (OSError, OverflowError) as exc:
+        engine.dispose()
+        reason = getattr(exc, "strerror", None) or str(exc)
+        _safe_write(
+            f"AllBrain dashboard cannot listen on {host}:{port} ({reason}); check --host or try another --port.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
     _print_startup(host, port, token)
     try:
         server.serve_forever()

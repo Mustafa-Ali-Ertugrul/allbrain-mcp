@@ -14,6 +14,14 @@ from allbrain.cli import main
 from allbrain.cli.sandbox import SANDBOX_EVENT_TYPE, SANDBOX_SOURCE
 
 
+@pytest.fixture(autouse=True)
+def _fake_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed sandbox start is logged in the AllBrain home; keep that off the real one."""
+    home = str(tmp_path_factory.mktemp("home"))
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+
+
 class _FakeServer:
     """Stand-in for the stdio MCP server so tests do not block on stdio."""
 
@@ -134,8 +142,9 @@ def test_start_sandbox_mcp_construction_failure_cleans_up(monkeypatch, tmp_path:
 
     result = CliRunner().invoke(main.app, ["start", "--sandbox", "--project", str(tmp_path)])
 
-    assert result.exit_code != 0
-    assert isinstance(result.exception, RuntimeError)
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "AllBrain startup failed (RuntimeError at" in result.stderr
 
     db_path: Path = repo_holder["db_path"]
     assert not db_path.exists(), f"sandbox db not cleaned up: {db_path}"
@@ -159,8 +168,9 @@ def test_start_sandbox_reconcile_failure_cleans_up(monkeypatch, tmp_path: Path) 
 
     result = CliRunner().invoke(main.app, ["start", "--sandbox", "--project", str(tmp_path)])
 
-    assert result.exit_code != 0
-    assert isinstance(result.exception, RuntimeError)
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "AllBrain startup failed (RuntimeError at" in result.stderr
 
     db_path: Path = repo_holder["db_path"]
     assert not db_path.exists(), f"sandbox db not cleaned up: {db_path}"

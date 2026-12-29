@@ -16,6 +16,8 @@ def build_knowledge_graph(
     events: list[EventRead],
     *,
     entity: str | None = None,
+    predicate: str | None = None,
+    hops: int = 1,
     as_of: datetime | None = None,
     promoted_event_ids: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -28,13 +30,16 @@ def build_knowledge_graph(
     event_ids = {event.id: event for event in visible}
     ends, unresolved_ids = _resolve_retraction_ends(assertions, retractions, event_ids, invalid_ids)
     active_relations = _active_relations(assertions, ends, at)
-    conflicts, pair_count = _detect_conflicts(active_relations, assertions, entity)
-    relations = (
-        [edge for edge in active_relations if entity in (edge["subject"], edge["object"])]
-        if entity
-        else active_relations
-    )
+    if predicate is not None:
+        active_relations = [edge for edge in active_relations if edge["predicate"] == predicate]
+    relations = _traverse_hops(active_relations, start_entity=entity, hops=hops) if entity else active_relations
     entities = sorted({edge[key] for edge in relations for key in ("subject", "object")})
+    if entity and (predicate is not None or hops > 1):
+        reached = {entity, *entities}
+        in_reach = [edge for edge in active_relations if edge["subject"] in reached]
+        conflicts, pair_count = _detect_conflicts(in_reach, assertions, None)
+    else:
+        conflicts, pair_count = _detect_conflicts(active_relations, assertions, entity)
     return {
         "entities": entities,
         "relations": relations,
@@ -46,6 +51,29 @@ def build_knowledge_graph(
         "conflict_pair_count": pair_count,
         "conflict_limit": CONFLICT_LIMIT,
     }
+
+
+def _traverse_hops(
+    relations: list[dict[str, Any]],
+    *,
+    start_entity: str,
+    hops: int,
+) -> list[dict[str, Any]]:
+    frontier = {start_entity}
+    visited = {start_entity}
+    matched_indices: set[int] = set()
+    for _ in range(hops):
+        if not frontier:
+            break
+        next_frontier: set[str] = set()
+        for idx, edge in enumerate(relations):
+            ends = {edge["subject"], edge["object"]}
+            if ends & frontier:
+                matched_indices.add(idx)
+                next_frontier |= ends - visited
+        visited |= next_frontier
+        frontier = next_frontier
+    return [relations[idx] for idx in sorted(matched_indices)]
 
 
 def _visible_events(ordered: list[EventRead], promoted_event_ids: set[str] | None) -> list[EventRead]:

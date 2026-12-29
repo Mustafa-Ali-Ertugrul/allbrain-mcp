@@ -144,7 +144,7 @@ class TestResilienceReducerDeep:
         assert s["recovered"] == 2
         assert s["open_incidents"] == 0
 
-    def test_recovery_cancelled_with_plan_removes_plan_but_fault_bug_exists(self) -> None:
+    def test_recovery_cancelled_with_plan_removes_plan_and_resolves_fault(self) -> None:
         self.reducer.apply(
             make_event(
                 EventType.RESILIENCE_ANOMALY_DETECTED.value,
@@ -178,7 +178,7 @@ class TestResilienceReducerDeep:
         )
         s = self.reducer.snapshot()
         assert len(s["plans"]) == 0  # plan removed
-        assert s["open_incidents"] == 1  # fault NOT resolved due to bug in cancelled handler
+        assert s["open_incidents"] == 0
 
     def test_snapshot_created_invalid_payload_silently_skipped(self) -> None:
         self.reducer.apply(

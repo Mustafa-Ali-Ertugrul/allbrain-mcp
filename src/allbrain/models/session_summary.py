@@ -79,6 +79,6 @@ def _count_file_changes(events: list[Any]) -> dict[str, int]:
     for event in events:
         if event.type == EventType.FILE_MODIFIED.value:
             kind = event.payload.get("change_kind")
-            if kind in counts:
+            if isinstance(kind, str) and kind in counts:
                 counts[kind] += 1
     return counts

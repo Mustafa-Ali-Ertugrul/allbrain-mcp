@@ -28,7 +28,7 @@ class InformationNeed(BaseModel):
 class InformationPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    analysis_id: UUID
+    analysis_id: UUID | str
     needs: list[InformationNeed] = Field(default_factory=list)
     selected_action: InformationAction | None = None
     expected_voi: float = Field(ge=0.0, le=1.0)

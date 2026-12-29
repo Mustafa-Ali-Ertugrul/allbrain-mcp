@@ -13,7 +13,7 @@ body:
     attributes:
       label: AllBrain version
       description: Output of `uvx allbrain-agent-runtime --version` or the version in `pyproject.toml`.
-      placeholder: "1.1.1"
+      placeholder: "1.2.0"
     validations:
       required: true
   - type: input

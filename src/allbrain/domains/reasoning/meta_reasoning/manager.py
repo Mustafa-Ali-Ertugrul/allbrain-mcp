@@ -29,16 +29,16 @@ class MetaReasoningManager:
         *,
         historical_success: float | None = None,
     ) -> DecisionExplanation:
-        reasons = self.analyzer.analyze(
-            selected_plan, candidates, foresight_result, historical_success=historical_success
-        )
-        rejected = self.rejection_analyzer.analyze(selected_plan, candidates)
         if historical_success is None:
             historical_success = (
                 observed_success_rate(self._calibration_events)
                 if self._calibration_events
                 else HISTORICAL_SUCCESS_FALLBACK
             )
+        reasons = self.analyzer.analyze(
+            selected_plan, candidates, foresight_result, historical_success=historical_success
+        )
+        rejected = self.rejection_analyzer.analyze(selected_plan, candidates)
         confidence = self.confidence_engine.estimate(selected_plan, foresight_result, historical_success)
         return self.explanation_generator.build(
             selected_plan=selected_plan,

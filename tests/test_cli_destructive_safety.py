@@ -139,6 +139,20 @@ def test_uninstall_delete_data_dry_run_deletes_nothing(tmp_path: Path, monkeypat
     assert db_path.exists()
 
 
+def test_uninstall_delete_data_removes_the_startup_log(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("ALLBRAIN_DATABASE_URL", raising=False)
+    db_path = tmp_path / "brain.db"
+    _write_database(db_path)
+    log = Path(f"{db_path}.startup.log")
+    log.write_text("failed", encoding="utf-8")
+    monkeypatch.setattr("allbrain.install.uninstall_client", lambda *args, **kwargs: None)
+
+    result = _invoke(["uninstall", "--codex", "--delete-data", "--db-path", str(db_path), "--yes"])
+
+    assert result.exit_code == 0
+    assert not log.exists()
+
+
 def test_uninstall_delete_data_removes_sqlite_sidecars(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("ALLBRAIN_DATABASE_URL", raising=False)
     db_path = tmp_path / "brain.db"

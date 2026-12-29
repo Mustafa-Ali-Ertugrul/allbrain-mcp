@@ -6,6 +6,7 @@ from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.domains.reasoning.decision.engine import DecisionEngine
 from allbrain.domains.reasoning.decision.model import DecisionContext
 from allbrain.domains.reasoning.decision.resolver import make_contract
+from allbrain.events.numbers import finite_number
 from allbrain.events.schemas import EventType
 
 
@@ -99,11 +100,11 @@ class DecisionManager:
 
             elif et == EventType.FUSION_COMPUTED.value:
                 sv = {
-                    "capability": float(payload.get("capability", 0.0)),
-                    "learning": float(payload.get("learning", 0.0)),
-                    "dynamics": float(payload.get("dynamics", 0.0)),
-                    "causal": float(payload.get("causal", 0.0)),
-                    "unified_score": float(payload.get("unified_score", 0.0)),
+                    "capability": finite_number(payload.get("capability"), 0.0),
+                    "learning": finite_number(payload.get("learning"), 0.0),
+                    "dynamics": finite_number(payload.get("dynamics"), 0.0),
+                    "causal": finite_number(payload.get("causal"), 0.0),
+                    "unified_score": finite_number(payload.get("unified_score"), 0.0),
                 }
                 fusion_data = sv
 

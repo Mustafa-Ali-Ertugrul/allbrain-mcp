@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from allbrain.domains.analysis.graph.knowledge_graph import build_knowledge_graph
 from allbrain.events import EventType
@@ -17,7 +17,7 @@ from allbrain.storage.database import open_write_session
 _AUDIT_EVENT_TYPES: frozenset[str] = frozenset({"tool_call", "tool_call_outcome"})
 
 
-class KnowledgeGraphInput(BaseModel):
+class KnowledgeGraphInput(BaseInputModel):
     model_config = ConfigDict(extra="forbid")
 
     entity: str | None = Field(default=None, min_length=1, max_length=255)
@@ -27,6 +27,13 @@ class KnowledgeGraphInput(BaseModel):
     limit: int = Field(default=500, ge=1, le=5000, strict=True)
     full_history: bool = Field(default=False, strict=True)
     exclude_audit: bool = Field(default=False, strict=True)
+
+    @field_validator("entity", "predicate")
+    @classmethod
+    def reject_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
 
 
 class UpsertRelationInput(BaseInputModel):
@@ -42,62 +49,6 @@ class UpsertRelationInput(BaseInputModel):
     @classmethod
     def coerce_valid_from(cls, value: Any) -> Any:
         return _coerce_iso_datetime(value)
-
-
-def _traverse_hops(
-    relations: list[dict[str, Any]],
-    *,
-    start_entity: str,
-    hops: int,
-) -> list[dict[str, Any]]:
-    frontier = {start_entity}
-    visited = {start_entity}
-    matched_indices: set[int] = set()
-    for _ in range(hops):
-        if not frontier:
-            break
-        next_frontier: set[str] = set()
-        for idx, edge in enumerate(relations):
-            subj = str(edge.get("subject", ""))
-            obj = str(edge.get("object", ""))
-            if subj in frontier or obj in frontier:
-                matched_indices.add(idx)
-                if subj not in visited:
-                    next_frontier.add(subj)
-                if obj not in visited:
-                    next_frontier.add(obj)
-        visited.update(next_frontier)
-        frontier = next_frontier
-    return [relations[idx] for idx in sorted(matched_indices)]
-
-
-def _apply_graph_filters(
-    graph: dict[str, Any],
-    *,
-    entity: str | None,
-    predicate: str | None,
-    hops: int,
-) -> dict[str, Any]:
-    relations = list(graph.get("relations") or [])
-    if predicate is not None:
-        relations = [edge for edge in relations if edge.get("predicate") == predicate]
-    if entity is not None:
-        relations = _traverse_hops(relations, start_entity=entity, hops=hops)
-    entities = sorted({str(edge[key]) for edge in relations for key in ("subject", "object")})
-    graph["relations"] = relations
-    graph["entities"] = entities
-    if entity is not None or predicate is not None:
-        entity_set = set(entities) | ({entity} if entity else set())
-        conflicts = [
-            conflict
-            for conflict in (graph.get("conflicts") or [])
-            if (predicate is None or conflict.get("predicate") == predicate)
-            and (entity is None or conflict.get("subject") in entity_set)
-        ]
-        graph["conflicts"] = conflicts
-        graph["conflict_pair_count"] = len(conflicts)
-        graph["conflicts_truncated"] = False
-    return graph
 
 
 def capture_knowledge_graph(
@@ -134,15 +85,14 @@ def capture_knowledge_graph(
         window_full = len(events) == limit
         if any(event.quarantined for event in events):
             promoted = context.repository.get_promoted_event_ids(project_path=context.project_path)
-    needs_post_filter = predicate is not None or (entity is not None and hops > 1)
     graph = build_knowledge_graph(
         events,
-        entity=None if needs_post_filter else entity,
+        entity=entity,
+        predicate=predicate,
+        hops=hops,
         as_of=as_of,
         promoted_event_ids=promoted,
     )
-    if needs_post_filter:
-        graph = _apply_graph_filters(graph, entity=entity, predicate=predicate, hops=hops)
     graph.update(
         event_limit=limit,
         window_full=window_full,
@@ -166,6 +116,40 @@ def query_knowledge_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     return ToolResult(ok=True, data=graph)
 
 
+def _competing_edges(
+    context: BrainContext, relation: KnowledgeRelation
+) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    """Return the identical active edge, the edges to retract, and when a later edge takes over."""
+
+    def edges_at(moment: datetime) -> list[dict[str, Any]]:
+        graph = capture_knowledge_graph(
+            context,
+            limit=5000,
+            full_history=True,
+            entity=relation.subject,
+            predicate=relation.predicate,
+            as_of=moment,
+        )
+        return [
+            edge
+            for edge in graph["relations"]
+            if edge["subject"] == relation.subject and edge["cardinality"] == relation.cardinality
+        ]
+
+    current = edges_at(relation.valid_from)
+    same = next((edge for edge in current if edge["object"] == relation.object and edge["valid_to"] is None), None)
+    if relation.cardinality != "one":
+        return same, [], None
+    conflicting = [edge["source_event_id"] for edge in current if edge["object"] != relation.object]
+    now = datetime.now(UTC)
+    later = [
+        edge["valid_from"]
+        for edge in (edges_at(now) if relation.valid_from < now else [])
+        if datetime.fromisoformat(edge["valid_from"]) > relation.valid_from
+    ]
+    return same, conflicting, min(later, key=datetime.fromisoformat, default=None)
+
+
 @handle_tool_errors
 def upsert_relation_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = UpsertRelationInput.model_validate(kwargs)
@@ -180,38 +164,19 @@ def upsert_relation_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         valid_from=effective_at,
         cardinality=data.cardinality,
     )
-    retract_source_ids: list[str] = []
-    if relation.cardinality == "one":
-        current = capture_knowledge_graph(
-            context,
-            limit=5000,
-            full_history=True,
-            entity=relation.subject,
-            predicate=relation.predicate,
-            hops=1,
-            as_of=effective_at,
-        )
-        for edge in current.get("relations", []):
-            if (
-                edge.get("subject") == relation.subject
-                and edge.get("predicate") == relation.predicate
-                and edge.get("cardinality") == "one"
-                and edge.get("object") != relation.object
-            ):
-                source_id = edge.get("source_event_id")
-                if isinstance(source_id, str) and source_id:
-                    retract_source_ids.append(source_id)
-
     retracted_event_ids: list[str] = []
     iso_time = relation.valid_from.isoformat()
-    payload = {
-        "subject": relation.subject,
-        "predicate": relation.predicate,
-        "object": relation.object,
-        "valid_from": iso_time,
-        "cardinality": relation.cardinality,
-    }
+    # Read the current edges inside the write lock: two agents writing at once must see each other's edge.
     with open_write_session(context.repository.engine) as db:
+        same_edge, retract_source_ids, valid_to = _competing_edges(context, relation)
+        payload = {
+            "subject": relation.subject,
+            "predicate": relation.predicate,
+            "object": relation.object,
+            "valid_from": iso_time,
+            "cardinality": relation.cardinality,
+            **({"valid_to": valid_to} if valid_to else {}),
+        }
         for old_source_id in retract_source_ids:
             retract_evt = context.repository.append_event(
                 project_path=context.project_path,
@@ -223,15 +188,19 @@ def upsert_relation_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
                 _session=db,
             )
             retracted_event_ids.append(retract_evt.id)
-        asserted = context.repository.append_event(
-            project_path=context.project_path,
-            session_id=bound_session_id,
-            type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
-            source="agent",
-            payload=payload,
-            agent_id=context.agent_name,
-            _session=db,
-        )
+        if same_edge is not None:
+            event_id = same_edge["source_event_id"]
+            payload["valid_from"] = same_edge["valid_from"]
+        else:
+            event_id = context.repository.append_event(
+                project_path=context.project_path,
+                session_id=bound_session_id,
+                type=EventType.KNOWLEDGE_RELATION_ASSERTED.value,
+                source="agent",
+                payload=payload,
+                agent_id=context.agent_name,
+                _session=db,
+            ).id
         audit_tool_call(
             context,
             tool_name="upsert_relation",
@@ -243,8 +212,9 @@ def upsert_relation_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(
         ok=True,
         data={
-            "event_id": asserted.id,
-            "relation": {**payload, "source_event_id": asserted.id},
+            "event_id": event_id,
+            "relation": {**payload, "source_event_id": event_id},
+            "unchanged": same_edge is not None,
             "retracted_source_event_ids": retract_source_ids,
             "retracted_event_ids": retracted_event_ids,
             "retracted_count": len(retracted_event_ids),
@@ -293,7 +263,9 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         When ``cardinality`` is ``"one"``, any active conflicting edge with the
         same ``(subject, predicate)`` and a different ``object`` is retracted at
-        ``valid_from`` before asserting the new relation atomically.
+        ``valid_from`` before asserting the new relation atomically. A backdated
+        relation ends where the next known one starts. Asserting an active edge
+        again writes nothing and returns ``unchanged: true``.
         """
         return upsert_relation_impl(
             context,

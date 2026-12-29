@@ -93,7 +93,7 @@ class CapabilityLearningReducer:
             task_type=task_type,
             observation_count=len(rows),
             capability_score=max(0.0, min(1.0, last_score)),
-            last_delta=max(0.0, min(1.0, last_delta)),
+            last_delta=max(-1.0, min(1.0, last_delta)),
             analysis_id=_stable_learning_id(k, evidence),
         )
 

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,13 +15,24 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 
+from allbrain.config import PathTraversalError
 from allbrain.events import EventType
+from allbrain.events.integrity import attach_integrity_hash, compute_integrity_hash, extract_integrity_hash
 from allbrain.models.entities import Event, MemoryRecord, Project, Session, utc_now
+from allbrain.models.schemas import UserInputError
 from allbrain.models.session_summary import build_session_summary
+from allbrain.security.quarantine import (
+    classify_memory_payload,
+    is_quarantined,
+    mark_quarantined,
+    scan_prompt_injection,
+)
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.jsonl_controls import load_validated_jsonl_records
-from allbrain.storage.memory_repository import upsert_memory_fts
+from allbrain.storage.memory_repository import _parse_json_list, upsert_memory_fts
 from allbrain.storage.project_repository import (
     ProjectRepository,
     _compute_project_key,
@@ -28,6 +40,41 @@ from allbrain.storage.project_repository import (
 )
 from allbrain.storage.repository import BrainRepository
 from allbrain.storage.snapshot_repo import SnapshotRepo
+
+logger = logging.getLogger(__name__)
+
+
+class _HashChain:
+    """Continues a project's hash chain over events copied from another database."""
+
+    def __init__(self, last_hash: str | None) -> None:
+        self._last = last_hash
+
+    def link(self, event: Event) -> Event:
+        """Make *event* follow the previous one, rewriting its hash only when it does not fit.
+
+        A replaced hash stays in ``_meta.source_integrity_hash``, so the event can
+        still be checked against the database it came from.
+        """
+        try:
+            payload = json.loads(event.payload_json)
+        except (TypeError, ValueError):
+            payload = None
+        stored = extract_integrity_hash(payload)
+        if stored is None:  # Legacy or unreadable: the chain starts over after it.
+            event.integrity_hash = None
+            self._last = None
+            return event
+        if stored != compute_integrity_hash(self._last, payload):
+            meta = payload.get("_meta")
+            payload["_meta"] = {"source_integrity_hash": stored, **(meta if isinstance(meta, dict) else {})}
+            payload = attach_integrity_hash(payload, self._last)
+            stored = payload["_meta"]["integrity_hash"]
+            event.payload_json = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+            event.meta_json = json.dumps(payload["_meta"], ensure_ascii=True, sort_keys=True)
+        event.integrity_hash = stored
+        self._last = stored
+        return event
 
 
 class HistoryRepairer:
@@ -75,6 +122,7 @@ class HistoryRepairer:
         imported_sessions = 0
         imported_events = 0
         position_counters: dict[int, int] = {}
+        chains: dict[int, _HashChain] = {}
         with open_session(self.engine) as target:
             known_event_ids = {
                 str(value[0] if isinstance(value, tuple) else value) for value in target.exec(select(Event.id)).all()
@@ -87,6 +135,12 @@ class HistoryRepairer:
                 position = position_counters[project_id]
                 position_counters[project_id] = position + 1
                 return position
+
+            def _chain(project_id: int) -> _HashChain:
+                if project_id not in chains:
+                    last = self.repository.events._latest_integrity_hash(target, project_id=project_id)
+                    chains[project_id] = _HashChain(last)
+                return chains[project_id]
 
             for source_path in sources:
                 if not source_path.exists() or source_path.resolve() == self.target_path.resolve():
@@ -144,24 +198,27 @@ class HistoryRepairer:
                             imported_sessions += 1
                         session_map[int(row["id"])] = existing.id or 0
                     event_columns = {row[1] for row in source.execute("PRAGMA table_info(event)")}
-                    for row in source.execute("SELECT * FROM event ORDER BY id"):
+                    order = "stream_position, id" if "stream_position" in event_columns else "id"
+                    for row in _readable_events(source.execute(f"SELECT * FROM event ORDER BY {order}")):  # nosec B608
                         if row["id"] in known_event_ids:
                             continue
+                        _screen_event_row(row)
                         payload = _remap_payload_session_id(
                             row["payload_json"],
                             source_session_id=int(row["session_id"]),
                             target_session_id=session_map[int(row["session_id"])],
                         )
-                        target.add(
-                            _build_merged_event(
-                                row,
-                                event_columns=event_columns,
-                                project_id=project_map[int(row["project_id"])],
-                                session_id=session_map[int(row["session_id"])],
-                                payload_json=payload,
-                                stream_position=_claim_stream_position(project_map[int(row["project_id"])]),
-                            )
+                        project_id = project_map[int(row["project_id"])]
+                        chain = _chain(project_id)
+                        merged = _build_merged_event(
+                            row,
+                            event_columns=event_columns,
+                            project_id=project_id,
+                            session_id=session_map[int(row["session_id"])],
+                            payload_json=payload,
+                            stream_position=_claim_stream_position(project_id),
                         )
+                        target.add(chain.link(merged))
                         known_event_ids.add(row["id"])
                         imported_events += 1
                 finally:
@@ -175,7 +232,13 @@ class HistoryRepairer:
         return {"sessions": imported_sessions, "events": imported_events}
 
     def _repair_sessions(self) -> dict[str, int]:
-        counts = {"empty": 0, "stale": 0, "summaries": 0, "fresh_active_skipped": 0}
+        counts = {
+            "empty": 0,
+            "stale": 0,
+            "summaries": 0,
+            "fresh_active_skipped": 0,
+            "skipped_outside_allowed_roots": 0,
+        }
         cutoff = utc_now() - timedelta(seconds=120)
         with open_session(self.engine) as db:
             active = db.exec(select(Session).where(Session.status == "active")).all()
@@ -210,16 +273,20 @@ class HistoryRepairer:
                     ),
                 )
                 project = self._project_path_for_id(session.project_id)
-                self.repository.append_event(
-                    project_path=project,
-                    session_id=session.id or 0,
-                    type=EventType.SESSION_SUMMARY.value,
-                    source="history_repair",
-                    payload=payload,
-                    agent_id=session.agent_name,
-                    branch=session.agent_name,
-                    importance=3,
-                )
+                try:
+                    self.repository.append_event(
+                        project_path=project,
+                        session_id=session.id or 0,
+                        type=EventType.SESSION_SUMMARY.value,
+                        source="history_repair",
+                        payload=payload,
+                        agent_id=session.agent_name,
+                        branch=session.agent_name,
+                        importance=3,
+                    )
+                except PathTraversalError:  # Another project's folder; do not stop this repair halfway.
+                    counts["skipped_outside_allowed_roots"] += 1
+                    continue
                 counts["summaries"] += 1
             ended_at = max(event.created_at for event in events)
             self.repository.close_session(
@@ -376,6 +443,7 @@ def _build_merged_event(
         stream_position=stream_position,
         integrity_hash=row["integrity_hash"] if "integrity_hash" in event_columns else None,
         meta_json=row["meta_json"] if "meta_json" in event_columns else None,
+        status=row["status"] if "status" in event_columns else "active",
     )
 
 
@@ -432,6 +500,7 @@ def _serialize_event_record(event: Event, project_path: str) -> dict[str, Any]:
         "stream_position": event.stream_position,
         "integrity_hash": event.integrity_hash,
         "meta_json": event.meta_json,
+        "status": event.status,
     }
 
 
@@ -467,20 +536,17 @@ def export_project_jsonl(
     *,
     include_memories: bool = True,
 ) -> dict[str, Any]:
-    """Export a project's sessions, events, and optional memories to a JSONL file."""
+    """Export a project's sessions, events, and optional memories to a JSONL file.
+
+    Raises ``UserInputError`` for a project without history, and replaces an
+    existing file only once the new one is complete.
+    """
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     project_repo = ProjectRepository(engine, owns_engine=False)
     project = project_repo.get_project_by_path(project_path)
     if project is None:
-        out.write_text("", encoding="utf-8")
-        return {
-            "project_path": project_repo.resolve_project_path(project_path),
-            "output_path": str(out),
-            "exported_sessions": 0,
-            "exported_events": 0,
-            "exported_memories": 0,
-        }
+        raise UserInputError(f"No history for project {project_repo.resolve_project_path(project_path)}")
+    out.parent.mkdir(parents=True, exist_ok=True)
 
     with open_session(engine) as db:
         sessions = list(
@@ -504,13 +570,19 @@ def export_project_jsonl(
         )
 
     canonical = project.canonical_project_path
-    with out.open("w", encoding="utf-8", newline="\n") as handle:
-        for session in sessions:
-            handle.write(json.dumps(_serialize_session_record(session, canonical), ensure_ascii=False) + "\n")
-        for event in events:
-            handle.write(json.dumps(_serialize_event_record(event, canonical), ensure_ascii=False) + "\n")
-        for memory in memories:
-            handle.write(json.dumps(_serialize_memory_record(memory, canonical), ensure_ascii=False) + "\n")
+    temp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        temp.touch(mode=0o600)  # the history is as private as the database
+        with temp.open("w", encoding="utf-8", newline="\n") as handle:
+            for session in sessions:
+                handle.write(json.dumps(_serialize_session_record(session, canonical), ensure_ascii=False) + "\n")
+            for event in events:
+                handle.write(json.dumps(_serialize_event_record(event, canonical), ensure_ascii=False) + "\n")
+            for memory in memories:
+                handle.write(json.dumps(_serialize_memory_record(memory, canonical), ensure_ascii=False) + "\n")
+        os.replace(temp, out)
+    finally:
+        temp.unlink(missing_ok=True)
 
     return {
         "project_path": canonical,
@@ -583,8 +655,10 @@ def _import_event_line(
     project_id: int,
     session_map: dict[int, int],
     known_event_ids: set[str],
+    project_event_ids: set[str],
     next_position: int,
     fallback_session_id: int | None,
+    chain: _HashChain,
 ) -> tuple[bool, int, int | None]:
     event_id = str(row["id"])
     if event_id in known_event_ids:
@@ -599,7 +673,7 @@ def _import_event_line(
         target_sid = fallback_session_id
 
     caused_by = row.get("caused_by")
-    if caused_by is not None and str(caused_by) not in known_event_ids:
+    if caused_by is not None and str(caused_by) not in project_event_ids:
         caused_by = None
 
     event = Event(
@@ -621,10 +695,44 @@ def _import_event_line(
         stream_position=next_position,
         integrity_hash=row.get("integrity_hash"),
         meta_json=row.get("meta_json"),
+        status=row.get("status") or "active",
     )
-    db.add(event)
+    db.add(chain.link(event))
     known_event_ids.add(event_id)
+    project_event_ids.add(event_id)
     return True, next_position + 1, fallback_session_id
+
+
+def _readable_events(rows: Iterable[sqlite3.Row]) -> Iterator[dict[str, Any]]:
+    """Yield the events of a merged database, without damaged ones: a single one breaks every later read."""
+    for row in map(dict, rows):
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            yield row
+        else:
+            logger.warning("event %r was not merged: its payload is not a JSON object", row["id"])
+
+
+def _screen_event_row(row: dict[str, Any]) -> bool:
+    """Give an event from a file the checks ``save_event`` applies; return True when it was quarantined here."""
+    payload = json.loads(str(row.get("payload_json") or "{}"))
+    texts = {name: row.get(name) for name in ("agent_id", "source", "file_path", "task_hint", "branch")}
+    meta = payload.pop("_meta", None)
+    suspicious = bool(scan_prompt_injection([payload, meta, texts, row.get("type")]))
+    clean = sanitize_payload(payload)
+    row.update({name: sanitize_text(text) for name, text in texts.items() if isinstance(text, str)})
+    if meta is not None:
+        clean["_meta"] = meta
+    suspicious = suspicious and not is_quarantined(clean)
+    if suspicious:
+        clean = mark_quarantined(clean)
+    if suspicious or clean != {**payload, **({} if meta is None else {"_meta": meta})}:
+        row["payload_json"] = _dumps_json(clean)
+        row["meta_json"] = _dumps_json(clean["_meta"]) if "_meta" in clean else None
+    return suspicious
 
 
 def _import_memory_line(
@@ -638,19 +746,27 @@ def _import_memory_line(
     if memory_id in known_memory_ids:
         return False
     scope = str(row.get("scope") or "project")
+    title, content, rationale = str(row["title"]), str(row["content"]), row.get("rationale")
+    status = str(row.get("status") or "active")
+    files, tags = (_parse_json_list(row.get(name)) for name in ("files_json", "tags_json"))
+    if status not in ("forgotten", "quarantined") and (
+        classify_memory_payload(title=title, content=content, rationale=rationale, tool_name="import")
+        or scan_prompt_injection([files, tags, row.get("kind"), row.get("agent_id")])
+    ):
+        status = "quarantined"
     record = MemoryRecord(
         id=memory_id,
-        project_id=project_id if scope == "project" else None,
+        project_id=project_id,
         scope=scope,
         kind=str(row.get("kind") or "fact"),
-        title=str(row["title"]),
-        content=str(row["content"]),
-        rationale=row.get("rationale"),
-        files_json=str(row.get("files_json") or "[]"),
-        tags_json=str(row.get("tags_json") or "[]"),
+        title=sanitize_text(title),
+        content=sanitize_text(content),
+        rationale=sanitize_text(rationale) if rationale else rationale,
+        files_json=_dumps_json([sanitize_text(str(item)) for item in files]),
+        tags_json=_dumps_json([sanitize_text(str(item)) for item in tags]),
         importance=int(row.get("importance") or 3),
         pinned=bool(row.get("pinned", False)),
-        status=str(row.get("status") or "active"),
+        status=status,
         superseded_by=row.get("superseded_by"),
         source_event_id=row.get("source_event_id"),
         agent_id=row.get("agent_id"),
@@ -661,7 +777,7 @@ def _import_memory_line(
     )
     db.add(record)
     db.flush()
-    if record.status != "forgotten":
+    if record.status not in ("forgotten", "quarantined"):
         upsert_memory_fts(db, record)
     known_memory_ids.add(memory_id)
     return True
@@ -679,6 +795,9 @@ def import_project_jsonl(
     Records are validated before any write session is opened.  When *records*
     is supplied it is used directly; otherwise the JSONL file is loaded and
     validated first.
+
+    The file is not trusted: events and memories get the checks a tool call gets,
+    and approvals in it (``quarantine_lifted``) are not taken over.
     """
     record_list = list(records) if records is not None else load_validated_jsonl_records(Path(input_path))
     project_repo = ProjectRepository(engine, owns_engine=False)
@@ -686,6 +805,8 @@ def import_project_jsonl(
         "imported_sessions": 0,
         "imported_events": 0,
         "skipped_events": 0,
+        "quarantined_events": 0,
+        "skipped_approvals": 0,
         "imported_memories": 0,
         "skipped_memories": 0,
     }
@@ -695,7 +816,11 @@ def import_project_jsonl(
         project_id = project.id or 0
         next_pos = project.next_event_position
         known_event_ids = {str(val) for val in db.exec(select(Event.id)).all()}
+        project_event_ids = {str(val) for val in db.exec(select(Event.id).where(Event.project_id == project_id)).all()}
         known_memory_ids = {str(val) for val in db.exec(select(MemoryRecord.id)).all()}
+        chain = _HashChain(
+            BrainRepository(engine, owns_engine=False).events._latest_integrity_hash(db, project_id=project_id)
+        )
         session_map: dict[int, int] = {}
         fallback_sid: int | None = None
 
@@ -710,15 +835,22 @@ def import_project_jsonl(
                 else:
                     counts["skipped_memories"] += 1
             elif record_type == "event":
+                if str(row["type"]).strip().lower() == EventType.QUARANTINE_LIFTED.value:
+                    counts["skipped_approvals"] += 1
+                    continue
+                quarantined = _screen_event_row(row)
                 imported, next_pos, fallback_sid = _import_event_line(
                     db,
                     row,
                     project_id=project_id,
                     session_map=session_map,
                     known_event_ids=known_event_ids,
+                    project_event_ids=project_event_ids,
                     next_position=next_pos,
                     fallback_session_id=fallback_sid,
+                    chain=chain,
                 )
+                counts["quarantined_events"] += imported and quarantined
                 counts["imported_events" if imported else "skipped_events"] += 1
 
         project.next_event_position = next_pos

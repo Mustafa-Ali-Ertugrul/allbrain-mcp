@@ -8,7 +8,7 @@ from typing import Any
 
 from uuid6 import uuid7
 
-from allbrain.domains.analysis.world import WorldModel
+from allbrain.domains.analysis.world import EnvironmentTracker, WorldModel
 from allbrain.domains.governance.governance import AutonomousGovernanceCoordinator
 from allbrain.domains.memory.runtime_core.arbitration import ArbitrationBridge
 from allbrain.domains.memory.runtime_core.contracts import EconomicEvaluator, StrategicPlanner
@@ -85,7 +85,7 @@ class PipelineServices:
             raise ValueError("bridge_timeout_ms must be positive")
         fallback_economics = EconomicEvaluationBridge()
         fallback_strategy = StrategicPlanningBridge()
-        world = WorldModel()
+        world = WorldModel(EnvironmentTracker(project_path))
         counterfactual = CounterfactualEngine()
         scenarios = ScenarioEngine()
         foresight = ForesightEngine()

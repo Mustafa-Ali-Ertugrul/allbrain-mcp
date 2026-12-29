@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from fastmcp import Client
@@ -15,7 +16,10 @@ async def run(project: Path, agent: str, db_path: Path | None) -> dict[str, obje
     args = ["run", "allbrain", "start", "--project", str(project), "--agent", agent]
     if db_path is not None:
         args.extend(["--db-path", str(db_path)])
-    transport = StdioTransport("uv", args, cwd=str(Path(__file__).resolve().parents[1]))
+    # MCP hands a server only a few basic variables, so pass this setting on.
+    roots = os.environ.get("ALLBRAIN_ALLOWED_PROJECT_ROOTS")
+    env = {"ALLBRAIN_ALLOWED_PROJECT_ROOTS": roots} if roots else None
+    transport = StdioTransport("uv", args, env=env, cwd=str(Path(__file__).resolve().parents[1]))
     async with Client(transport) as client:
         saved = await client.call_tool(
             "save_event",

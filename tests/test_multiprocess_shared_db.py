@@ -30,7 +30,6 @@ def _write_events(db_path: str, project_path: str, agent: str, count: int, resul
         repository.close()
 
 
-@pytest.mark.skipif(os.environ.get("CI") == "true", reason="SQLite multiprocess UNIQUE constraint race on CI")
 def test_three_processes_share_sqlite_without_lock_failures(tmp_path: Path) -> None:
     db_path = tmp_path / "shared.db"
     project_path = tmp_path / "project"

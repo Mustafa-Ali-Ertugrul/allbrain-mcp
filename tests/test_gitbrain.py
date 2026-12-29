@@ -1,11 +1,15 @@
 import os
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
+import pytest
 from git import Repo
 
 from allbrain.domains.memory.gitbrain import GitBrain
+from allbrain.domains.memory.gitbrain import parser as parser_module
 from allbrain.domains.memory.gitbrain.parser import _is_credential_var
 
 
@@ -79,6 +83,14 @@ def test_work_summary_includes_commits_from_all_branches(tmp_path) -> None:
 class TestGitEnvSandbox:
     """_git_env context manager: env isolation and thread safety."""
 
+    @pytest.fixture(autouse=True)
+    def _restore_environment(self) -> Iterator[None]:
+        """Overlapping _git_env calls can leave GIT_ALLOW_PROTOCOL=none behind, which breaks later tests."""
+        saved = dict(os.environ)
+        yield
+        os.environ.clear()
+        os.environ.update(saved)
+
     def test_env_sandbox_restores_fully(self) -> None:
         """After _git_env exits, os.environ matches the original."""
         brain = GitBrain(".")
@@ -145,3 +157,38 @@ def test_work_summary_reports_truncation(tmp_path) -> None:
 
     assert summary["commit_count"] == 1
     assert summary["truncated"] is True
+
+
+def test_non_ascii_file_names_and_staged_changes_are_reported(tmp_path: Path) -> None:
+    repo = Repo.init(tmp_path)
+    tracked = tmp_path / "şeker notları.txt"
+    tracked.write_text("one\n", encoding="utf-8")
+    repo.index.add([tracked.name])
+    repo.index.commit("ilk")
+    tracked.write_text("staged line\n", encoding="utf-8")
+    repo.index.add([tracked.name])
+    (tmp_path / "çığ.py").write_text("x = 1\n", encoding="utf-8")
+
+    with GitBrain(tmp_path) as brain:
+        context = brain.build_git_context()
+        files = brain.build_fingerprint()["files"]
+        summary = brain.get_work_summary()
+
+    assert context["files"] == ["çığ.py", "şeker notları.txt"]
+    assert "staged line" in context["diff"]
+    assert set(files) == {"çığ.py", "şeker notları.txt"}
+    assert "missing" not in files.values()
+    assert summary["files"] == ["şeker notları.txt"]
+
+
+def test_missing_git_program_reads_as_no_information(tmp_path: Path, monkeypatch) -> None:
+    Repo.init(tmp_path)
+    brain = GitBrain(tmp_path)
+    monkeypatch.setattr(parser_module.subprocess, "run", _no_such_program)
+
+    assert brain.build_git_context()["files"] == []
+    assert brain.build_fingerprint()["head"] is None
+
+
+def _no_such_program(*args, **kwargs):
+    raise FileNotFoundError("git")

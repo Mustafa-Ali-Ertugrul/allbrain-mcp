@@ -80,7 +80,7 @@ def _make_bus_mock() -> MagicMock:
 def _make_context_mock() -> MagicMock:
     """Create a mock RuntimeContext with repository."""
     ctx = MagicMock()
-    ctx.repository.list_events.return_value = []
+    ctx.repository.list_visible_events.return_value = []
     ctx.project_path = "/test/project"
     return ctx
 
@@ -161,13 +161,13 @@ def test_world_simulation_execute_no_project_path() -> None:
 
     assert payload is not None
     # learn should still be called when context has project_path
-    context.repository.list_events.assert_called_once()
+    context.repository.list_visible_events.assert_called_once()
 
 
 def test_world_simulation_execute_learn_failure_is_graceful() -> None:
     bus = _make_bus_mock()
     context = _make_context_mock()
-    context.repository.list_events.side_effect = RuntimeError("DB down")
+    context.repository.list_visible_events.side_effect = RuntimeError("DB down")
     world = _make_world_mock()
     objective = {"action": "test"}
 

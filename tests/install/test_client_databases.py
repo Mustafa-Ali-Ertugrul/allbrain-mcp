@@ -260,7 +260,9 @@ def test_tracked_client_configs_use_default_database() -> None:
             parsed = clients._parse_codex_toml(path)
         else:
             data = json.loads(path.read_text(encoding="utf-8"))
-            parsed = clients._parse_json_allbrain(data[container]["allbrain"])
+            entries = [table["allbrain"] for table in installer.server_tables(data, container) if "allbrain" in table]
+            assert len(entries) == 1, client_name
+            parsed = clients._parse_json_allbrain(entries[0])
         assert parsed is not None and parsed["configured"], client_name
         assert parsed["db_path"] is None, f"{client_name} ({path.name}) must not hardcode --db-path"
         assert not any(tok == "--db-path" or tok.startswith("--db-path=") for tok in parsed["args"]), client_name
@@ -269,3 +271,55 @@ def test_tracked_client_configs_use_default_database() -> None:
     assert len(groups) == 1
     assert groups[0]["key"] == clients.database_key(Path.home() / ".allbrain" / "allbrain.db")
     assert set(groups[0]["clients"]) == {name for name, _, _ in tracked}
+
+
+def _new_opencode_config(project: Path, **legacy) -> Path:
+    path = project / ".opencode" / "opencode.json"
+    path.parent.mkdir(parents=True)
+    entry = {"type": "local", "command": ["allbrain", "start", "--db-path", "own.db", "--tool-profile", "core"]}
+    servers = {"allbrain": entry, "other": {"type": "remote", "url": "https://example.invalid"}}
+    path.write_text(json.dumps({"mcp": {"servers": servers, **legacy}}), encoding="utf-8")
+    return path
+
+
+def test_an_old_opencode_entry_named_servers_is_not_the_new_table() -> None:
+    old, new = {"servers": {"enabled": False}}, {"servers": {"type": {"type": "local", "command": ["x"]}}}
+    assert installer.server_tables({"mcp": old}, "mcp") == [old]
+    assert installer.server_tables({"mcp": new}, "mcp") == [new["servers"], new]
+
+
+def test_an_odd_value_does_not_hide_the_new_opencode_table(tmp_path: Path) -> None:
+    path = _new_opencode_config(tmp_path)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["mcp"]["servers"]["$comment"] = "team"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert clients.inspect_client("opencode", tmp_path)["status"] == "configured"
+    config["mcp"]["servers"]["allbrain"] = "broken"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        installer.main(["opencode", "--project", str(tmp_path), "--db-path", str(tmp_path / "x.db"), "--force"])
+    assert json.loads(path.read_text(encoding="utf-8")) == config
+
+
+def test_the_new_opencode_table_is_read(tmp_path: Path) -> None:
+    _new_opencode_config(tmp_path)
+    report = clients.inspect_client("opencode", tmp_path)
+    assert (report["status"], report["db_path"], report["tool_profile"]) == ("configured", "own.db", "core")
+
+
+def test_install_and_uninstall_use_the_new_opencode_table(tmp_path: Path) -> None:
+    path = _new_opencode_config(tmp_path, allbrain={"type": "local", "command": ["stale"]}, old={"enabled": False})
+    database = tmp_path / "chosen.db"
+
+    installer.main(["opencode", "--project", str(tmp_path), "--db-path", str(database), "--force"])
+    mcp = json.loads(path.read_text(encoding="utf-8"))["mcp"]
+    entry = mcp["servers"]["allbrain"]
+    assert str(database) in entry["command"]
+    assert "core" in entry["command"]
+    assert set(entry) == {"type", "command", "timeout"}
+    assert set(entry["timeout"]) == {"startup", "catalog", "execution"}
+    assert set(mcp) == {"servers", "old"}
+
+    assert installer.uninstall_client("opencode", tmp_path, False)
+    mcp = json.loads(path.read_text(encoding="utf-8"))["mcp"]
+    assert (set(mcp), set(mcp["servers"])) == ({"servers", "old"}, {"other"})

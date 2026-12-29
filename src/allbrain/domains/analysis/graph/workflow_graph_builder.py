@@ -4,6 +4,7 @@ from typing import Any
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events import EventType
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 
 
@@ -71,7 +72,7 @@ class WorkflowGraphBuilder:
                     "node_id": event.payload.get("node_id"),
                     "agent_id": event.payload.get("agent_id") or event.agent_id,
                     "failed": event.type == EventType.AGENT_EXECUTION_FAILED.value,
-                    "cost_usd": float(event.payload.get("cost_usd", 0.0) or 0.0),
+                    "cost_usd": finite_number(event.payload.get("cost_usd")),
                 }
                 if task_id:
                     _add_edge(edges, f"task:{task_id}", execution_id, "flow")
@@ -487,22 +488,19 @@ def _event_backed_node_id(event: EventRead) -> str | None:
 
 def _has_cycle(edges: list[dict[str, str]]) -> bool:
     graph: dict[str, list[str]] = {}
+    incoming: dict[str, int] = {}
     for edge in edges:
         graph.setdefault(edge["from"], []).append(edge["to"])
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def dfs(node: str) -> bool:
-        if node in visiting:
-            return True
-        if node in visited:
-            return False
-        visiting.add(node)
-        for nxt in graph.get(node, []):
-            if dfs(nxt):
-                return True
-        visiting.remove(node)
-        visited.add(node)
-        return False
-
-    return any(dfs(node) for node in graph)
+        incoming.setdefault(edge["from"], 0)
+        incoming[edge["to"]] = incoming.get(edge["to"], 0) + 1
+    # Remove nodes nothing points at, one by one; a cycle is what cannot be removed. No recursion: chains can be long.
+    ready = [node for node, count in incoming.items() if count == 0]
+    removed = 0
+    while ready:
+        node = ready.pop()
+        removed += 1
+        for following in graph.get(node, []):
+            incoming[following] -= 1
+            if incoming[following] == 0:
+                ready.append(following)
+    return removed < len(incoming)

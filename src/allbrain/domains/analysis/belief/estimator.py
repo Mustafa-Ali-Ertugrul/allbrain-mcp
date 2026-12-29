@@ -8,6 +8,14 @@ from allbrain.domains.analysis.belief.models import OutcomeKind
 from allbrain.events import EventType
 
 
+def checkpoint_tally(payload: dict[str, Any]) -> dict[str, int] | None:
+    """Return the counts of a stored BELIEF_COMPUTED event, or None when they are not counts."""
+    counts = {name: payload.get(name, 0) for name in ("successes", "failures", "blocked")}
+    if all(type(value) is int and 0 <= value < 2**53 for value in counts.values()):
+        return counts
+    return None
+
+
 def _stable_analysis_id(context_key: str, evidence_event_ids: Iterable[str] | None = None) -> str:
     """Deterministic analysis_id derived from context and evidence.
 

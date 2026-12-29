@@ -2,15 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from allbrain.core.merge import StateMerger
 from allbrain.core.state_machine import ProjectState, StateMachine
 from allbrain.models.schemas import EventRead
 
 
 class StateEngine:
-    def __init__(self, merger: StateMerger | None = None):
-        self.merger = merger or StateMerger()
-
     def build_state(self, context: dict[str, Any]) -> dict[str, Any]:
         events = context.get("events", [])
         machine = StateMachine()
@@ -29,34 +25,18 @@ class StateEngine:
             state["git"] = git or {}
             return state
 
-        # Single pass: apply delta events onto a copy of base_state and slice
-        # out only newly appended items for append-strategy merger fields.
-        initial_state = ProjectState.from_dict(base_state)
-        completed_offset = len(initial_state.completed_tasks)
-        failures_offset = len(initial_state.failures)
-        blocked_offset = len(initial_state.blocked)
-        tool_usage_offset = len(initial_state.tool_usage)
-
-        machine = StateMachine(initial_state)
+        # The machine starts from the stored state, so its result is already complete.
+        # Merging only the appended items would bring back entries that a delta event
+        # removed (a fixed failure, a finished blocker) and lose as many new ones.
+        machine = StateMachine(ProjectState.from_dict(base_state))
         for event in events:
             machine.apply(event)
-        final_state = machine.get_state().to_dict()
-
-        delta_state: dict[str, Any] = {
-            "goal": final_state["goal"],
-            "working_files": final_state["working_files"],
-            "open_tasks": final_state["open_tasks"],
-            "open_task_refs": final_state.get("open_task_refs", {}),
-            "completed_tasks": final_state["completed_tasks"][completed_offset:],
-            "failures": final_state["failures"][failures_offset:],
-            "blocked": final_state["blocked"][blocked_offset:],
-            "tool_usage": final_state["tool_usage"][tool_usage_offset:],
-            "last_event_id": final_state["last_event_id"],
-            "last_working_file": final_state["last_working_file"],
-            "event_count": len(events),
+        return {
+            **base_state,
+            **machine.get_state().to_dict(),
+            "event_count": int(base_state.get("event_count", 0)) + len(events),
             "git": git or {},
         }
-        return self.merger.merge(base_state, delta_state)
 
 
 class EventReducer:

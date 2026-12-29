@@ -28,9 +28,14 @@ class WorkflowMemoryStore:
     def retriever(self) -> MemoryRetriever:
         return MemoryRetriever(self.items)
 
-    def to_dict(self) -> dict[str, object]:
+    def to_dict(self, *, include_embedding: bool = True, max_items: int | None = None) -> dict[str, object]:
+        shown = self.items
+        if max_items is not None and len(self.items) > max_items:
+            shown = sorted(self.items, key=lambda item: item.source_event_ids[-1:], reverse=True)[:max_items]
         return {
-            "items": [item.to_dict() for item in self.items],
+            "items": [item.to_dict(include_embedding=include_embedding) for item in shown],
+            "item_count": len(self.items),
+            "items_truncated": len(shown) < len(self.items),
             "successful_workflows": len(self.successful_workflows()),
             "failed_workflows": len(self.failed_workflows()),
             "patterns": len(self.patterns()),

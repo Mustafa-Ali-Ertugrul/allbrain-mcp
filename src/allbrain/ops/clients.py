@@ -13,7 +13,7 @@ from typing import Any
 
 from allbrain import __version__
 from allbrain.config import default_db_path
-from allbrain.install import CLIENTS, home_config, load_json
+from allbrain.install import CLIENTS, home_config, load_json, server_tables
 
 
 def _codex_paths(project: Path) -> list[Path]:
@@ -160,10 +160,10 @@ def inspect_client(name: str, project: Path) -> dict[str, Any]:
                 if parsed:
                     item.update(parsed)
             else:
-                config = load_json(path)
-                servers = config.get(container, {})
-                if isinstance(servers, dict) and "allbrain" in servers:
-                    item.update(_parse_json_allbrain(servers["allbrain"]))
+                for table in server_tables(load_json(path), container):
+                    if "allbrain" in table:
+                        item.update(_parse_json_allbrain(table["allbrain"]))
+                        break
         except SystemExit as exc:
             item["error"] = str(exc)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
@@ -331,6 +331,22 @@ def format_clients_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_SERVER_PROGRAM_RE = re.compile(r"(?:^|[/\\])(?:allbrain|allbrain-mcp|allbrain-agent-runtime)(?:\.exe)?$", re.I)
+_SERVER_MODULE_RE = re.compile(r"(?:^allbrain\.cli\.main|[/\\]allbrain[/\\]cli[/\\]main\.py)$", re.I)
+
+
+def _is_server_command(cmdline: list[str]) -> bool:
+    """Return True when an argument naming AllBrain is directly followed by ``start``.
+
+    Compare whole arguments: these processes may be killed, and an agent or shell
+    whose prompt merely mentions "allbrain start" must never match.
+    """
+    return any(
+        follower == "start" and (_SERVER_PROGRAM_RE.search(program) or _SERVER_MODULE_RE.search(program))
+        for program, follower in zip(cmdline, cmdline[1:], strict=False)
+    )
+
+
 def list_allbrain_processes() -> list[dict[str, Any]]:
     """Return running processes that look like AllBrain MCP servers."""
     try:
@@ -339,16 +355,11 @@ def list_allbrain_processes() -> list[dict[str, Any]]:
         return []
 
     found: list[dict[str, Any]] = []
-    cli_start = re.compile(r"(?:^|[\s/\\])(?:allbrain|allbrain-mcp|allbrain-agent-runtime)(?:\.exe)?\s+start\b", re.I)
     for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
         try:
-            cmdline = proc.info.get("cmdline") or []
-            joined = " ".join(str(part) for part in cmdline)
-            if not joined:
-                continue
-            # Match argv token "start", not substrings like "restart".
-            module_start = "allbrain.cli.main" in joined and "start" in [str(part) for part in cmdline]
-            if not module_start and not cli_start.search(joined):
+            cmdline = [str(part) for part in proc.info.get("cmdline") or []]
+            joined = " ".join(cmdline)
+            if not _is_server_command(cmdline):
                 continue
             found.append(
                 {

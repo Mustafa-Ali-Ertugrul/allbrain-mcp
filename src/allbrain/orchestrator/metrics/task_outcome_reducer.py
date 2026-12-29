@@ -9,6 +9,7 @@ TERMINAL_EVENTS = {
     EventType.TASK_COMPLETED.value: "completed",
     EventType.TASK_FAILED.value: "failed",
     EventType.TASK_BLOCKED.value: "blocked",
+    EventType.TASK_DELETED.value: "deleted",
 }
 
 
@@ -20,8 +21,11 @@ class TaskOutcomeReducer:
             if not isinstance(task_id, str) or not task_id:
                 continue
             outcome = outcomes.setdefault(task_id, self._empty(task_id))
-            if event.type == EventType.TASK_STARTED.value and outcome["_started_at"] is None:
-                outcome["_started_at"] = event.created_at
+            if event.type == EventType.TASK_STARTED.value:
+                outcome["_started_at"] = outcome["_started_at"] or event.created_at
+                outcome["status"], outcome["_ended_at"] = "active", None
+            elif event.type == EventType.TASK_UPDATED.value and outcome["status"] == "completed":
+                outcome["status"], outcome["_ended_at"] = "active", None
             elif event.type in TERMINAL_EVENTS:
                 outcome["status"] = TERMINAL_EVENTS[event.type]
                 outcome["_ended_at"] = event.created_at

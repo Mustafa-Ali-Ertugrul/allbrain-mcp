@@ -854,6 +854,71 @@ def test_batch_committed_between_event_and_receipt_loads_is_not_a_broken_chain(
     assert report.state == expected_state
 
 
+def test_init_db_accepts_a_batch_committed_during_its_preflight_and_keeps_writers_out_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """init_db's own preflight reads one snapshot; the upgrade after it holds the write lock from start to end."""
+    db_path = tmp_path / "live-upgrade.db"
+    _build_healthy_0013(db_path)
+    original_load = merge_preflight_module._load_events
+    outcomes: list[str] = []
+    with closing(sqlite3.connect(str(db_path), timeout=0)) as writer:
+
+        def _load_then_commit(connection: Any) -> Any:
+            events = original_load(connection)
+            try:
+                _commit_keyed_batch(writer, f"between-{len(outcomes)}", 51 + len(outcomes))
+                outcomes.append("committed")
+            except sqlite3.OperationalError as exc:
+                writer.rollback()
+                outcomes.append(str(exc))
+            return events
+
+        monkeypatch.setattr(merge_preflight_module, "_load_events", _load_then_commit)
+        engine = create_engine_for_path(db_path)
+        try:
+            init_db(engine)
+        finally:
+            engine.dispose()
+
+    monkeypatch.undo()
+    assert outcomes == ["committed", "database is locked"]
+    assert inspect_database(db_path, verify_chain=True).problems == ()
+    assert inspect_database(db_path).revision == _HEAD
+
+
+def test_merge_preflight_keeps_the_original_error_when_sqlite_ended_the_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "io-error.db"
+    _build_healthy_0013(db_path)
+
+    def _fail(connection: Any) -> Any:
+        connection.exec_driver_sql("ROLLBACK")
+        raise RuntimeError("original error")
+
+    monkeypatch.setattr(merge_preflight_module, "_load_events", _fail)
+    engine = create_engine_for_path(db_path)
+    try:
+        with engine.connect() as connection, pytest.raises(RuntimeError, match="original error"):
+            merge_preflight_module.run_merge_preflight(connection)
+    finally:
+        engine.dispose()
+
+
+def test_empty_file_with_leftover_wal_keeps_the_wal(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    db_path.touch()
+    wal = Path(f"{db_path}-wal")
+    wal.write_bytes(b"w" * 4152)
+
+    report = inspect_database(db_path)
+
+    assert report.state == "unreadable"
+    assert str(wal) in report.hint
+    assert wal.read_bytes() == b"w" * 4152
+
+
 def test_table_list_and_revision_come_from_the_same_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "live-revision.db"
     _build_healthy_0013(db_path)

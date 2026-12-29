@@ -5,8 +5,9 @@ from collections import defaultdict
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.domains.memory.memory.memory_domain_items import _file_modification_items
 from allbrain.domains.memory.memory.memory_helpers import build_session_items
-from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
+from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, MemoryItem, SemanticMemory
 from allbrain.events import EventType
+from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
 
 
@@ -23,6 +24,8 @@ class MemoryBuilder:
                 events_by_task[task_id].append(event)
 
         for task_id, task_events in sorted(events_by_task.items()):
+            if self._status(task_events) == "deleted":
+                continue
             outcome_event = self._outcome_event(task_events)
             done = self._latest_done(task_events, task_events[-1].session_id)
             outcome, outcome_fields = self._outcome(outcome_event)
@@ -118,8 +121,12 @@ class MemoryBuilder:
         return items
 
     def _task_summary(self, task_id: str, events: list[EventRead], *, done: str | None, outcome: str) -> str:
-        goal = next((event.payload.get("goal") for event in events if event.payload.get("goal")), task_id)
+        goal = next((event.payload.get("goal") for event in reversed(events) if event.payload.get("goal")), task_id)
         status = self._status(events)
+        if status in FINISHED_STATUSES:
+            # The next step and the last progress note of finished work are history; the outcome replaces them.
+            goal = str(goal).partition("| next:")[0].strip() or goal
+            done = None if outcome else done
         agents = ", ".join(dict.fromkeys(agent for event in events if (agent := _agent(event))))
         outcome_event = self._outcome_event(events)
         failure = self._failure_reason([outcome_event]) if outcome_event and status == "failed" else None
@@ -262,7 +269,7 @@ class MemoryBuilder:
                             content=content,
                             tags={"kind": kind, "pattern_id": pattern_id, "status": "discovered"},
                             timestamp=event.created_at,
-                            importance_score=float(event.payload.get("confidence", 0.7) or 0.7),
+                            importance_score=finite_number(event.payload.get("confidence"), 0.7),
                             source_event_ids=[event.id],
                         )
                     )
@@ -283,7 +290,7 @@ class MemoryBuilder:
                                 "recommendation_id": recommendation_id,
                             },
                             timestamp=event.created_at,
-                            importance_score=float(event.payload.get("confidence", 0.6) or 0.6),
+                            importance_score=finite_number(event.payload.get("confidence"), 0.6),
                             source_event_ids=[event.id],
                         )
                     )
@@ -314,7 +321,7 @@ class MemoryBuilder:
                                 "decision": str(decision or "unknown"),
                             },
                             timestamp=event.created_at,
-                            importance_score=float(event.payload.get("confidence", 0.7) or 0.7),
+                            importance_score=finite_number(event.payload.get("confidence"), 0.7),
                             source_event_ids=[event.id],
                         )
                     )
@@ -335,7 +342,7 @@ class MemoryBuilder:
                                 "review_id": str(event.payload.get("review_id") or ""),
                             },
                             timestamp=event.created_at,
-                            importance_score=1.0 - float(event.payload.get("alignment_score", 0.7) or 0.7),
+                            importance_score=1.0 - finite_number(event.payload.get("alignment_score"), 0.7),
                             source_event_ids=[event.id],
                         )
                     )
@@ -361,7 +368,7 @@ class MemoryBuilder:
                             "action": str(event.payload.get("action") or "unknown"),
                         },
                         timestamp=event.created_at,
-                        importance_score=float(event.payload.get("confidence", 0.7) or 0.7),
+                        importance_score=finite_number(event.payload.get("confidence"), 0.7),
                         source_event_ids=[event.id],
                     )
                 )
@@ -408,6 +415,7 @@ _TASK_STATES = {
     EventType.TASK_FAILED.value: "failed",
     EventType.AGENT_EXECUTION_FAILED.value: "failed",
     EventType.TASK_BLOCKED.value: "blocked",
+    EventType.TASK_DELETED.value: "deleted",
 }
 _OUTCOME_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,

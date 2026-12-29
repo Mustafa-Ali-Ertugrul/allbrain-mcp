@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +15,10 @@ SEVERITY_LIFECYCLE_INCOMPATIBLE_SHARED = 70
 CONTRADICTION_TEMPLATE_VERSION = 1
 DEFAULT_MAX_AGE_HOURS = 24.0
 _UNSET: Any = object()
+# Pairs grow with the square of the intents on one file or goal; the newest ones are the ones that matter.
+# The share per agent keeps one busy agent from hiding the others.
+_MAX_INTENTS_PER_GROUP = 200
+_MAX_INTENTS_PER_AGENT = 50
 
 INCOMPATIBLE_LIFECYCLE: frozenset[frozenset[str]] = frozenset(
     {
@@ -256,11 +260,21 @@ def _build_candidate_indices(
 ) -> tuple[dict[str, dict[str, list[int]]], dict[tuple[str, str], dict[str, list[int]]]]:
     by_file_agent: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     by_goal_lc_agent: dict[tuple[str, str], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
-    for idx, intent in enumerate(scoped):
+    sizes: Counter[Any] = Counter()
+
+    def fits(group: Any, agent_id: str) -> bool:
+        if sizes[group] >= _MAX_INTENTS_PER_GROUP or sizes[(group, agent_id)] >= _MAX_INTENTS_PER_AGENT:
+            return False
+        sizes.update((group, (group, agent_id)))
+        return True
+
+    for idx in range(len(scoped) - 1, -1, -1):
+        intent = scoped[idx]
         for path in files_list[idx]:
-            by_file_agent[path][intent.agent_id].append(idx)
+            if fits(("file", path), intent.agent_id):
+                by_file_agent[path][intent.agent_id].append(idx)
         lc = lifecycles[idx]
-        if lc in _INCOMPATIBLE_LIFECYCLE_VALUES:
+        if lc in _INCOMPATIBLE_LIFECYCLE_VALUES and fits((intent.goal, lc), intent.agent_id):
             by_goal_lc_agent[(intent.goal, lc)][intent.agent_id].append(idx)
     return by_file_agent, by_goal_lc_agent
 

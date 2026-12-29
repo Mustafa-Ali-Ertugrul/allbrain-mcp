@@ -5,15 +5,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from allbrain.domains.analysis.world import WorldModel
+from pydantic import ValidationError
+from uuid6 import uuid7
+
+from allbrain.domains.analysis.world import EnvironmentTracker, WorldModel
 from allbrain.domains.reasoning.foresight import ForesightEngine
-from allbrain.domains.reasoning.foresight.models import FORESIGHT_TEMPLATE_VERSION, ForesightAnalysis
+from allbrain.domains.reasoning.foresight.models import FORESIGHT_TEMPLATE_VERSION, ForesightAnalysis, FuturePlan
 from allbrain.domains.reasoning.meta_reasoning import ConfidenceEngine, MetaReasoningManager
 from allbrain.domains.reasoning.uncertainty import observed_success_rate
 from allbrain.events import EventType
 from allbrain.models.schemas import (
     EstimateConfidenceInput,
     EvaluatePlanInput,
+    EventRead,
     ExplainDecisionInput,
     GenerateFuturePlansInput,
     ToolResult,
@@ -92,7 +96,7 @@ def generate_future_plans_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     data = GenerateFuturePlansInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     engine = ForesightEngine(max_horizon=data.max_horizon)
     current_state = world_model.observe()
     context.repository.append_event(
@@ -118,7 +122,7 @@ def generate_future_plans_impl(context: BrainContext, **kwargs: Any) -> ToolResu
 def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = EvaluatePlanInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    world_model = WorldModel()
+    world_model = WorldModel(EnvironmentTracker(context.project_path))
     engine = ForesightEngine(max_horizon=data.max_horizon)
     current_state = world_model.observe()
     context.repository.append_event(
@@ -129,12 +133,13 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         payload=current_state.model_dump(mode="json"),
     )
     plan = engine.evaluate_custom(current_state, list(data.actions))
+    analysis_id = str(uuid7())
     analysis_payload = {
         "action": "custom",
         "plans_count": 1,
         "plan_ids": ["plan_0"],
         "template_version": FORESIGHT_TEMPLATE_VERSION,
-        "analysis_id": "00000000-0000-0000-0000-000000000000",
+        "analysis_id": analysis_id,
     }
     generated_event = context.repository.append_event(
         project_path=context.project_path,
@@ -144,7 +149,7 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         payload=analysis_payload,
     )
     plan_payload = plan.model_dump(mode="json")
-    plan_payload["analysis_id"] = "00000000-0000-0000-0000-000000000000"
+    plan_payload["analysis_id"] = analysis_id
     plan_payload["plan_id"] = "plan_0"
     context.repository.append_event(
         project_path=context.project_path,
@@ -162,7 +167,7 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         type=EventType.FORESIGHT_RECOMMENDED.value,
         source="foresight",
         payload={
-            "analysis_id": "00000000-0000-0000-0000-000000000000",
+            "analysis_id": analysis_id,
             "best_plan": plan.model_dump(mode="json"),
             "expected_plan": plan.model_dump(mode="json"),
             "rationale": rationale,
@@ -184,23 +189,31 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 _EVENT_ENVELOPE_FIELDS = frozenset({"analysis_id", "plan_id", "run_id"})
 
 
-def _plan_fields(payload: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in payload.items() if key not in _EVENT_ENVELOPE_FIELDS}
+def _stored_plan(event: EventRead) -> FuturePlan | None:
+    """Return the plan in a stored event, or None: any agent can save an event of this type with other fields."""
+    try:
+        return FuturePlan.model_validate(
+            {key: value for key, value in event.payload.items() if key not in _EVENT_ENVELOPE_FIELDS}
+        )
+    except ValidationError:
+        return None
 
 
 def _lookup_foresight_plan(
     context: BrainContext, plan_id: str, bound_session_id: int, project_path: str
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[FuturePlan | None, dict[str, Any] | None]:
     events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
-    plan_payload: dict[str, Any] | None = None
-    for event in events:
+    plan: FuturePlan | None = None
+    for event in sorted(events, key=lambda item: item.stream_position or 0, reverse=True):
+        # Every run numbers its plans from plan_0: the newest run is the one the caller means.
         if event.type == EventType.FORESIGHT_EVALUATED.value and event.payload.get("plan_id") == plan_id:
-            plan_payload = _plan_fields(event.payload)
-            break
-    if plan_payload is None:
+            plan = _stored_plan(event)
+            if plan is not None:
+                break
+    if plan is None:
         return None, None
     analysis_id = event.payload.get("analysis_id")
-    candidates: list[dict[str, Any]] = []
+    candidates: list[FuturePlan] = []
     if isinstance(analysis_id, str):
         for ev in events:
             if (
@@ -208,8 +221,10 @@ def _lookup_foresight_plan(
                 and ev.payload.get("analysis_id") == analysis_id
                 and ev.payload.get("plan_id") != plan_id
             ):
-                candidates.append(_plan_fields(ev.payload))
-    return plan_payload, {"analysis_id": analysis_id, "candidates": candidates} if analysis_id else None
+                candidate = _stored_plan(ev)
+                if candidate is not None:
+                    candidates.append(candidate)
+    return plan, {"analysis_id": analysis_id, "candidates": candidates} if analysis_id else None
 
 
 @handle_tool_errors
@@ -217,16 +232,15 @@ def explain_decision_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = ExplainDecisionInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    plan_payload, lookup = _lookup_foresight_plan(context, data.plan_id, bound_session_id, project_path)
-    if plan_payload is None or lookup is None:
+    selected_plan, lookup = _lookup_foresight_plan(context, data.plan_id, bound_session_id, project_path)
+    if selected_plan is None or lookup is None:
         return ToolResult(ok=False, error=f"plan_id '{data.plan_id}' not found in foresight events")
-    from allbrain.domains.reasoning.foresight.models import FuturePlan
-
-    selected_plan = FuturePlan.model_validate(plan_payload)
-    candidates = [FuturePlan.model_validate(c) for c in lookup["candidates"]]
     manager = MetaReasoningManager()
     explanation = manager.explain(
-        selected_plan, candidates, _dummy_foresight_result(selected_plan, lookup["analysis_id"])
+        selected_plan,
+        lookup["candidates"],
+        _dummy_foresight_result(selected_plan, lookup["analysis_id"]),
+        historical_success=_historical_success(context),
     )
     audit_tool_call(
         context,
@@ -242,19 +256,15 @@ def estimate_confidence_impl(context: BrainContext, **kwargs: Any) -> ToolResult
     data = EstimateConfidenceInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     project_path = context.project_path
-    plan_payload, lookup = _lookup_foresight_plan(context, data.plan_id, bound_session_id, project_path)
-    if plan_payload is None or lookup is None:
+    selected_plan, lookup = _lookup_foresight_plan(context, data.plan_id, bound_session_id, project_path)
+    if selected_plan is None or lookup is None:
         return ToolResult(ok=False, error=f"plan_id '{data.plan_id}' not found in foresight events")
-    from allbrain.domains.reasoning.foresight.models import FuturePlan
-
-    selected_plan = FuturePlan.model_validate(plan_payload)
-    try:
-        events = context.repository.list_visible_events(project_path=context.project_path, limit=5000)
-        historical = observed_success_rate(events)
-    except Exception:
-        historical = 0.7
     engine = ConfidenceEngine()
-    estimate = engine.estimate(selected_plan, _dummy_foresight_result(selected_plan, lookup["analysis_id"]), historical)
+    estimate = engine.estimate(
+        selected_plan,
+        _dummy_foresight_result(selected_plan, lookup["analysis_id"]),
+        _historical_success(context),
+    )
     audit_tool_call(
         context,
         tool_name="estimate_confidence",
@@ -264,11 +274,11 @@ def estimate_confidence_impl(context: BrainContext, **kwargs: Any) -> ToolResult
     return ToolResult(ok=True, data=estimate.model_dump(mode="json"))
 
 
+def _historical_success(context: BrainContext) -> float:
+    return observed_success_rate(context.repository.list_visible_events(project_path=context.project_path, limit=5000))
+
+
 def _dummy_foresight_result(selected_plan, analysis_id: str):
-    from uuid6 import uuid7
-
-    from allbrain.domains.reasoning.foresight.models import ForesightAnalysis
-
     return ForesightAnalysis(
         analysis_id=uuid7(),
         action="lookup",
@@ -305,10 +315,11 @@ def register_tools(mcp, context: BrainContext) -> None:
         FORESIGHT_EVALUATED, and FORESIGHT_RECOMMENDED events.
 
         Args:
-            action: The action to branch future plans from (starting point).
-            limit: Max events to consider (default 5000).
+            action: The action to branch future plans from. Plans are known for "deploy" only,
+                spelled exactly so; any other action returns no plans.
+            limit: Accepted for compatibility; stored events are not used.
             foresight_limit: Max number of plan branches to generate (default 5).
-            max_horizon: Max steps deep into the future per plan (default 5).
+            max_horizon: Max steps per plan; longer plans are left out (default 5).
 
         Returns:
             Foresight analysis with multiple plans, best/expected/safest plan
@@ -344,8 +355,8 @@ def register_tools(mcp, context: BrainContext) -> None:
         Args:
             actions: Ordered list of action descriptions forming the plan (e.g.,
                     ["analyze requirements", "design API", "implement", "test"]).
-            limit: Max events to consider (default 5000).
-            max_horizon: Max planning depth (default 5).
+            limit: Accepted for compatibility; stored events are not used.
+            max_horizon: Max number of actions; a longer plan is refused (default 5).
 
         Returns:
             Plan evaluation with per-step predictions, cumulative risk,
@@ -378,7 +389,7 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Args:
             plan_id: The plan ID from a previous foresight or decision pipeline run
-                    (found in FORESIGHT_EVALUATED event payloads).
+                    (in FORESIGHT_EVALUATED events); the newest run with this id is used.
 
         Returns:
             Decision explanation with selected plan, alternative plans compared,
@@ -398,9 +409,8 @@ def register_tools(mcp, context: BrainContext) -> None:
     ) -> dict[str, Any]:
         """Estimate the confidence level of a prior decision pipeline plan.
 
-        Returns calibration error, sample count, and drift metrics that indicate
-        how reliable the decision's recommendation is. Combines historical success
-        rates from past events with model-based uncertainty estimates.
+        Combines the success rate of past tasks (0.7 when there are none) with the
+        plan's own estimates.
 
         Call this after `run_decision_pipeline` or `evaluate_plan` to assess how
         much to trust the results. High confidence = low uncertainty, strong
@@ -410,12 +420,12 @@ def register_tools(mcp, context: BrainContext) -> None:
         FORESIGHT_EVALUATED event.
 
         Args:
-            plan_id: The plan ID from a previous foresight or decision pipeline run.
-            limit: Max events to consider for historical analysis (default 5000).
+            plan_id: The plan ID from a previous foresight or decision pipeline run;
+                the newest run with this id is used.
+            limit: Accepted for compatibility; the last 5000 events are used.
 
         Returns:
-            Confidence estimate with calibration error, support sample count,
-            drift indicators, and overall trust score.
+            Confidence estimate for the plan.
         """
         result = estimate_confidence_impl(
             context,

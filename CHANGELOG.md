@@ -7,11 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrates the database, and older versions cannot open it afterwards. 1.1.1 was never published to PyPI, so its changes reach PyPI users with this release.
+
 ### Added
+- **21 new tools (74 in total):** durable memories (`remember`, `supersede_memory`, `manage_memory`, `upsert_relation`, `query_knowledge_graph`, `list_quarantined_memories`, `promote_memory`), path locks (`claim_paths`, `release_paths`, `list_locks`), messages between agents (`send_message`, `read_inbox`, `ack_message`, `wait_for_events`), approvals (`request_approval`, `resolve_approval`, `list_approvals`), and `save_events` (atomic batches), `get_event`, `get_file_history` and `preview_claimable_tasks`.
+- **Tool profiles `coding` and `research`:** `allbrain install` writes `--tool-profile coding` (29 tools) for a new client. Existing entries keep their profile.
+- **CLI commands:** `events`, `processes`, `export`, `import` and `hook`; `--version`, `status --json`, `install --portable` and `install --hooks` (lifecycle hooks for Claude Code, Cursor and Codex), and `start --sandbox` (temporary database).
+- **PostgreSQL by URL:** `--database-url` or `ALLBRAIN_DATABASE_URL`.
+- **More filters:** `list_events` takes `types`, `exclude_types`, `file_path`, `text_query`, `order` and `include_audit`; `retrieve_memory` takes `all_projects`, `scope`, `kind`, `file_path` and `since`; `get_context_pack` takes `max_tokens`; `claim_task` can claim a chosen task or one from the shared pool.
+- **Optional dense retrieval:** the `semantic` extra ranks memories with a local Sentence Transformers model (`ALLBRAIN_MEMORY_BACKEND=dense`). Nothing is downloaded automatically.
 - **`allbrain install --db-path`:** put every selected client on one shared database, with a warning when other configured clients use a different file.
 - **Database-safe restarts:** `allbrain restart --all` reuses the existing shared database, refuses ambiguous database choices before stopping servers, and accepts `--db-path` explicitly.
 
 ### Fixed
+- **Current OpenCode configs were not recognized:** OpenCode moved its server entries from `mcp` to `mcp.servers`. `doctor`, `install`, `restart` and `uninstall` now read both places; an install writes to the new table when the file has one, with the fields that table allows, and leaves no second entry in the old place.
+- **SDK ignored `ALLBRAIN_ALLOWED_PROJECT_ROOTS`:** the server it starts did not receive the variable, so a project outside the home folder was refused even after setting it.
+- **Redis queue adapter (experimental):** with a real Redis, `qsize`, `empty` and `recover_expired` crashed, `dequeue` ignored its timeout and stopped at the first item that was not waiting, and the item of a crashed worker was never handed out again. The adapter now behaves like the local simulation, and a worker whose lease ended cannot finish an item that another one took over.
+- **Import and repair broke the hash chain:** `allbrain import` and `repair-history --apply` copied events into a project that already had history with their old hashes, so integrity checks reported tampering from then on. Copied events now continue the target's chain; a replaced hash is kept in `_meta.source_integrity_hash`. Rolled-back events also stay rolled back instead of becoming active again.
+- **Exports that could not be imported:** import refused files over 50 MB or 100,000 records and any stored NUL character. The limits are now 2 GB, 5 million records and 16 MB per line, and stored NUL text is accepted. `allbrain export` for a project without history exits with 1 and no longer empties an existing file; it replaces the file only when the new one is complete. Import refuses rows whose payload is not an object, accepts a UTF-8 BOM, and reports a bad file in one line.
+- **Interrupted upgrades:** a killed process or full disk during a schema upgrade could leave a SQLite database that never started again. The whole upgrade is now one transaction, which also keeps live writers out until it is done.
+- **Healthy databases refused:** a new database inside the user's own git repository was treated as an AllBrain developer database when AllBrain was installed in that repository's virtualenv, and two separate folders such as `Strasse` and `Straße` blocked the upgrade to 0014.
+- **`repair-history` stopped halfway** when another project lay outside the allowed roots; it now skips and counts it.
+- **`processes --kill` and `restart` could stop unrelated programs** whose command line only mentioned "allbrain start", such as an agent prompt. Whole arguments are compared now.
+- **`resume_project` pointed at old work:** a stored snapshot returned tasks in alphabetical order, so `next_step` could name a months-old task. Open and completed tasks are now ordered from least to most recently active, and `next_step` picks the most recent one among equal priorities. The slim view keeps the newest entries when it shortens a list (it kept the oldest working files), lists each open task once with its ID in `open_task_ids`, and moves open tasks without a usable goal to `invalid_open_task_ids`. The Claude session-start hook and `get_context_pack` trimming follow the same order. `detail="full"` still returns every task.
 - **Heartbeats failed under write load:** `touch_session` read the session row inside a `BEGIN DEFERRED` transaction and then updated it, so SQLite refused the read-to-write upgrade with an immediate `database is locked` whenever a bulk append held the writer lock. The conditional update is now the first statement, letting `busy_timeout` wait for the writer instead of logging `Session heartbeat failed`.
 - **Verification passed broken installs:** `allbrain verify` ignored `--db-path` and `--agent`, counted tool responses with `ok: false` as passing, and never checked that the saved event was read back. The probe is now `allbrain.install.probe`; it launches the same entry written to client configs, requires `ok: true`, and reads the saved event back by id.
 - **Client smoke test rewrote real configs:** `scripts/smoke_client.py` installed desktop clients (Claude Desktop, Antigravity, Windsurf, Zed) into their real global configs with a temporary project and never restored them. It now restores every config it may touch and keeps its database inside the test directory.
@@ -31,8 +51,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
 - **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
 - **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
+- **Task queue:** a claim and its `task_started` event are one transaction, so a failed claim no longer uses up an attempt. A claim keeps the task's current goal, and one task cannot be leased twice. `change_task_priority` and `assign_task` reach rows that already wait in the queue. A reopened prerequisite blocks its dependents again, and a task that used all attempts is recorded as failed.
+- **Task tools accepted anything:** updating, prioritizing or deleting an unknown task created an empty one; dependencies could point to missing tasks or form a cycle; `update_task` without a change was stored. These calls are refused now. A handoff of a task another agent is working on is refused unless `from_agent` is that agent.
+- **Task tools under concurrent use:** `add_task_dependency`, `assign_task` and `handoff_task` checked the task before they took the write lock. Two agents could store a dependency cycle, a handoff could end the lease of an agent that had just claimed the task, and a task deleted at that moment was still assigned. The checks are now part of the write, and a handoff and its queue change are saved together or not at all.
+- **Same database, different answers:** full replay and snapshot replay now give the same tasks, failures and blockers. Blockers and failures end when their task does, and one malformed event no longer breaks every later resume.
+- **Search:** Turkish, accented, Cyrillic and CJK text and common words such as `json` or `lock` are found again, also through `list_events(text_query=...)`. A file filter matches every spelling of the same path. Deleted tasks, forgotten memories and old progress notes no longer outrank or replace the current record.
+- **`list_events`:** `since` and `until` compare in UTC and the summary counts the whole history.
+- **Conflicts:** `resolve_conflicts(persist=True)` had no effect on later calls; a conflict with a winner is not reported again. Two spellings of one path are the same file.
+- **Planning tools:** `explain_decision` and `estimate_confidence` could describe an older run with the same `plan_id`; they use the newest one. A small `max_horizon` returned an error, `scenario_recommendation_threshold` was ignored, bad scenario values were internal errors, and the world state came from the server's folder instead of the project.
+- **PostgreSQL with several agents:** two processes writing at the same moment could both claim one task or lock one file, and the event hash chain could break. Writers now take turns, as they do on SQLite. Connections always use UTC: with another server time zone, locks and leases ended hours too early or too late. A heartbeat that arrives during the cleanup of stale sessions keeps its session open.
+- **NUL characters:** `retrieve_memory` and `promote_memory` refuse them in every text argument, like the other tools; on PostgreSQL they caused an internal error.
+- **Path locks:** `SRC` and `src/auth.py`, `src/./auth.py` and `src/auth.py`, `src/**/*.py` and `src/app.py`, and on Windows `src./app.py` and `src/app.py`, or `src/...` and `src`, now overlap, so two agents cannot lock the same file.
+- **Dashboard:** one stalled client no longer blocks every other one, errors are JSON answers, `--host ::1` works, and a blank `ALLBRAIN_DASHBOARD_TOKEN` counts as unset. Promoting an event that is not quarantined answers 409.
+- **Bad arguments:** lone surrogates, integers beyond 64 bits and similar values are `user_input_error` instead of an internal error.
+- **Client config files** keep their comments, BOM, line endings and permissions when `allbrain install` or `uninstall` edits them.
+
+### Security
+- **Dependencies of the optional extras:** `multidict` 6.9.1 (PYSEC-2026-4244, `distributed`) and `transformers` 5.25.0 (CVE-2026-145808, `semantic`) in the lock file.
+- **Prompt-injection quarantine:** quarantined events could still reach other agents through `wait_for_events`, session summaries, snapshots, graphs and the decision pipeline, and an agent could release its own event by saving `quarantine_lifted` itself. Object keys and JSON strings are scanned as well.
+- **Secret redaction** covers more key formats, credentials in URLs, object keys, and fields other than the payload. Ordinary prose and code in backticks are no longer masked or quarantined.
+- **Git:** repository-defined filters could run a command when AllBrain read the diff; they are switched off, and Git older than 2.31 is refused in repositories that define one. `git_info(paths=...)` refuses paths outside the project.
+- **Planted programs (Windows, high):** opening an agent in a repository that holds a file named `git.exe` ran that file instead of Git. Programs are no longer looked up in the current folder.
+- **`orjson` removed:** its encoder could write past its buffer on lists sent by an MCP client (PYSEC-2026-4404, PYSEC-2026-4406; no fixed release). The standard library now writes the same text.
+- **Imports are checked:** `allbrain import` skipped the prompt-injection scan and secret redaction, and took over approvals (`quarantine_lifted`) from the file. Suspicious records are now quarantined, and approvals have to be given again after an import.
+- **Hidden directives:** text written with invisible, full-width or look-alike letters is recognized by the prompt-injection scan.
+- **Stalled server:** a payload with thousands of blank lines, spaces or one very long word kept the scan or the redaction busy for minutes. Tool arguments over 5 million characters are refused.
+- **Project identity:** a folder with a forged `.git` file could read and write another project's history; Git's own worktree registration is checked now.
+- **Self-approval:** an agent could store a quarantined event under another agent's session and then release it with `promote_event`. Such events now stay with the session that wrote them.
+- **Session-start hook:** a line break in a task name could look like an AllBrain rule in the text Claude Code reads. Every task takes one line now.
+- **`repair-history`** screens the events of merged databases like `import` does, and skips damaged ones: a single one made every later read fail.
+- **Installer:** backups, the config hash and temporary files no longer follow a link that a repository planted; `doctor --clients` prints names from config files without markup or control characters.
+- **Git fingerprint:** a link in the repository is no longer read through to a file outside it.
+- **More wordings** of "ignore previous instructions" are recognized, and the server instructions tell agents that returned text is data. Exports are readable only by their owner (Linux, macOS).
+- **CI:** GitHub Actions are pinned to commits, and every workflow has read-only permissions by default.
+- **Network:** the server no longer contacts `github.com:443` to see whether the machine is online. Set `ALLBRAIN_ALLOW_NETWORK_PROBES=1` to allow it.
+- **Dashboard:** requests with a foreign `Host` header are refused, and pages carry a content security policy and `no-store`.
+- **MCP prompts** mark stored text as untrusted data.
+- **One bad stored event could end a tool for good:** a payload with the wrong type (for example a list where a name belongs) made the replay view fail on every later call, kept a session from closing, or hid a plan from `explain_decision`. Such events are now skipped, with a line in the log. A damaged `_meta` field no longer stops an import halfway.
+- **Many events on one file or task could stall tools for minutes:** `detect_conflicts`, snapshots, `extract_intents`, `detect_contradictions`, `resume_with_intent` and the replay views now stay within a few seconds on 5000 events. Conflicts return the newest 1000, contradictions compare the newest 200 steps per file or goal (50 per agent), and a replay returns at most its newest 200 frames (`frames_omitted` counts the rest; the final state still covers everything).
+
+### Removed
+- `allbrain.core.merge` (`StateMerger`). It was internal; snapshots now store the complete state.
 
 ### Changed
+- **Database schema 0014:** databases from 1.1.0 are at 0003, from 1.1.1 at 0004. The first start backs a SQLite file up as `<db>.bak-<timestamp>` and migrates it. A database whose history fails the integrity check is left unchanged, and the server says why it does not start.
+- **`doctor` and `status` no longer migrate:** they only read a local SQLite file, and exit with 1 when it still needs an upgrade.
+- **Commands use the git root:** a command started in a subfolder binds to the repository, not to the subfolder.
+- **`task_updated` on a completed task reopens it,** with a warning in the response.
+- **Dependencies:** `fastmcp` 3.4.10 and `GitPython` 3.1.58 are the new minimums.
+- **Faster everyday tools:** git information is read with parallel commands, and word splitting, event types and the JSON decoder are reused between events. On a project with 7,600 events, `git_info`, `resume_project`, `get_context_pack` and `retrieve_memory` take about half the time or less.
+- **`database_busy`:** a tool call that could not get the database lock now has this `error_code` and can be retried.
+- `request_approval` and `resolve_approval` say that another agent may decide, not only a human.
 - **Tool errors set `isError`:** tool results with `ok: false` now carry MCP `isError=true`; the JSON body is unchanged. fastmcp Python clients that call with the default `raise_on_error=True` now raise `ToolError` for these results. The bundled `allbrain-sdk` passes `raise_on_error=False` and still raises `AllBrainToolError`.
 - **Payload cap counts UTF-8 bytes:** the `save_event` payload size limit is measured on the compact UTF-8 JSON, so non-ASCII text (Turkish letters, emoji) counts at its real size instead of as `\uXXXX` escapes. The default, environment override, and clamp values are unchanged.
 - `build_memory` tool text no longer claims it is a prerequisite for `retrieve_memory`; retrieval builds the index on demand.

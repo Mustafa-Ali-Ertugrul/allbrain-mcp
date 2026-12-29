@@ -14,7 +14,7 @@ import anyio
 # Bounded scan for the JSON-RPC request id when stdlib's recursive parser
 # cannot handle adversarially deep input.  Only the line's head is inspected
 # so this never recurses no matter how deep the frame nests.
-_ID_RE = re.compile(r'"id"\s*:\s*(".*?"|\d+)')
+_ID_RE = re.compile(r'"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+)(?=\s*[,}])')
 
 # Chosen above the sanitize depth cap (32) and below the shallowest platform parser boundary.
 _MAX_REQUEST_NESTING_DEPTH = 64
@@ -179,10 +179,8 @@ def _recover_jsonrpc_request_id(line: str) -> Any:
             match = _ID_RE.search(head)
             if match:
                 value = match.group(1)
-                if value.startswith('"') and value.endswith('"'):
-                    return value[1:-1]
                 try:
-                    return int(value)
+                    return json.loads(value)
                 except ValueError:
                     return value
     return None

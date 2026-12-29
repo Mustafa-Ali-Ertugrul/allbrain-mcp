@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ from allbrain.models.entities import (
 )
 from allbrain.models.schemas import EventRead, UserInputError
 from allbrain.security.input_guard import validate_relative_project_path
+from allbrain.security.quarantine import filter_quarantined
 from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
@@ -33,6 +36,8 @@ from allbrain.storage.event_read import event_to_read
 from allbrain.storage.event_repository import EventRepository, _active_clause, _canonical_event_type
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
+
+_GLOB_CHARS = re.compile(r"[*?\[]")
 
 VALID_APPROVAL_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
 VALID_APPROVAL_STATUSES: frozenset[str] = frozenset({"pending", "approved", "rejected"})
@@ -62,13 +67,49 @@ def _strip_glob_suffix(path: str) -> str:
 
 
 def _paths_overlap(first: str, second: str) -> bool:
+    """Return True when two locked paths or patterns can name the same file.
+
+    Case and Unicode form are ignored: on Windows and macOS such paths are one
+    file, and elsewhere a needless conflict costs less than two agents editing
+    the same file. When a pattern leaves it open, the answer is True.
+    """
+    first, second = (unicodedata.normalize("NFC", path).casefold() for path in (first, second))
     a = _strip_glob_suffix(first)
     b = _strip_glob_suffix(second)
-    if a == b or a in {"*", ".", "/"} or b in {"*", ".", "/"}:
+    if a == b or a in {"*", "**", ".", "/"} or b in {"*", "**", ".", "/"}:
         return True
-    if a.startswith(f"{b}/") or b.startswith(f"{a}/"):
+    if fnmatch.fnmatchcase(first, second) or fnmatch.fnmatchcase(second, first):
         return True
-    return fnmatch.fnmatch(first, second) or fnmatch.fnmatch(second, first)
+    return _segments_overlap(a.split("/"), b.split("/"))
+
+
+def _segments_overlap(first: list[str], second: list[str]) -> bool:
+    """Compare two patterns folder by folder; a pattern that ends covers everything below it."""
+    if not first or not second:
+        return True
+    if second[0] == "**" and first[0] != "**":
+        first, second = second, first
+    if first[0] == "**":
+        rest = first[1:]
+        if not rest or _segments_overlap(rest, second):
+            return True
+        if len(second) == 1 and "." in second[0][1:]:
+            return False  # "src/**/*.py" does not cover the file "src/notes.txt"
+        return _segments_overlap(first, second[1:])
+    return _segment_overlap(first[0], second[0]) and _segments_overlap(first[1:], second[1:])
+
+
+def _segment_overlap(first: str, second: str) -> bool:
+    if fnmatch.fnmatchcase(first, second) or fnmatch.fnmatchcase(second, first):
+        return True
+    if not (_GLOB_CHARS.search(first) and _GLOB_CHARS.search(second)):
+        return False
+    # Two patterns: only their fixed beginnings and endings can rule a common name out.
+    heads = [_GLOB_CHARS.split(part)[0] for part in (first, second)]
+    tails = [re.split(r"[*?\]]", part)[-1] for part in (first, second)]
+    heads.sort(key=len)
+    tails.sort(key=len)
+    return heads[1].startswith(heads[0]) and tails[1].endswith(tails[0])
 
 
 def _lock_to_dict(lock: PathLockRecord) -> dict[str, Any]:
@@ -473,7 +514,7 @@ class CollabRepository:
         clean_from = from_agent.strip()
         clean_to = to_agent.strip()
         clean_body = sanitize_text(body).strip()
-        clean_channel = channel.strip()
+        clean_channel = sanitize_text(channel).strip()
         if not clean_from or not clean_to or not clean_body or not clean_channel:
             raise UserInputError("from_agent, to_agent, body, and channel must be non-empty")
         clean_subject = sanitize_text(subject).strip() if subject is not None else None
@@ -486,8 +527,8 @@ class CollabRepository:
                 from_agent=clean_from,
                 to_agent=clean_to,
                 channel=clean_channel,
-                thread_id=thread_id,
-                task_id=task_id,
+                thread_id=sanitize_text(thread_id) if thread_id is not None else None,
+                task_id=sanitize_text(task_id) if task_id is not None else None,
                 subject=clean_subject,
                 body=clean_body,
                 requires_ack=bool(requires_ack),
@@ -567,6 +608,9 @@ class CollabRepository:
         mark_read: bool = False,
     ) -> list[dict[str, Any]]:
         clean_agent = _clean_message_agent_id(agent_id)
+        # Compared in the spelling send_message stores.
+        channel = sanitize_text(channel).strip() if channel is not None else None
+        thread_id = sanitize_text(thread_id) if thread_id is not None else None
         if limit < 1:
             raise UserInputError("limit must be positive")
         project = self.projects.get_project_by_path(project_path)
@@ -638,13 +682,13 @@ class CollabRepository:
                     )
                 if receipt.read_at is None:
                     receipt.read_at = now
-                receipt.acked_at = now
+                receipt.acked_at = receipt.acked_at or now
                 db.add(receipt)
                 db.flush()
                 return _message_to_dict(msg, receipt)
             if msg.read_at is None:
                 msg.read_at = now
-            msg.acked_at = now
+            msg.acked_at = msg.acked_at or now
             db.add(msg)
             db.flush()
             return _message_to_dict(msg)
@@ -734,9 +778,8 @@ class CollabRepository:
                 return None
             if record.status != "pending":
                 raise UserInputError(f"approval {approval_id} is already {record.status}")
-            if record.requested_by == clean_decider or (
-                record.requested_by.startswith("dashboard") and clean_decider.startswith("dashboard")
-            ):
+            requester, decider = record.requested_by.casefold(), clean_decider.casefold()
+            if requester == decider or (requester.startswith("dashboard") and decider.startswith("dashboard")):
                 raise UserInputError(f"agent '{clean_decider}' cannot resolve their own approval request")
             record.status = decision
             record.decided_by = clean_decider
@@ -775,8 +818,7 @@ class CollabRepository:
             )
             if types:
                 canonical_types = sorted({_canonical_event_type(item) for item in types if item})
-                if canonical_types:
-                    statement = statement.where(col(Event.type).in_(canonical_types))
+                statement = statement.where(col(Event.type).in_(canonical_types))
             statement = statement.order_by(col(Event.stream_position), col(Event.id)).limit(limit)
             rows = db.exec(statement).all()
             return [event_to_read(row) for row in rows]
@@ -800,6 +842,9 @@ class CollabRepository:
         while True:
             batch = self._fetch_events_ascending(project_path, cursor_pos, types=types, limit=batch_size)
             visible = [evt for evt in batch if task_id is None or _event_matches_task(evt, task_id)]
+            if any(evt.quarantined for evt in visible):
+                promoted_ids = self._event_repo().get_promoted_event_ids(project_path=project_path)
+                visible = filter_quarantined(visible, promoted_ids)
             if visible:
                 positions = [evt.stream_position for evt in visible if evt.stream_position is not None]
                 last_pos = max(positions) if positions else cursor_pos
@@ -811,6 +856,8 @@ class CollabRepository:
             if batch:
                 positions = [evt.stream_position for evt in batch if evt.stream_position is not None]
                 cursor_pos = max(positions) if positions else cursor_pos
+            if len(batch) == batch_size:
+                continue  # More events are stored already; look at them before the time counts.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {

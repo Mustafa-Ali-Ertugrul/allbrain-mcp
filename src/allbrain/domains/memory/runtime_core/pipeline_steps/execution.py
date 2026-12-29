@@ -40,7 +40,7 @@ class ExecutionFeedbackStep:
 
     @staticmethod
     def _schedule(state: PipelineRunState) -> dict[str, Any]:
-        events = state.context.repository.list_events(
+        events = state.context.repository.list_visible_events(
             project_path=state.bus.project_path,
             limit=state.options.limit,
         )

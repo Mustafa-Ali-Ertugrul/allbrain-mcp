@@ -24,6 +24,8 @@ def _tool_event(success: bool, duration_ms: float, retry_count: float, agent_id:
             "duration_ms": duration_ms,
             "retry_count": retry_count,
             "agent_id": agent_id,
+            "task_id": "t-1",
+            "tool_name": "tool",
         },
         task_hint="",
         importance=0,

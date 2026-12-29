@@ -36,6 +36,7 @@ from allbrain.server.lifecycle_session import (
     reconcile_stale_sessions,  # noqa: F401
     record_git_changes,  # noqa: F401
 )
+from allbrain.server.queueing import QueueCoordinator
 from allbrain.storage.database import open_write_session
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,7 @@ async def _cleanup_loop(context: BrainContext) -> None:
             # sleep). Every live session's heartbeat is old at this instant,
             # so reconciling now would mark live sessions stale. Skip one
             # round; heartbeats catch up before the next run.
+            # Worker heartbeats are just as old, so leases and locks wait as well.
             logger.info("Host suspend detected; skipping stale-session reconciliation this round")
         else:
             try:
@@ -152,7 +154,11 @@ async def _cleanup_loop(context: BrainContext) -> None:
             logger.exception("Empty session cleanup failed")
         try:
             engine = getattr(context.repository, "engine", None)
-            if engine is not None:
+            if engine is not None and not overslept:
+                # This project first: that way the event log learns about it as well.
+                await anyio.to_thread.run_sync(
+                    partial(QueueCoordinator(context).recover_expired, grace_seconds=LEASE_EXPIRY_GRACE_SECONDS)
+                )
                 reaped = await anyio.to_thread.run_sync(_sweep_expired_state, engine)
                 if any(reaped.values()):
                     logger.info("Reaped stale state: %s", reaped)

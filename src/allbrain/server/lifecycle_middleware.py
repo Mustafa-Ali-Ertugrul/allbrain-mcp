@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from time import perf_counter
@@ -17,7 +18,7 @@ from allbrain.models.schemas import ToolResult
 from allbrain.security import rate_limit as _rate_limit
 from allbrain.security import sanitize_payload
 from allbrain.security.input_guard import sanitize_input_value
-from allbrain.security.quarantine import mark_quarantined, scan_prompt_injection
+from allbrain.security.quarantine import is_quarantined, mark_quarantined, scan_prompt_injection
 from allbrain.security.rate_limit import RateLimitError, check_tool_rate
 from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
 from allbrain.server.call_context import tool_call_id
@@ -25,6 +26,8 @@ from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_session import ensure_session_started, record_git_changes
 
 logger = logging.getLogger(__name__)
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 _ORIG_CHECK_TOOL_RATE = check_tool_rate
 _SELF_RATE_LIMITED_TOOLS = frozenset(
@@ -141,14 +144,49 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
 
 
 def _rate_limit_response(context: MiddlewareContext[Any], exc: BaseException) -> Any:
-    payload = ToolResult(
-        ok=False,
-        error=sanitize_text(str(exc)),
-        error_code="rate_limited",
-    ).model_dump(mode="json")
+    return _error_response(context, sanitize_text(str(exc)), "rate_limited")
+
+
+def _error_response(context: MiddlewareContext[Any], error: str, error_code: str) -> Any:
+    payload = ToolResult(ok=False, error=error, error_code=error_code).model_dump(mode="json")
     if isinstance(context.fastmcp_context, FastMCPContext):
         return FastMCPToolResult(structured_content=payload, is_error=True)
     return payload
+
+
+def _unusable_argument(value: Any) -> str | None:
+    """Say why the database cannot hold an argument, or return None when it can."""
+    size = 0
+    if isinstance(value, int) and not -(2**63) <= value < 2**63:
+        return "number is too large"
+    pending = [value]  # a stack, not recursion: clients choose how deep the value is
+    while pending:
+        item = pending.pop()
+        size += len(item) if isinstance(item, str) else 1
+        if size > _MAX_ARGUMENT_CHARS:
+            return "value is too long"
+        if isinstance(item, str):
+            if _LONE_SURROGATE_RE.search(item):  # half of a surrogate pair cannot be written as UTF-8
+                return "text is not valid Unicode"
+        elif isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return None
+
+
+# Far above any real call: one payload may hold 1 MiB at most. Every scan below reads the whole text.
+_MAX_ARGUMENT_CHARS = 5_000_000
+
+
+def _refuse_unusable_arguments(context: MiddlewareContext[Any], tool_args: dict[str, Any]) -> Any | None:
+    for name, value in tool_args.items():
+        why = _unusable_argument(value)
+        if why is not None:
+            field = name if name.isidentifier() and name.isascii() else "argument"
+            return _error_response(context, f"{field}: {why}", "user_input_error")
+    return None
 
 
 def _enforce_rate_limit(context: MiddlewareContext[Any], tool_name: str) -> Any | None:
@@ -208,6 +246,9 @@ class AllBrainMiddleware(Middleware):
         limited = _enforce_rate_limit(context, tool_name)
         if limited is not None:
             return limited
+        refused = _refuse_unusable_arguments(context, tool_args)
+        if refused is not None:
+            return refused
         session = ensure_session_started(self.brain)
         call_id = str(uuid7())
         started = perf_counter()
@@ -250,6 +291,10 @@ class AllBrainMiddleware(Middleware):
             if label_token is not None:
                 _trace_labels.reset(label_token)
         ok, error = _result_outcome(result)
+        if not ok and _error_code(result) == "database_busy":
+            # The audit rows need the same lock; each would block the caller for another timeout.
+            _flag_mcp_error(result)
+            return result
         _maybe_record_outcome(
             self.brain,
             session,
@@ -399,6 +444,8 @@ def _record_outcome(
     # the old started row) live here so nothing from the removed start row is lost.
     if tool_args is not None:
         payload["tool_args"] = _sanitize_tool_args(tool_name, tool_args)
+        if is_quarantined(payload["tool_args"]):
+            payload = mark_quarantined(payload)
     if trace_labels:
         payload["trace_labels"] = dict(trace_labels)
     if error_type:
@@ -493,6 +540,11 @@ def _result_outcome(result: Any) -> tuple[bool, str | None]:
     if isinstance(structured, dict) and "ok" in structured:
         return bool(structured.get("ok")), _as_text(structured.get("error"))
     return True, None
+
+
+def _error_code(result: Any) -> Any:
+    data = result if isinstance(result, dict) else getattr(result, "structured_content", None)
+    return data.get("error_code") if isinstance(data, dict) else None
 
 
 def _as_text(value: Any) -> str | None:

@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,22 @@ def load_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def server_tables(config: dict[str, Any], container: str) -> list[dict[str, Any]]:
+    """Tables of *config* that can hold server entries, preferred one first.
+
+    OpenCode moved its entries from ``mcp`` to ``mcp.servers`` and still accepts the old place.
+    """
+    servers = config.get(container)
+    if not isinstance(servers, dict):
+        return []
+    nested = servers.get("servers") if container == "mcp" else None
+    if not isinstance(nested, dict):
+        return [servers]
+    # An old-style entry that is itself named "servers" has these fields; in the new table they would be entries.
+    old_entry = any(not isinstance(nested.get(key, {}), dict) for key in ("type", "command", "url", "enabled"))
+    return [servers] if old_entry else [nested, servers]
+
+
 def config_sha256(value: dict[str, Any] | str | bytes) -> str:
     """Return hex sha256 of canonical JSON or raw bytes for integrity tracking."""
     if isinstance(value, bytes):
@@ -112,6 +129,17 @@ def config_sha256(value: dict[str, Any] | str | bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _drop_link(path: Path) -> Path:
+    """Remove a link where a side file goes: a repository could ship one that points at a private file.
+
+    Hard links count too: writing through one changes the other name's content. So do Windows
+    junctions: a copy to one lands in the folder it points at.
+    """
+    if path.is_symlink() or path.is_junction() or (path.is_file() and path.stat().st_nlink > 1):
+        path.unlink()
+    return path
+
+
 def backup_config_file(path: Path, dry_run: bool) -> Path | None:
     """Copy *path* to ``path.bak`` when it exists. Returns backup path or None."""
     if not path.exists():
@@ -119,7 +147,7 @@ def backup_config_file(path: Path, dry_run: bool) -> Path | None:
     backup = path.with_name(path.name + MCP_JSON_BACKUP_SUFFIX)
     print(f"  {'Would backup' if dry_run else 'Backed up'} {path} -> {backup}")
     if not dry_run:
-        shutil.copy2(path, backup)
+        shutil.copy2(path, _drop_link(backup))
     return backup
 
 
@@ -147,8 +175,32 @@ def write_mcp_json_hash(project: Path, config: dict[str, Any], dry_run: bool) ->
     print(f"  {'Would write' if dry_run else 'Wrote'} integrity hash {hash_path}")
     if not dry_run:
         hash_path.parent.mkdir(parents=True, exist_ok=True)
-        hash_path.write_text(digest + "\n", encoding="utf-8")
+        _drop_link(hash_path).write_text(digest + "\n", encoding="utf-8")
     return hash_path
+
+
+def write_config_text(path: Path, text: str) -> None:
+    """Replace a client config in one step, keeping its BOM, line endings and permissions.
+
+    A crash half way through leaves the old file. Only when Windows refuses to replace a file
+    that a client holds open is it written in place; callers keep a ``.bak`` for that case.
+    """
+    target = Path(os.path.realpath(path))  # a symlinked config stays a symlink
+    old = target.read_bytes() if target.exists() else b""
+    if b"\r\n" in old:
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    data = (b"\xef\xbb\xbf" if old.startswith(b"\xef\xbb\xbf") else b"") + text.encode("utf-8")
+    temporary = target.with_name(f"{target.name}.allbrain-{os.getpid()}.tmp")
+    try:
+        _drop_link(temporary).write_bytes(data)
+        if target.exists():
+            shutil.copymode(target, temporary)
+        try:
+            os.replace(temporary, target)
+        except PermissionError:  # Windows: a client holds the file open and forbids renaming over it
+            target.write_bytes(data)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_json(path: Path, value: dict[str, Any], dry_run: bool) -> None:
@@ -156,7 +208,7 @@ def write_json(path: Path, value: dict[str, Any], dry_run: bool) -> None:
     if dry_run:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_config_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
 def merge_server(
@@ -186,8 +238,14 @@ def merge_server(
     if existed:
         backup_config_file(path, dry_run)
 
-    # Preserve other server keys; only upsert allbrain.
-    servers["allbrain"] = server
+    # Preserve other server keys; only upsert allbrain, and leave no second entry in the old place.
+    preferred, *others = server_tables(config, container)
+    if others:  # OpenCode's new table has no "enabled", and its timeout is one value per phase
+        server = {key: value for key, value in server.items() if key != "enabled"}
+        server["timeout"] = dict.fromkeys(("startup", "catalog", "execution"), server["timeout"])
+    preferred["allbrain"] = server
+    for table in others:
+        table.pop("allbrain", None)
     write_json(path, config, dry_run)
 
     # Track integrity for Claude Code project-root .mcp.json only.
@@ -288,10 +346,12 @@ def db_for(agent: str, isolate: bool, *, create: bool = True) -> Path:
     return root / (f"{agent}.db" if isolate else "allbrain.db")
 
 
-def _filter_codex_toml(old: str) -> str:
+def _drop_codex_allbrain_tables(text: str) -> str:
+    """Remove the ``[mcp_servers.allbrain*]`` tables; comments above the next table belong to that table."""
     retained: list[str] = []
+    notes: list[str] = []
     removing = False
-    for line in old.splitlines(keepends=True):
+    for line in text.splitlines(keepends=True):
         header = re.fullmatch(r"\s*(\[.*\])\s*(?:#.*)?", line.rstrip("\r\n"))
         if header:
             try:
@@ -302,8 +362,15 @@ def _filter_codex_toml(old: str) -> str:
                 servers = table.get("mcp_servers")
                 removing = isinstance(servers, dict) and "allbrain" in servers
         if not removing:
+            retained.extend(notes)
+            notes = []
             retained.append(line)
-    return "".join(retained).rstrip()
+        elif line.strip().startswith("#") or (notes and not line.strip()):
+            notes.append(line)
+        elif line.strip():
+            notes = []
+    retained.extend(notes)
+    return "".join(retained)
 
 
 def _validate_codex_update(original_data: dict[str, Any], updated_data: dict[str, Any], path: Path) -> None:
@@ -360,7 +427,7 @@ def install_codex(
         f"PYTHONUTF8 = {json.dumps(env['PYTHONUTF8'])}\n"
         f"PYTHONIOENCODING = {json.dumps(env['PYTHONIOENCODING'])}\n"
     )
-    updated = _filter_codex_toml(old)
+    updated = _drop_codex_allbrain_tables(old).rstrip()
     updated = f"{updated}\n\n{block}" if updated else block
     try:
         updated_data = tomllib.loads(updated)
@@ -377,7 +444,7 @@ def install_codex(
     print(f"  {'Would update' if dry_run else 'Updated'} {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(updated, encoding="utf-8")
+        write_config_text(path, updated)
 
 
 def client_agent(name: str) -> str:
@@ -451,12 +518,12 @@ def _read_json_location_profile(path: Path, container: str) -> tuple[bool, str |
     config = load_json(path)
     if container not in config:
         return False, None
-    servers = config[container]
-    if not isinstance(servers, dict):
+    if not isinstance(config[container], dict):
         raise SystemExit(f"Expected '{container}' to be an object in {path}")
-    if "allbrain" not in servers:
+    table = next((table for table in server_tables(config, container) if "allbrain" in table), None)
+    if table is None:
         return False, None
-    entry = servers["allbrain"]
+    entry = table["allbrain"]
     if not isinstance(entry, dict):
         raise SystemExit(f"Expected '{container}.allbrain' to be an object in {path}")
     raw_args = entry.get("args")
@@ -584,7 +651,12 @@ def _hook_command(event_name: str, db_path: Path | None) -> str:
     cmd = f"allbrain hook {event_name}"
     if db_path is not None:
         raw = str(db_path)
-        quoted = f'"{raw}"' if " " in raw else raw
+        if os.name == "nt":
+            raw = raw.replace("\\", "/")  # Git Bash, which runs Claude hooks, eats backslashes
+            if re.search(r'["`$%\x00-\x1f]', raw):  # a shell would act on these inside the quotes below
+                raise SystemExit('The database path of a hook must not contain ", `, $ or %.')
+        plain = re.fullmatch(r"[\w.:/~-]+", raw) if os.name == "nt" else shlex.quote(raw) == raw
+        quoted = raw if plain else f'"{raw}"' if os.name == "nt" else shlex.quote(raw)
         cmd = f"{cmd} --db-path {quoted}"
     return cmd
 
@@ -886,24 +958,7 @@ def _strip_codex_allbrain(text: str) -> str:
         tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise SystemExit(f"Cannot safely update invalid TOML: {exc}") from exc
-    retained: list[str] = []
-    removing = False
-    for line in text.splitlines(keepends=True):
-        header = re.fullmatch(r"\s*(\[.*\])\s*(?:#.*)?", line.rstrip("\r\n"))
-        if header:
-            try:
-                table = tomllib.loads(header.group(1))
-            except tomllib.TOMLDecodeError:
-                table = None
-            removing = False
-            if isinstance(table, dict):
-                servers = table.get("mcp_servers")
-                if isinstance(servers, dict) and "allbrain" in servers:
-                    removing = True
-        if not removing:
-            retained.append(line)
-    cleaned = "".join(retained).rstrip()
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = _drop_codex_allbrain_tables(text).rstrip()
     if cleaned and not cleaned.endswith("\n"):
         cleaned += "\n"
     if cleaned.strip():
@@ -928,7 +983,7 @@ def uninstall_codex(project: Path, dry_run: bool, *, force: bool = True) -> bool
     print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(cleaned, encoding="utf-8")
+        write_config_text(path, cleaned)
     return True
 
 
@@ -937,14 +992,17 @@ def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = Tr
         print(f"  Skipped: config not found ({path})")
         return False
     config = load_json(path)
-    servers = config.get(container)
-    if not isinstance(servers, dict) or "allbrain" not in servers:
+    tables = server_tables(config, container)
+    if not any("allbrain" in table for table in tables):
         print(f"  Skipped: no allbrain entry ({path})")
         return False
     backup_config_file(path, dry_run)
-    del servers["allbrain"]
-    if not servers:
-        config.pop(container, None)
+    for table in tables:
+        table.pop("allbrain", None)
+    if len(tables) > 1 and not tables[0]:
+        del config[container]["servers"]
+    if not config[container]:
+        del config[container]
     write_json(path, config, dry_run)
     if path.name == ".mcp.json":
         write_mcp_json_hash(path.parent, config, dry_run)

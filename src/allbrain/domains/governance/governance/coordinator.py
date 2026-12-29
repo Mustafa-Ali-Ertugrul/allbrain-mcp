@@ -66,7 +66,7 @@ class AutonomousGovernanceCoordinator:
             **autonomy_action,  # base from assess(): may include risk_level, autonomy_impact, etc.
             "decision_id": decision["decision_id"],
             "decision": decision["decision"],
-            "autonomy_level_allowed": autonomy_action.get("autonomy_level_allowed") or "autonomous",
+            "autonomy_level_allowed": autonomy_action["autonomy_level_allowed"],
             "constraints_applied": policy["constraints"],
             "reasoning": decision["reasoning"],
             "rollback_conditions": decision["rollback_conditions"],

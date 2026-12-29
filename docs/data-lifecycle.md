@@ -17,31 +17,31 @@ The location can be overridden with `--db-path` or the `ALLBRAIN_DATABASE_URL` e
 
 | Category | Examples | Table(s) |
 |---|---|---|
-| Events | `save_event`, `list_events` payloads | `events` |
-| Sessions | agent name, project path, start/end time | `sessions` |
-| Project state | `resume_project`, `observe_world` snapshots | `projections`, `memory_embeddings` |
-| Audit trail | tool call logs, rate-limit violations | `audit_log` |
-| Decisions | `run_decision_pipeline` inputs and outputs | `decisions` |
+| Events | `save_event` payloads, tool call records, decisions of `run_decision_pipeline` | `event` |
+| Sessions | agent name, project, start/end time | `session` |
+| Durable memories | `remember` records and their search index | `memoryrecord`, `memory_fts*` |
+| Snapshots | saved project state that makes `resume_project` fast | `snapshotrecord` |
+| Coordination | task queue, leases, path locks, messages, approvals | `queueitemrecord`, `workerleaserecord`, `pathlockrecord`, `agentmessagerecord`, `approvalcheckpointrecord` |
 
 ## Retention
 
-AllBrain does not delete data automatically. Events, sessions, and decisions accumulate indefinitely. The database grows with usage.
+AllBrain does not delete data automatically. Events, sessions and memories accumulate indefinitely. The database grows with usage.
 
 ### When data is written
 
 | Action | Data written |
 |---|---|
-| `save_event` | One row in `events` |
-| `start` (server) | One row in `sessions` |
-| Tool call | One or more rows in `audit_log` |
-| `run_decision_pipeline` | Decision record + scenarios + evaluations |
+| `save_event` | One row in `event` |
+| `start` (server) | One row in `session` |
+| Tool call | One or more rows in `event` |
+| `run_decision_pipeline` | Rows in `event` for the decision, its scenarios and evaluations |
 
 ### Backup files
 
-`repair-history --apply` creates a backup copy before applying changes:
+`allbrain backup` writes a copy of the database. A schema upgrade, `repair-history --apply` and `import` write one before they change an existing database:
 
 ```text
-~/.allbrain/allbrain.db.bak.<timestamp>
+~/.allbrain/allbrain.db.bak-<timestamp>
 ```
 
 These backups are not cleaned up automatically.
@@ -52,16 +52,16 @@ These backups are not cleaned up automatically.
 
 Stop all running AllBrain servers before cleaning.
 
-**Delete the entire database:**
+**Delete the entire database** (with its `-wal` and `-shm` files, which belong to it):
 
 ```bash
-rm -f ~/.allbrain/allbrain.db
+rm -f ~/.allbrain/allbrain.db ~/.allbrain/allbrain.db-wal ~/.allbrain/allbrain.db-shm
 ```
 
 On Windows:
 
 ```powershell
-Remove-Item -Force "$env:USERPROFILE\.allbrain\allbrain.db"
+Remove-Item -Force "$env:USERPROFILE\.allbrain\allbrain.db", "$env:USERPROFILE\.allbrain\allbrain.db-*"
 ```
 
 **Delete the entire data directory:**
@@ -78,24 +78,13 @@ rm -f ~/.allbrain/*.bak*
 
 ### Selective cleanup
 
-There is no built-in command to delete individual events or sessions. To selectively remove data, use any SQLite client:
+There is no command to delete individual events or sessions. Do not delete rows from `event` with an SQLite client: every event holds the hash of the one before it, so the database then counts as damaged (`broken_chain` in `allbrain doctor`), and an upgrade may refuse it.
 
-```bash
-sqlite3 ~/.allbrain/allbrain.db
-```
+To continue with one project only, copy it into a new database and keep the old file as an archive:
 
-```sql
--- Delete events older than 90 days
-DELETE FROM events WHERE created_at < datetime('now', '-90 days');
-
--- Delete sessions that ended more than 30 days ago
-DELETE FROM sessions WHERE ended_at < datetime('now', '-30 days');
-
--- Delete audit logs older than 7 days
-DELETE FROM audit_log WHERE created_at < datetime('now', '-7 days');
-
--- Vacuum to reclaim space
-VACUUM;
+```shell
+allbrain export --output project.jsonl --project . --db-path ~/.allbrain/allbrain.db
+allbrain import project.jsonl --project . --db-path new.db
 ```
 
 ## Data sharing
@@ -136,17 +125,15 @@ allbrain import export.jsonl --project ../other-project --db-path ../other-proje
 
 ## Recovery
 
-If the database becomes corrupted, restore from a backup:
+If the database is damaged, `allbrain doctor` says what is wrong, and [upgrade.md](upgrade.md) lists what to do for each state. To restore a backup:
 
-```bash
-cp ~/.allbrain/allbrain.db.bak.<timestamp> ~/.allbrain/allbrain.db
-```
+1. Close every client.
+2. Move `allbrain.db`, `allbrain.db-wal` and `allbrain.db-shm` to another folder. A `-wal` file left beside the restored database can damage it.
+3. Copy the backup to the old name:
 
-Or reinitialize by deleting the database and running `start`:
+   ```bash
+   cp ~/.allbrain/allbrain.db.bak-<timestamp> ~/.allbrain/allbrain.db
+   ```
 
-```bash
-rm -f ~/.allbrain/allbrain.db
-uv run allbrain start --project . --agent recovery
-```
-
-The database is recreated on the first `start` call.
+To start with an empty database instead, do steps 1 and 2 and start a client.
+The database is created again on the first `start` call.

@@ -6,7 +6,7 @@ import logging
 from typing import Any
 
 # is_compatible, OrchestratedResumeEngine imported locally to avoid circular import
-from allbrain.domains.memory.runtime_core import SystemDecisionPipeline
+from allbrain.domains.memory.runtime_core import PipelineServices, SystemDecisionPipeline
 from allbrain.domains.memory.runtime_core.constants import (
     DEFAULT_COUNTERFACTUAL_LIMIT,
     DEFAULT_FORESIGHT_LIMIT,
@@ -116,6 +116,7 @@ def orchestrate_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult
         project_id=project.id,
         batch_size=data.limit,
         use_snapshot=data.use_snapshot,
+        include_quarantined=False,
     )
     from allbrain.domains.memory.resume.orchestrated import OrchestratedResumeEngine
     from allbrain.server.tools.snapshots import resume_project_impl
@@ -157,7 +158,8 @@ def run_decision_pipeline_impl(context: BrainContext, **kwargs: Any) -> ToolResu
     data = RunDecisionPipelineInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
 
-    result = SystemDecisionPipeline().run(
+    pipeline = SystemDecisionPipeline(services=PipelineServices.defaults(project_path=context.project_path))
+    result = pipeline.run(
         context,
         data.objective,
         execute_mode=data.execute_mode,
@@ -268,7 +270,8 @@ def _register_run_decision_pipeline_tool(mcp, context: BrainContext) -> None:
             regret_threshold: Regret threshold 0-1 for counterfactual filtering (default 0.2).
             enable_scenarios: Run scenario generation (default False).
             scenarios_limit: Max scenarios to generate (default 4).
-            scenario_recommendation_threshold: Min score 0-1 for scenario inclusion (default 0.5).
+            scenario_recommendation_threshold: Success probability 0-1 the best scenario needs
+                to be recommended (default 0.5).
             enable_foresight: Run foresight planning (default False).
             foresight_limit: Max action chains per branch (default 5).
             max_horizon: Max planning depth (default 5).

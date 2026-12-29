@@ -1,3 +1,4 @@
+import random
 from datetime import UTC, datetime, timezone
 
 from allbrain.core import StateEngine
@@ -175,3 +176,36 @@ def test_reducer_7_2_snapshots_are_rebuilt() -> None:
     stale["compression_version"] = COMPRESSION_VERSION
 
     assert not is_compatible(stale)
+
+
+def test_finished_or_restarted_task_is_no_longer_blocked() -> None:
+    blocked = [
+        make_event("1", "task_started", {"task_id": "t1", "goal": "Wait"}),
+        make_event("2", "task_blocked", {"task_id": "t1", "reason": "API down"}),
+        make_event("3", "task_started", {"task_id": "t2", "goal": "Other"}),
+        make_event("4", "task_blocked", {"task_id": "t2", "reason": "review"}),
+    ]
+    for end_type in ("task_completed", "task_deleted", "task_started"):
+        events = [*blocked, make_event("5", end_type, {"task_id": "t1"})]
+        state = StateEngine().build_state({"events": events, "git": {}})
+        assert state["blocked"] == [{"task_id": "t2", "reason": "review"}], end_type
+
+
+def test_state_from_any_snapshot_equals_a_full_replay() -> None:
+    chooser = random.Random(7)
+    kinds = ("task_started", "task_completed", "task_failed", "task_blocked", "file_modified", "tool_call", "goal_set")
+    for _ in range(60):
+        events = []
+        for index in range(25):
+            task = f"t{chooser.randrange(4)}"
+            # Half of the tasks are known by label only, as older clients saved them.
+            payload = {"task_id": task} if task in ("t0", "t1") else {"task": f"Label {task}"}
+            events.append(
+                make_event(
+                    f"{index:03}", chooser.choice(kinds), payload | {"error": str(index)}, file_path=f"{task}.py"
+                )
+            )
+        full = StateEngine().build_state({"events": events, "git": {}})
+        cut = chooser.randrange(1, 25)
+        snapshot = StateEngine().build_state({"events": events[:cut], "git": {}})
+        assert StateEngine().apply_events(snapshot, events[cut:]) == full

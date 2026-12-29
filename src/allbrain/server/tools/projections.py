@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.orchestrator.task_state import task_last_activity, task_priority
+
 _SLIM_LIST_CAP = 20
 _SLIM_FILES_CAP = 30
 _SLIM_TASKS_CAP = 25
@@ -17,10 +19,11 @@ _RECOVERY_TASK_STATUSES = frozenset({"blocked", "failed"})
 _STALE_QUEUE_TASK_STATUSES = frozenset({"completed", "deleted"})
 
 
-def _cap_list(value: Any, limit: int) -> list[Any]:
+def _newest(value: Any, limit: int) -> list[Any]:
+    """Keep the last ``limit`` entries; resume lists are ordered oldest to newest."""
     if not isinstance(value, list):
         return []
-    return value[:limit]
+    return value[-limit:]
 
 
 def _canonical_id_list(value: Any) -> list[str]:
@@ -59,6 +62,11 @@ def canonical_task_labels(task_view: dict[str, Any], task_ids: list[str]) -> lis
         goal = task.get("goal") if isinstance(task, dict) else None
         labels.append(goal if isinstance(goal, str) and goal.strip() else task_id)
     return labels
+
+
+def _without_next(label: Any) -> Any:
+    """Drop the ``| next:`` part of a finished task's goal; that step is history."""
+    return label.partition("| next:")[0].strip() or label if isinstance(label, str) else label
 
 
 def _next_from_goal(goal: str) -> str | None:
@@ -179,12 +187,12 @@ def valid_open_task_ids(task_view: dict[str, Any]) -> set[str]:
 
 
 def select_next_open_task(task_view: dict[str, Any]) -> dict[str, Any] | None:
-    """Pick the highest-priority valid open task deterministically."""
-    candidates = valid_open_tasks(task_view)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda task: (-int(task.get("priority") or 0), str(task.get("task_id") or "")))
-    return candidates[0]
+    """Pick the highest-priority valid open task; the most recently active one wins a tie."""
+    return max(
+        valid_open_tasks(task_view),
+        key=lambda task: (task_priority(task), task_last_activity(task), str(task.get("task_id") or "")),
+        default=None,
+    )
 
 
 def count_invalid_open_tasks(task_view: dict[str, Any]) -> int:
@@ -244,7 +252,7 @@ def select_recoverable_task(task_view: dict[str, Any]) -> dict[str, Any] | None:
         candidates.append(candidate)
     if not candidates:
         return None
-    candidates.sort(key=lambda task: (-int(task.get("priority") or 0), str(task.get("task_id") or "")))
+    candidates.sort(key=lambda task: (-task_priority(task), str(task.get("task_id") or "")))
     return candidates[0]
 
 
@@ -344,8 +352,8 @@ def apply_canonical_task_view(
     ``orchestrate_project``. Counts and the project task arrays always come from
     the same reducer ID sets, so ``len(open_tasks) == open_task_count`` and
     ``len(completed) == completed_task_count``. Entries stay strings: a task's
-    goal with its ID as the fallback, in reducer (chronological) order, matching
-    the legacy label shape existing consumers already read. The canonical next
+    goal with its ID as the fallback, ordered from least to most recently active,
+    matching the legacy label shape existing consumers already read. The canonical next
     step only replaces the legacy one when the reducer owns open tasks: a
     label-only project or a project with no open work keeps its existing
     reminder (failure investigation, conflict review, or "Start next task").
@@ -359,12 +367,14 @@ def apply_canonical_task_view(
     completed_ids = canonical_completed_task_ids(task_view)
     open_tasks = canonical_task_labels(task_view, open_ids)
     completed = canonical_task_labels(task_view, completed_ids)
+    valid_ids = valid_open_task_ids(task_view)
     updated = {
         **resume,
         **counts,
         "open_tasks": open_tasks,
         "completed": completed,
         "open_task_items": canonical_task_items(task_view, open_ids, with_next=True),
+        "invalid_open_task_ids": [task_id for task_id in open_ids if task_id not in valid_ids],
         "completed_items": canonical_task_items(task_view, completed_ids),
     }
     global_view = updated.get("global_view")
@@ -433,10 +443,12 @@ def split_dangling_edges(graph: dict[str, Any]) -> dict[str, Any]:
 
 
 def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
-    """Project multi-agent resume payload to a compact agent-facing view."""
-    working = data.get("working_files") or []
-    if isinstance(working, list) and len(working) > _SLIM_FILES_CAP:
-        working = working[:_SLIM_FILES_CAP]
+    """Project multi-agent resume payload to a compact agent-facing view.
+
+    Lists keep their newest entries, which come last. ``open_task_ids`` lines up
+    with ``open_tasks``; open tasks that cannot be worked on are only named in
+    ``invalid_open_task_ids``, so ``open_task_count`` covers both.
+    """
     git = data.get("git")
     git_slim: dict[str, Any] | None = None
     if isinstance(git, dict):
@@ -456,8 +468,16 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
     }
     open_tasks_source = data.get("open_tasks")
     completed_source = data.get("completed") or data.get("completed_tasks")
-    open_tasks = _cap_list(open_tasks_source, _SLIM_LIST_CAP)
-    completed = _cap_list(completed_source, _SLIM_LIST_CAP)
+    tasks: dict[str, Any] = {}
+    items = data.get("open_task_items")
+    if isinstance(items, list):
+        invalid_ids = data.get("invalid_open_task_ids") or []
+        items = [item for item in items if item["task_id"] not in invalid_ids]
+        open_tasks_source = [item["goal"] for item in items]
+        tasks["open_task_ids"] = [item["task_id"] for item in _newest(items, _SLIM_LIST_CAP)]
+        tasks["invalid_open_task_ids"] = _newest(invalid_ids, _SLIM_LIST_CAP)
+    open_tasks = _newest(open_tasks_source, _SLIM_LIST_CAP)
+    completed = [_without_next(label) for label in _newest(completed_source, _SLIM_LIST_CAP)]
     return {
         "detail": "slim",
         "snapshot_used": bool(data.get("snapshot_used", False)),
@@ -465,13 +485,12 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
         **counts,
         "open_tasks": open_tasks,
         "open_tasks_truncated": isinstance(open_tasks_source, list) and len(open_tasks_source) > len(open_tasks),
-        "open_task_items": _cap_list(data.get("open_task_items"), _SLIM_LIST_CAP),
+        **tasks,
         "completed": completed,
         "completed_truncated": isinstance(completed_source, list) and len(completed_source) > len(completed),
-        "completed_items": _cap_list(data.get("completed_items"), _SLIM_LIST_CAP),
-        "blocked": _cap_list(data.get("blocked"), _SLIM_LIST_CAP),
-        "failures": _cap_list(data.get("failures"), _SLIM_LIST_CAP),
-        "working_files": working if isinstance(working, list) else [],
+        "blocked": _newest(data.get("blocked"), _SLIM_LIST_CAP),
+        "failures": _newest(data.get("failures"), _SLIM_LIST_CAP),
+        "working_files": _newest(data.get("working_files"), _SLIM_FILES_CAP),
         "next_step": data.get("next_step") or decision.get("next_step"),
         "conflict_count": int(conflict.get("count") or 0),
         "conflict_view": conflict_slim,
@@ -529,7 +548,7 @@ def slim_orchestrate_view(data: dict[str, Any]) -> dict[str, Any]:
     deleted_ids = task_view.get("deleted_task_ids") if isinstance(task_view.get("deleted_task_ids"), list) else []
     agent_queue, queue_invalid_count = filter_agent_queue(task_view)
     top_tasks: list[dict[str, Any]] = []
-    for task_id in list(open_ids)[:_SLIM_TASKS_CAP]:
+    for task_id in _newest(open_ids, _SLIM_TASKS_CAP):
         task = tasks.get(task_id) if isinstance(tasks, dict) else None
         if not isinstance(task, dict):
             top_tasks.append({"task_id": task_id})

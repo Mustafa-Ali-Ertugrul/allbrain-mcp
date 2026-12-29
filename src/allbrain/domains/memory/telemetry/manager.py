@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
+from allbrain.domains.memory.telemetry.events import validate_completed_payload
 from allbrain.domains.memory.telemetry.metrics import _stable_telemetry_id
 from allbrain.domains.memory.telemetry.metrics import runtime_score as compute_runtime_score
 from allbrain.domains.memory.telemetry.model import TelemetryState
@@ -24,7 +25,12 @@ class TelemetryManager:
         all_event_ids = {str(getattr(e, "id", "")) for e in ordered if getattr(e, "id", "")}
 
         samples: list[tuple[bool, float, float]] = []
+        seen: set[str] = set()
         for event in ordered:
+            event_id = str(getattr(event, "id", ""))
+            if event_id and event_id in seen:
+                continue
+            seen.add(event_id)
             event_type = str(getattr(event, "type", ""))
             if event_type != EventType.TOOL_EXECUTION_COMPLETED.value:
                 continue
@@ -34,14 +40,10 @@ class TelemetryManager:
             if payload.get("agent_id") != agent_id:
                 continue
             try:
-                sample: tuple[bool, float, float] = (
-                    bool(payload["success"]),
-                    float(payload["duration_ms"]),
-                    float(payload["retry_count"]),
-                )
-            except (KeyError, TypeError, ValueError):
+                validate_completed_payload(payload)
+            except ValueError:
                 continue
-            samples.append(sample)
+            samples.append((payload["success"], float(payload["duration_ms"]), float(payload["retry_count"])))
 
         evidence = sorted(all_event_ids)
         return TelemetryState(

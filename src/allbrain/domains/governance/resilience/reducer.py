@@ -82,13 +82,8 @@ class ResilienceReducer:
             except ValueError:
                 return
             plan_id = str(payload["plan_id"])
+            cancelled_plan = next((p for p in self._plans if p.plan_id == plan_id), None)
             self._plans = [p for p in self._plans if p.plan_id != plan_id]
-            # Also resolve associated fault
-            cancelled_plan = None
-            for p in self._plans:
-                if p.plan_id == plan_id:
-                    cancelled_plan = p
-                    break
             if cancelled_plan is not None:
                 self._resolve_fault(cancelled_plan.fault_id)
 

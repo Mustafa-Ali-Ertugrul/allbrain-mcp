@@ -32,6 +32,11 @@ from allbrain.storage.merge_preflight import run_merge_preflight
 # SQLite's lock + PRAGMA busy_timeout), which keeps "database is locked" from
 # surfacing under multi-agent load.
 _SQLITE_WRITE_LOCK = threading.RLock()
+# PostgreSQL has no single writer, but the callers rely on one: they read the held
+# leases, the active path locks or the last event hash and then write. The database
+# lock below orders processes; this one keeps waiting threads from using up the pool.
+_POSTGRES_WRITE_LOCK = threading.RLock()
+_POSTGRES_WRITE_LOCK_KEY = int.from_bytes(b"allbrain", "big")
 
 
 @contextmanager
@@ -148,6 +153,13 @@ def create_engine_for_url(database_url: str) -> Engine:
         )
     else:
         kwargs.update({"pool_size": 5, "max_overflow": 10})
+    if url.get_backend_name() == "postgresql":
+        # The timestamp columns have no time zone and are read back as UTC, but PostgreSQL
+        # stores aware values in the zone of the connection. connect_args replaces options
+        # from the URL, so keep those; the last -c wins.
+        url_options = url.query.get("options", ())
+        options = [url_options] if isinstance(url_options, str) else list(url_options)
+        kwargs["connect_args"] = {"options": " ".join([*options, "-c timezone=UTC"])}
     engine = create_engine(database_url, **kwargs)
     if url.get_backend_name() == "sqlite":
         event.listen(engine, "connect", _set_sqlite_pragmas)
@@ -402,17 +414,13 @@ def _normalize_db_path(path: str | Path) -> Path:
 
 
 def _find_repo_root() -> Path:
-    """Locate the repository working tree from this file's location."""
-    here = Path(__file__).resolve()
-    candidate = here.parent
-    for _ in range(20):
-        if (candidate / ".git").exists():
-            return candidate
-        if candidate.parent == candidate:
-            break
-        candidate = candidate.parent
+    """Locate the AllBrain working tree from this file's location.
+
+    Do not search upwards for ``.git``: for a package installed in a virtualenv
+    that would find the user's own repository and refuse their database.
+    """
     # .../src/allbrain/storage/database.py -> repository root
-    return here.parents[3]
+    return Path(__file__).resolve().parents[3]
 
 
 _REPO_ROOT = _find_repo_root()
@@ -540,19 +548,20 @@ def init_db(engine: Engine) -> None:
         if current_revision is not None:
             script_dir = ScriptDirectory.from_config(config)
             head = script_dir.get_current_head()
-            if current_revision != head:
-                if not _revision_known_to_script_directory(script_dir, current_revision):
-                    raise UnknownDatabaseRevisionError(
-                        f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
-                        f"'{current_revision}', but this code's head migration is '{head}'. "
-                        f"The running code is older than the database: upgrade AllBrain to a "
-                        f"version that knows revision '{current_revision}' (or newer); do not "
-                        f"downgrade the database."
-                    )
-                pending_revisions = _pending_revisions(script_dir, current_revision)
-                _run_pre_backup_preflights(engine, current_revision, pending_revisions)
-                if is_sqlite:
-                    _backup_legacy_sqlite(engine)
+            if current_revision == head:
+                return  # Alembic would take the write lock only to find nothing to do.
+            if not _revision_known_to_script_directory(script_dir, current_revision):
+                raise UnknownDatabaseRevisionError(
+                    f"Database at {engine.url.render_as_string(hide_password=True)} is at Alembic revision "
+                    f"'{current_revision}', but this code's head migration is '{head}'. "
+                    f"The running code is older than the database: upgrade AllBrain to a "
+                    f"version that knows revision '{current_revision}' (or newer); do not "
+                    f"downgrade the database."
+                )
+            pending_revisions = _pending_revisions(script_dir, current_revision)
+            _run_pre_backup_preflights(engine, current_revision, pending_revisions)
+            if is_sqlite:
+                _backup_legacy_sqlite(engine)
         command.upgrade(config, "head")
 
 
@@ -677,8 +686,9 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     The in-process ``_SQLITE_WRITE_LOCK`` serializes concurrent SQLite writers
     within a single OS process (e.g. a thread pool serving MCP tool calls),
     acquired before checking out a connection or running ``BEGIN IMMEDIATE``
-    and held across commit/rollback and session close. Non-SQLite dialects skip
-    the SQLite lock. Cross-process contention is handled by
+    and held across commit/rollback and session close. PostgreSQL gets the same
+    single writer from an advisory lock that ends with the transaction; waiting
+    for it fails after 30 seconds as well. Cross-process contention is handled by
     ``PRAGMA busy_timeout=30000``, which lets SQLite queue writers for up to
     30 seconds before raising ``"database is locked"``.
 
@@ -690,13 +700,19 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
     manager at the call site.
     """
     is_sqlite = engine.dialect.name == "sqlite"
+    is_postgres = engine.dialect.name == "postgresql"
     with ExitStack() as stack:
         if is_sqlite:
             stack.enter_context(_SQLITE_WRITE_LOCK)
+        elif is_postgres:
+            stack.enter_context(_POSTGRES_WRITE_LOCK)
         db = Session(engine, expire_on_commit=False)
         try:
             if is_sqlite:
                 db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            elif is_postgres:
+                db.connection().exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+                db.connection().exec_driver_sql(f"SELECT pg_advisory_xact_lock({_POSTGRES_WRITE_LOCK_KEY})")
             yield db
             db.commit()
         except Exception:

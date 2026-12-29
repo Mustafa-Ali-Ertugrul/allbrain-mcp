@@ -130,13 +130,7 @@ _INT64_UNSIGNED_MAX = 2**64 - 1
 
 
 def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
-    """Reject integers outside orjson's 64-bit range.
-
-    orjson serializes positive ints up to 2**64-1 and negative ints down to
-    -(2**63); anything outside raises ``TypeError: Integer exceeds 64-bit
-    range`` at serialization time.  Reject early with a ValueError so the MCP
-    layer answers with a structured ``validation_error`` instead of a 500.
-    """
+    """Reject integers outside the 64-bit range, which other JSON readers would round."""
     if _depth > 64:
         raise ValueError("input exceeds maximum nesting depth")
     if isinstance(obj, bool):
@@ -272,7 +266,7 @@ class SaveEventInput(BaseInputModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    type: str = Field(min_length=1)
+    type: str = Field(min_length=1, max_length=100)
     payload: dict[str, Any]
     file_path: str | None = Field(default=None, max_length=4000)
     source: str = Field(default="agent", min_length=1, max_length=100)
@@ -330,7 +324,10 @@ class SaveEventInput(BaseInputModel):
     @field_validator("type")
     @classmethod
     def validate_type(cls, value: str) -> str:
-        return normalize_event_type_name(value)
+        value = normalize_event_type_name(value)
+        if value == EventType.QUARANTINE_LIFTED.value:
+            raise ValueError("quarantine_lifted is written by promote_event only, after another agent's review")
+        return value
 
     @model_validator(mode="after")
     def validate_task_payload(self) -> SaveEventInput:
@@ -350,7 +347,24 @@ class SaveEventInput(BaseInputModel):
             raise ValueError("task_dependency_added payload must include depends_on")
         if self.type == EventType.TASK_PRIORITY_CHANGED.value and "new" not in self.payload:
             raise ValueError("task_priority_changed payload must include new")
+        self._check_projected_task_fields()
         return self
+
+    def _check_projected_task_fields(self) -> None:
+        """Reject values the task projection cannot use, so the writer hears about it."""
+        if self.type not in (
+            EventType.TASK_CREATED.value,
+            EventType.TASK_UPDATED.value,
+            EventType.TASK_PRIORITY_CHANGED.value,
+        ):
+            return
+        for key in ("priority", "new"):
+            value = self.payload.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"{self.type} payload {key} must be an integer, for example 3")
+        files = self.payload.get("related_files")
+        if files is not None and not (isinstance(files, list) and all(isinstance(item, str) for item in files)):
+            raise ValueError(f"{self.type} payload related_files must be a list of paths")
 
 
 class ListEventsInput(BaseInputModel):
@@ -569,6 +583,14 @@ class UpdateTaskInput(BaseInputModel):
     goal: str | None = Field(default=None, min_length=1, max_length=10000)
     kind: str | None = Field(default=None, min_length=1, max_length=50)
     related_files: list[str] | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_change(self) -> UpdateTaskInput:
+        if self.goal is None and self.kind is None and self.related_files is None:
+            raise UserInputError("update_task needs goal, kind or related_files")
+        if self.kind is not None and self.kind not in _TASK_KINDS:
+            raise UserInputError(f"invalid kind '{self.kind}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
+        return self
 
     @field_validator("related_files")
     @classmethod

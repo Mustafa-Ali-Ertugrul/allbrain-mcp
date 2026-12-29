@@ -46,7 +46,7 @@ def execute(
     resolved = project_path or getattr(context, "project_path", None)
     if resolved:
         try:
-            events = context.repository.list_events(project_path=resolved, limit=limit)
+            events = context.repository.list_visible_events(project_path=resolved, limit=limit)
             world.learn(events)
         except Exception as exc:  # noqa: BLE001 - EventStore/world implementations are extension boundaries
             logger.debug("Failed to load events for world simulation learn: %s", exc, exc_info=True)

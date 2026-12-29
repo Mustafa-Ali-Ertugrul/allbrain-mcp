@@ -42,7 +42,7 @@ def test_empty_filtered_history_cannot_fall_back_to_raw_repository(tmp_path: Pat
 
 
 def test_old_poisoned_snapshot_is_replayed_safely(tmp_path: Path):
-    from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+    from allbrain.snapshot import SnapshotBuilder
     from allbrain.storage.snapshot_repo import SnapshotRepo
 
     context = make_context(tmp_path)
@@ -53,9 +53,9 @@ def test_old_poisoned_snapshot_is_replayed_safely(tmp_path: Path):
 
     project = context.repository.get_project_by_path(context.project_path)
     raw_events = context.repository.list_events(project_path=context.project_path, limit=10)
-    poisoned = SnapshotEngine(SnapshotBuilder(), SnapshotRepo(context.repository.engine)).build_snapshot(
-        project_id=project.id,
-        events=raw_events,
+    state, metadata = SnapshotBuilder().build(raw_events)  # what older versions stored
+    poisoned = SnapshotRepo(context.repository.engine).save(
+        project_id=project.id, event_cursor=raw_events[-1].id, state=state, metadata=metadata
     )
     assert "persisted poison sentinel" in json.dumps(poisoned.model_dump(mode="json"))
 
@@ -228,8 +228,11 @@ def test_non_sqlite_resume_avoids_sqlite_json_function(tmp_path: Path, monkeypat
 
     def reject_sqlite_function(conn, cursor, statement, parameters, execution_context, executemany):
         assert "json_extract" not in statement.lower()
+        if "lock_timeout" in statement or "pg_advisory_xact_lock" in statement:
+            statement = "SELECT 1"  # the database behind the PostgreSQL name is still SQLite
+        return statement, parameters
 
-    sqlalchemy_event.listen(context.repository.engine, "before_cursor_execute", reject_sqlite_function)
+    sqlalchemy_event.listen(context.repository.engine, "before_cursor_execute", reject_sqlite_function, retval=True)
     try:
         monkeypatch.setattr(context.repository.engine.dialect, "name", dialect)
         result = resume_project_impl(context, include_git=False, use_snapshot=True, detail="full")

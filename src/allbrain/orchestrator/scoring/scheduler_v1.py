@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from math import log
 from typing import Any, Protocol
 
+from allbrain.models.schemas import UserInputError
 from allbrain.orchestrator.agent_profile import AgentProfile, TaskRequirements
 from allbrain.orchestrator.capabilities import CapabilityRegistry
 
@@ -87,7 +88,7 @@ class SchedulerV1:
                 eligible = domain_matched
                 fallback_mode = True
         if not eligible:
-            raise ValueError("no eligible agents available for assignment")
+            raise UserInputError("no eligible agents available for assignment; name one or retry later")
 
         if self.rng.random() < self.epsilon:
             winner = self.rng.choice(eligible)

@@ -215,7 +215,7 @@ drive decisions, and decisions create memories that update beliefs.
 |---|---|---|---|
 | collaboration | `allbrain.domains.collaboration.collaboration` | `allbrain.collaboration` | `CollaborationManager` |
 | conflict | `allbrain.domains.collaboration.conflict` | `allbrain.conflict` | `ConflictDetector`, `ConflictResolver` |
-| merge | `allbrain.domains.collaboration.merge` | `allbrain.merge` | `EventMergeEngine`, `StateMerger` |
+| merge | `allbrain.domains.collaboration.merge` | `allbrain.merge` | `EventMergeEngine` |
 | arbitration | `allbrain.domains.collaboration.arbitration` | `allbrain.arbitration` | `ArbitrationManager` |
 | reputation | `allbrain.domains.collaboration.reputation` | `allbrain.reputation` | reputation |
 | distributed | `allbrain.domains.collaboration.distributed` | `allbrain.distributed` | distributed coordination |

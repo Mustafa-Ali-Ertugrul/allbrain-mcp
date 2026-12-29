@@ -425,7 +425,11 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         task_id: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Create a human approval checkpoint before executing a sensitive action."""
+        """Create an approval checkpoint before executing a sensitive action.
+
+        A human can decide it in the dashboard; any agent other than the requester can
+        also decide it through ``resolve_approval``, so it does not prove a human agreed.
+        """
         return request_approval_impl(
             context,
             action=action,
@@ -440,7 +444,7 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         decision: str,
         comment: str | None = None,
     ) -> dict[str, Any]:
-        """Approve or reject a pending human approval checkpoint."""
+        """Approve or reject a pending approval checkpoint another agent requested."""
         return resolve_approval_impl(
             context,
             approval_id=approval_id,
@@ -453,7 +457,7 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         status: str | None = "pending",
         limit: int = 50,
     ) -> dict[str, Any]:
-        """List human approval checkpoints filtered by status."""
+        """List approval checkpoints filtered by status."""
         return list_approvals_impl(context, status=status, limit=limit).model_dump(mode="json")
 
 

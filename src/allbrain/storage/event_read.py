@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 from allbrain.domains.memory.foundations.versioning import get_default_upcaster
 from allbrain.events.schemas import _EVENT_TYPE_ALIASES, EventType
 from allbrain.models.entities import Event
@@ -7,6 +9,7 @@ from allbrain.models.schemas import EventRead
 from allbrain.storage._json import loads as _loads_json
 
 
+@lru_cache(maxsize=1024)
 def _normalize_type_for_read(raw_type: str) -> str:
     """Best-effort normalization: resolve known aliases, pass unknowns through."""
     alias = _EVENT_TYPE_ALIASES.get(raw_type) or _EVENT_TYPE_ALIASES.get(raw_type.upper())

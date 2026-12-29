@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from allbrain.domains.analysis.belief.estimator import _stable_analysis_id, list_known_context_keys, tally_outcomes
+from allbrain.domains.analysis.belief.estimator import (
+    _stable_analysis_id,
+    checkpoint_tally,
+    list_known_context_keys,
+    tally_outcomes,
+)
 from allbrain.domains.analysis.belief.models import BeliefState
 from allbrain.domains.analysis.belief.updater import update_state
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
@@ -32,14 +37,16 @@ class BeliefManager:
             if event_type == EventType.BELIEF_COMPUTED.value:
                 payload = getattr(event, "payload", None)
                 if isinstance(payload, dict) and payload.get("context_key") == context_key:
-                    checkpoint = payload
-                    checkpoint_index = i
+                    counts = checkpoint_tally(payload)
+                    if counts is not None:
+                        checkpoint = counts
+                        checkpoint_index = i
 
         if checkpoint is not None:
             # Baseline + trailing: use checkpoint as baseline, tally task events after it
-            successes = checkpoint.get("successes", 0)
-            failures = checkpoint.get("failures", 0)
-            blocked = checkpoint.get("blocked", 0)
+            successes = checkpoint["successes"]
+            failures = checkpoint["failures"]
+            blocked = checkpoint["blocked"]
             trailing = ordered[checkpoint_index + 1 :]
             trail_s, trail_f, trail_b = tally_outcomes(trailing, context_key=context_key)
             successes += trail_s

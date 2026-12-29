@@ -59,7 +59,17 @@ def _client_error_result(exc: Exception) -> ToolResult | None:
             error=sanitize_text(str(exc)),
             error_code="rate_limited",
         )
+    if _is_database_busy(exc):
+        return ToolResult(
+            ok=False,
+            error="Database is busy: another process is writing. This call did not finish; try again shortly.",
+            error_code="database_busy",
+        )
     return None
+
+
+def _is_database_busy(exc: Exception) -> bool:
+    return type(exc).__name__ == "OperationalError" and "database is locked" in str(exc)
 
 
 def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolResult]:

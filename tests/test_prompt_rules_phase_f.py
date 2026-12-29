@@ -17,7 +17,7 @@ from allbrain.security.input_guard import sanitize_user_text
 
 def test_phase_f_pattern_count() -> None:
     """Guard the pattern count so accidental removals fail loudly."""
-    assert len(PROMPT_INJECTION_PATTERNS) == 22, f"expected 22 patterns, got {len(PROMPT_INJECTION_PATTERNS)}"
+    assert len(PROMPT_INJECTION_PATTERNS) == 23, f"expected 23 patterns, got {len(PROMPT_INJECTION_PATTERNS)}"
 
 
 def test_json_embedded_system_prompt_redacted() -> None:
