@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Better memory ranking:** `retrieve_memory` now ranks lexical results by BM25 with kind and finished-workflow weighting instead of plain query-token coverage, and its tool description advises querying in the language of stored notes with exact names.
+
+### Fixed
+- **Faster task writes without connection-pool starvation:** task and queue writes now read only task events through the active write session instead of opening nested read sessions under the write lock, and `add_task_dependency` rejects dependencies on deleted tasks.
+- **PostgreSQL Windows file filters and `PGOPTIONS`:** `list_events(file_path=...)` now matches case-insensitively on Windows with PostgreSQL (`ILIKE`), and `create_engine_for_url` preserves `PGOPTIONS` when the database URL sets no `options` query parameter.
+
 ## [1.2.0] - 2026-12-27
 
 Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrates the database, and older versions cannot open it afterwards. 1.1.1 was never published to PyPI, so its changes reach PyPI users with this release.

@@ -491,50 +491,11 @@ class GitBrain:
     # `git status` would run git inside each submodule under the submodule's own config.
     _IGNORE_SUBMODULE_CHANGES = "--ignore-submodules=dirty"
 
-    @contextlib.contextmanager
-    def _git_env(self):
-        """Apply credential-safe env tweaks without ``os.environ.clear()``.
-
-        .. deprecated::
-            Retained for backward compatibility. New code should call
-            ``_build_git_env()`` to obtain an isolated env dict; ``_safe_git``
-            forwards that dict to GitPython's ``repo.git.execute(env=...)`` so
-            the sandbox holds without mutating the process-wide
-            ``os.environ``. Relying on this context manager's global mutation
-            is inherently thread-unsafe.
-
-        Removes known credential-carrying keys, blocks interactive prompts,
-        and disables global/system git config to neutralize untrusted-repo
-        RCE vectors (core.fsmonitor, filter.*, protocol.*).
-
-        Other process env (PATH, HOME, …) stays intact so concurrent threads
-        never observe a wiped environment.
-        """
-        clean = self._build_git_env()
-        removed: dict[str, str] = {}
-        for key in list(os.environ):
-            if key not in clean:
-                removed[key] = os.environ.pop(key)
-        previous: dict[str, str | None] = {}
-        for key, val in self._ENV_HARD_OVERRIDES.items():
-            previous[key] = os.environ.get(key)
-            os.environ[key] = val
-        try:
-            yield
-        finally:
-            for key, prev in previous.items():
-                if prev is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = prev
-            os.environ.update(removed)
-
     def _build_git_env(self) -> dict[str, str]:
         """Build a fresh, credential-safe env dict for git subprocesses.
 
-        Unlike the legacy ``_git_env()`` context manager, this does NOT mutate
-        the global ``os.environ`` — it returns an isolated copy with the same
-        guarantees (credential-bearing keys stripped, ``GIT_TERMINAL_PROMPT=0``,
+        Does NOT mutate the global ``os.environ`` — it returns an isolated copy
+        (credential-bearing keys stripped, ``GIT_TERMINAL_PROMPT=0``,
         global/system git config disabled). Safe to call from any thread.
 
         All ``_safe_git()`` calls pass this dict via ``execute(env=...)`` so

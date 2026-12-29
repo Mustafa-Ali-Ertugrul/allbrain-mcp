@@ -1,7 +1,4 @@
 import os
-import time
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,68 +77,18 @@ def test_work_summary_includes_commits_from_all_branches(tmp_path) -> None:
     assert summary["truncated"] is False
 
 
-class TestGitEnvSandbox:
-    """_git_env context manager: env isolation and thread safety."""
+def test_git_env_strips_credentials_and_leaves_the_process_env_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("_ALLBRAIN_TEST_TOKEN", "sk-secret-12345")
+    monkeypatch.setenv("_ALLBRAIN_TEST_MARKER", "should_persist")
+    before = dict(os.environ)
 
-    @pytest.fixture(autouse=True)
-    def _restore_environment(self) -> Iterator[None]:
-        """Overlapping _git_env calls can leave GIT_ALLOW_PROTOCOL=none behind, which breaks later tests."""
-        saved = dict(os.environ)
-        yield
-        os.environ.clear()
-        os.environ.update(saved)
+    env = GitBrain(".")._build_git_env()
 
-    def test_env_sandbox_restores_fully(self) -> None:
-        """After _git_env exits, os.environ matches the original."""
-        brain = GitBrain(".")
-        original = dict(os.environ)
-        # Set a distinct marker to verify restore
-        os.environ["_ALLBRAIN_TEST_MARKER"] = "should_persist"
-        try:
-            with brain._git_env():
-                # Inside: safe env vars expected
-                assert "PATH" in os.environ
-                assert "GIT_TERMINAL_PROMPT" in os.environ
-            # Outside: marker restored (non-credential → passes safe_git_env)
-            assert os.environ.get("_ALLBRAIN_TEST_MARKER") == "should_persist"
-            for k, v in original.items():
-                assert os.environ.get(k) == v, f"Mismatch for {k}"
-        finally:
-            os.environ.pop("_ALLBRAIN_TEST_MARKER", None)
-
-    def test_env_sandbox_strips_cred_vars(self) -> None:
-        """Credentials set in env before _git_env are excluded inside."""
-        brain = GitBrain(".")
-        os.environ["_ALLBRAIN_TEST_TOKEN"] = "sk-secret-12345"
-        try:
-            with brain._git_env():
-                assert "_ALLBRAIN_TEST_TOKEN" not in os.environ
-            # Restored after exit
-            assert os.environ["_ALLBRAIN_TEST_TOKEN"] == "sk-secret-12345"
-        finally:
-            os.environ.pop("_ALLBRAIN_TEST_TOKEN", None)
-
-    def test_concurrent_env_sandbox_no_crash(self) -> None:
-        """Multiple threads calling _git_env simultaneously must not raise."""
-        brain = GitBrain(".")
-
-        def run_sandbox(delay: float) -> None:
-            time.sleep(delay)
-            with brain._git_env():
-                # Inside sandbox: only safe env
-                assert "GIT_TERMINAL_PROMPT" in os.environ
-                time.sleep(0.005)
-
-        errors: list[Exception] = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = [pool.submit(run_sandbox, i * 0.01) for i in range(4)]
-            for fut in as_completed(futs):
-                try:
-                    fut.result()
-                except Exception as exc:
-                    errors.append(exc)
-
-        assert not errors, f"Concurrent _git_env raised: {errors}"
+    assert "_ALLBRAIN_TEST_TOKEN" not in env
+    assert env["_ALLBRAIN_TEST_MARKER"] == "should_persist"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_ALLOW_PROTOCOL"] == "none"
+    assert dict(os.environ) == before
 
 
 def test_work_summary_reports_truncation(tmp_path) -> None:
