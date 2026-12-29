@@ -985,6 +985,8 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
 
         Durable records appear only in ``memories``; ``similar_workflows`` holds event-derived
         items. ``outcome_hints`` covers durable and workflow records without duplicates.
+        Search compares words, so write the query in the language of the stored notes and include
+        exact names such as files, error texts, or identifiers.
         """
         return retrieve_memory_impl(
             context,

@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import UTC, datetime
-from math import isfinite, sqrt
+from math import isfinite, log, sqrt
 
 from allbrain.domains.memory.memory.dense import TextEncoder
-from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, MemoryItem, SemanticMemory
+from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, MemoryItem, SemanticMemory, _tokens
+
+# BM25 constants and relevance = BM25 * (1 + boost * kind priority), times the factor for an unfinished workflow.
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+_KIND_RELEVANCE_BOOST = 1.0
+_UNFINISHED_WORKFLOW_FACTOR = 0.5
 
 _SIMILAR_WORKFLOW_KINDS: frozenset[str] = frozenset(
     {
@@ -91,6 +98,61 @@ def _effective_match_tokens(
     return (non_inventory_tokens & query_tokens) & match_tokens
 
 
+def _lexical_candidate(
+    query: str,
+    *,
+    query_tokens: set[str],
+    item: MemoryItem,
+    kind: str,
+    content_tokens: set[str],
+    match_tokens: set[str] | None,
+    semantic: SemanticMemory,
+) -> tuple[set[str], list[str]] | None:
+    content_matched = query_tokens & content_tokens
+    if not content_matched:
+        return None
+    if match_tokens is None:
+        matched = content_matched
+    else:
+        matched = _effective_match_tokens(
+            query,
+            query_tokens=query_tokens,
+            content_tokens=content_tokens,
+            match_tokens=match_tokens,
+            semantic=semantic,
+        )
+    why = _lexical_why_matched(
+        matched=matched,
+        content_matched=content_matched,
+        kind=kind,
+        importance_score=item.importance_score,
+    )
+    return matched, why
+
+
+def _bm25_score(
+    matched: set[str],
+    *,
+    counts: Counter[str],
+    document_frequency: dict[str, int],
+    document_count: int,
+    document_length: int,
+    average_length: float,
+) -> float:
+    if average_length <= 0:
+        return 0.0
+    norm = 1.0 - _BM25_B + _BM25_B * document_length / average_length
+    score = 0.0
+    for term in sorted(matched):
+        term_frequency = counts.get(term, 0)
+        if not term_frequency:
+            continue
+        df = document_frequency.get(term, 0)
+        idf = log(1.0 + (document_count - df + 0.5) / (df + 0.5))
+        score += idf * term_frequency * (_BM25_K1 + 1.0) / (term_frequency + _BM25_K1 * norm)
+    return score
+
+
 class MemoryRetriever:
     def __init__(
         self,
@@ -112,11 +174,13 @@ class MemoryRetriever:
         kinds: set[str] | None = None,
         include_embeddings: bool | None = None,
     ) -> list[dict[str, object]]:
-        """Rank by query coverage, kind, finished before open work, then similarity, importance, and recency.
+        """Rank by BM25 relevance with a kind boost and a lower weight for open workflows.
 
-        ``score`` remains the cosine similarity for backward compatibility and
-        ``match_coverage`` exposes the first sort key. The list is not
-        necessarily sorted by ``score`` because coverage takes precedence.
+        Kind priority, finished before open work, similarity, importance, and
+        recency break remaining ties. ``score`` remains the cosine similarity
+        for backward compatibility and ``match_coverage`` is the share of
+        matched query tokens. The list is not necessarily sorted by ``score``
+        because lexical relevance takes precedence.
         """
         target_kinds = kinds if kinds is not None else set(_SIMILAR_WORKFLOW_KINDS)
         return self._rank(
@@ -190,36 +254,35 @@ class MemoryRetriever:
         if not query_tokens:
             return []
         query_embedding = self.semantic.embed(query)
-        ranked: list[tuple[float, tuple[int, bool], float, float, float, list[str], MemoryItem]] = []
+        if prefer_experience:
+            return self._rank_experience(
+                query,
+                query_tokens=query_tokens,
+                query_embedding=query_embedding,
+                kinds=kinds,
+                top_k=top_k,
+                include_embeddings=include_embeddings,
+            )
+        ranked: list[tuple[float, float, float, list[str], MemoryItem]] = []
         for item in self.items:
             kind = item.tags.get("kind", "")
             if kind not in kinds:
                 continue
-            content_tokens = self.semantic.tokens(item.content)
-            content_matched = query_tokens & content_tokens
-            if not content_matched:
-                continue
-            if item.match_content is not None:
-                match_tokens = self.semantic.tokens(item.match_content)
-                matched = _effective_match_tokens(
-                    query,
-                    query_tokens=query_tokens,
-                    content_tokens=content_tokens,
-                    match_tokens=match_tokens,
-                    semantic=self.semantic,
-                )
-            else:
-                matched = content_matched
-            why = _lexical_why_matched(
-                matched=matched,
-                content_matched=content_matched,
+            match_tokens = self.semantic.tokens(item.match_content) if item.match_content is not None else None
+            candidate = _lexical_candidate(
+                query,
+                query_tokens=query_tokens,
+                item=item,
                 kind=kind,
-                importance_score=item.importance_score,
+                content_tokens=self.semantic.tokens(item.content),
+                match_tokens=match_tokens,
+                semantic=self.semantic,
             )
+            if candidate is None:
+                continue
+            _, why = candidate
             ranked.append(
                 (
-                    len(matched) / len(query_tokens),
-                    _experience_priority(item) if prefer_experience else (0, False),
                     self.semantic.similarity(query_embedding, item.embedding),
                     item.importance_score,
                     _recency_epoch(item.timestamp),
@@ -227,32 +290,107 @@ class MemoryRetriever:
                     item,
                 )
             )
-        if prefer_experience:
-            ranked.sort(
-                key=lambda match: (
-                    -match[0],
-                    -match[1][0],
-                    not match[1][1],
-                    -match[2],
-                    -match[3],
-                    -match[4],
-                    match[6].id,
-                )
-            )
-            return [
-                self._result(
-                    item,
-                    similarity,
-                    match_coverage=coverage,
-                    why_matched=why,
-                    include_embeddings=include_embeddings,
-                )
-                for coverage, _, similarity, _, _, why, item in ranked[:top_k]
-            ]
-        ranked.sort(key=lambda match: (-match[2], -match[3], -match[4], match[6].id))
+        ranked.sort(key=lambda match: (-match[0], -match[1], -match[2], match[4].id))
         return [
             self._result(item, similarity, why_matched=why, include_embeddings=include_embeddings)
-            for _, _, similarity, _, _, why, item in ranked[:top_k]
+            for similarity, _, _, why, item in ranked[:top_k]
+        ]
+
+    def _rank_experience(
+        self,
+        query: str,
+        *,
+        query_tokens: set[str],
+        query_embedding: list[float],
+        kinds: set[str],
+        top_k: int,
+        include_embeddings: bool | None = None,
+    ) -> list[dict[str, object]]:
+        prepared: list[tuple[MemoryItem, str, set[str], set[str] | None, list[str]]] = []
+        document_frequency: dict[str, int] = {}
+        total_length = 0
+        for item in self.items:
+            kind = item.tags.get("kind", "")
+            if kind not in kinds:
+                continue
+            content_tokens_list = _tokens(item.content)
+            content_tokens = set(content_tokens_list)
+            if item.match_content is not None:
+                document_tokens = _tokens(item.match_content)
+                match_tokens: set[str] | None = set(document_tokens)
+                document_token_set = match_tokens
+            else:
+                document_tokens = content_tokens_list
+                match_tokens = None
+                document_token_set = content_tokens
+            for term in query_tokens:
+                if term in document_token_set:
+                    document_frequency[term] = document_frequency.get(term, 0) + 1
+            total_length += len(document_tokens)
+            prepared.append((item, kind, content_tokens, match_tokens, document_tokens))
+        if not prepared:
+            return []
+        document_count = len(prepared)
+        average_length = total_length / document_count
+        ranked: list[tuple[float, tuple[int, bool], float, float, float, list[str], MemoryItem, float]] = []
+        for item, kind, content_tokens, match_tokens, document_tokens in prepared:
+            candidate = _lexical_candidate(
+                query,
+                query_tokens=query_tokens,
+                item=item,
+                kind=kind,
+                content_tokens=content_tokens,
+                match_tokens=match_tokens,
+                semantic=self.semantic,
+            )
+            if candidate is None:
+                continue
+            matched, why = candidate
+            priority, finished = _experience_priority(item)
+            bm25 = _bm25_score(
+                matched,
+                counts=Counter(document_tokens),
+                document_frequency=document_frequency,
+                document_count=document_count,
+                document_length=len(document_tokens),
+                average_length=average_length,
+            )
+            relevance = round(
+                bm25 * (1.0 + _KIND_RELEVANCE_BOOST * priority) * (1.0 if finished else _UNFINISHED_WORKFLOW_FACTOR),
+                6,
+            )
+            ranked.append(
+                (
+                    relevance,
+                    (priority, finished),
+                    self.semantic.similarity(query_embedding, item.embedding),
+                    item.importance_score,
+                    _recency_epoch(item.timestamp),
+                    why,
+                    item,
+                    len(matched) / len(query_tokens),
+                )
+            )
+        ranked.sort(
+            key=lambda match: (
+                -match[0],
+                -match[1][0],
+                not match[1][1],
+                -match[2],
+                -match[3],
+                -match[4],
+                match[6].id,
+            )
+        )
+        return [
+            self._result(
+                item,
+                similarity,
+                match_coverage=coverage,
+                why_matched=why,
+                include_embeddings=include_embeddings,
+            )
+            for _, _, similarity, _, _, why, item, coverage in ranked[:top_k]
         ]
 
     def _rank_dense(

@@ -395,6 +395,23 @@ def test_retrieve_memory_documents_durable_memory_location() -> None:
     assert "similar_workflows" in doc
 
 
+def test_retrieve_memory_tool_description_guides_query_language(tmp_path: Path) -> None:
+    import asyncio
+
+    from allbrain.server import create_mcp_server
+
+    context = make_context(tmp_path)
+    try:
+        server = create_mcp_server(context, tool_profile="core")
+        tools = asyncio.run(server.list_tools())
+        description = next(tool.description or "" for tool in tools if tool.name == "retrieve_memory")
+    finally:
+        context.repository.close()
+
+    assert "language of the stored notes" in description
+    assert "exact names" in description
+
+
 def test_normalize_event_workflow_preserves_source_scope() -> None:
     global_item = _normalize_event_workflow({"id": "workflow:g", "scope": "global", "tags": {"kind": "workflow"}})
     assert global_item["scope"] == "global"
