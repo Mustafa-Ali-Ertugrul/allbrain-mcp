@@ -1,9 +1,11 @@
 import os
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from git import Repo
 
 from allbrain.domains.memory.gitbrain import GitBrain
@@ -80,6 +82,14 @@ def test_work_summary_includes_commits_from_all_branches(tmp_path) -> None:
 
 class TestGitEnvSandbox:
     """_git_env context manager: env isolation and thread safety."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_environment(self) -> Iterator[None]:
+        """Overlapping _git_env calls can leave GIT_ALLOW_PROTOCOL=none behind, which breaks later tests."""
+        saved = dict(os.environ)
+        yield
+        os.environ.clear()
+        os.environ.update(saved)
 
     def test_env_sandbox_restores_fully(self) -> None:
         """After _git_env exits, os.environ matches the original."""
