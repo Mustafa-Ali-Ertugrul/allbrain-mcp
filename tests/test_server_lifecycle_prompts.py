@@ -71,7 +71,10 @@ async def test_heartbeat_loop_detaches_terminal_session(tmp_path):
 
     with patch("allbrain.server.lifecycle.HEARTBEAT_INTERVAL_SECONDS", 0.01):
         task = asyncio.create_task(_heartbeat_loop(ctx))
-        await asyncio.sleep(0.2)
+        for _ in range(500):
+            if ctx.active_session is None:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -139,7 +142,10 @@ async def test_cleanup_loop_passes_keyword_only_arguments_to_thread():
         patch("allbrain.server.lifecycle.reconcile_stale_sessions", MagicMock(return_value=[])),
     ):
         task = asyncio.create_task(_cleanup_loop(ctx))
-        await asyncio.sleep(0.1)
+        for _ in range(500):
+            if ctx.repository.calls:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

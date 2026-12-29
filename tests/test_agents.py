@@ -448,8 +448,10 @@ async def test_worker_pool_processes_items() -> None:
     for i in range(5):
         node = TaskNode(node_id=f"n{i}", task_id="t1", goal="g")
         await pool.submit(QueueItem(node=node, agent_id="a1", workflow_id="w1"))
-    # Give workers time to process
-    await asyncio.sleep(0.5)
+    for _ in range(500):
+        if len(processed) == 5:
+            break
+        await asyncio.sleep(0.01)
     await pool.stop(timeout=2.0)
     assert len(processed) == 5
 
@@ -465,7 +467,10 @@ async def test_worker_pool_handles_errors() -> None:
     await pool.start()
     node = TaskNode(node_id="n1", task_id="t1", goal="g")
     await pool.submit(QueueItem(node=node, agent_id="a1", workflow_id="w1"))
-    await asyncio.sleep(0.2)
+    for _ in range(500):
+        if pool.stats()[0].tasks_failed:
+            break
+        await asyncio.sleep(0.01)
     await pool.stop(timeout=2.0)
     stats = pool.stats()
     assert stats[0].tasks_failed >= 1
