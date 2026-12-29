@@ -65,7 +65,7 @@ AllBrain changes nothing when it refuses a database. `allbrain doctor --db-path 
 
 #### Copy the history into a new database
 
-`broken_chain` means that events were edited or deleted outside AllBrain, or that the file was damaged. Find out which before you trust the content: the copy gets a new, valid chain, whatever the events say.
+`broken_chain` means that events were edited or deleted outside AllBrain, that the file was damaged, or that an old upgrade (schemas 0008/0009) merged two projects without linking their histories, leaving one event that starts a new chain in the middle. The hashes are not keyed, so AllBrain cannot tell this from tampering and cannot promise that the content is intact. Before repairing, look at the events around the reported position (session, time) or compare them with another backup. The copy gets a new, valid chain, whatever the events say.
 
 1. Close every client.
 2. Copy the sessions and events of every project into a new file:
