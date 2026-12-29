@@ -40,6 +40,7 @@ from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools._tasks import (
     append_selection_decision,
     get_open_task_or_raise,
+    get_task_or_raise,
     load_known_tasks,
     observability_project_and_limit,
 )
@@ -193,7 +194,7 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     project = context.repository.get_project_by_path(context.project_path)
     with atomic_write(context) as db:
         if project is not None and project.id is not None:
-            task_state, _metrics = load_task_projection(context, project_id=project.id, batch_size=5000)
+            task_state = load_known_tasks(context, _session=db)
             existing = task_state.get("tasks", {}) if isinstance(task_state, dict) else {}
             if task_id in existing:
                 raise UserInputError(
@@ -260,7 +261,7 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         metrics=metrics,
     )
     with atomic_write(context) as db:
-        get_open_task_or_raise(load_known_tasks(context, data.task_id), data.task_id)
+        get_open_task_or_raise(load_known_tasks(context, data.task_id, _session=db), data.task_id)
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -326,7 +327,11 @@ def add_task_dependency_impl(context: BrainContext, **kwargs: Any) -> ToolResult
     data = TaskDependencyInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
     with atomic_write(context) as db:
-        _check_new_dependency(load_known_tasks(context, data.task_id, data.depends_on), data.task_id, data.depends_on)
+        task_state = load_known_tasks(context, data.task_id, data.depends_on, _session=db)
+        for task_id in (data.task_id, data.depends_on):
+            if get_task_or_raise(task_state, task_id).get("status") == "deleted":
+                raise UserInputError(f"Task {task_id} was deleted; create a new task instead")
+        _check_new_dependency(task_state, data.task_id, data.depends_on)
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -373,8 +378,8 @@ def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResul
     return ToolResult(ok=True, data=event_to_read(event).model_dump(mode="json"))
 
 
-def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str) -> None:
-    holder = QueueCoordinator(context).manager.lease_holder(task_id)
+def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str, _session: Any | None = None) -> None:
+    holder = QueueCoordinator(context).manager.lease_holder(task_id, _session=_session)
     if holder is not None and holder != from_agent:
         raise UserInputError(f"{holder} is working on {task_id}; only a handoff from {holder} can move it")
 
@@ -398,8 +403,8 @@ def _append_handoff_events(
         **handoff_extras,
     }
     with atomic_write(context) as db:
-        get_open_task_or_raise(load_known_tasks(context, data.task_id), data.task_id)
-        _check_handoff_lease(context, data.task_id, data.from_agent)
+        get_open_task_or_raise(load_known_tasks(context, data.task_id, _session=db), data.task_id)
+        _check_handoff_lease(context, data.task_id, data.from_agent, _session=db)
         handoff_event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,

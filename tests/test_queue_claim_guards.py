@@ -79,6 +79,7 @@ def _make_list_visible_events_spy(context, deleted_task_id: str, original):
         text_query=None,
         limit=50,
         exclude_unsafe_summaries=False,
+        _session=None,
     ):
         events = original(
             project_path=project_path,
@@ -90,6 +91,7 @@ def _make_list_visible_events_spy(context, deleted_task_id: str, original):
             text_query=text_query,
             limit=limit,
             exclude_unsafe_summaries=exclude_unsafe_summaries,
+            _session=_session,
         )
         if limit == 5000:
             return [

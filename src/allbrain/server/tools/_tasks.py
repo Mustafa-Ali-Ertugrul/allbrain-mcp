@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from math import log
 from typing import Any
@@ -36,16 +37,30 @@ def get_open_task_or_raise(task_state: dict[str, Any], task_id: str) -> dict[str
     return task
 
 
-def load_known_tasks(context: BrainContext, *task_ids: str, include_quarantined: bool = False) -> dict[str, Any]:
+def load_known_tasks(
+    context: BrainContext,
+    *task_ids: str,
+    include_quarantined: bool = False,
+    _session: Any | None = None,
+) -> dict[str, Any]:
     """Load the task projection and refuse ids no earlier event introduced, instead of inventing empty tasks."""
-    from allbrain.server.tools._events import load_task_projection
+    from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 
-    project = context.repository.get_project_by_path(context.project_path)
+    project = context.repository.get_project_by_path(context.project_path, _session=_session)
     if project is None or project.id is None:
         raise UserInputError("project does not exist")
-    task_state, _metrics = load_task_projection(
-        context, project_id=project.id, batch_size=5000, include_quarantined=include_quarantined
-    )
+    if include_quarantined:
+        events = context.repository.list_events(
+            project_path=context.project_path, types=TASK_EVENT_TYPES, limit=sys.maxsize
+        )
+    else:
+        events = context.repository.list_visible_events(
+            project_path=context.project_path,
+            types=TASK_EVENT_TYPES,
+            limit=sys.maxsize,
+            _session=_session,
+        )
+    task_state = TaskStateReducer().build(events)
     for task_id in task_ids:
         get_task_or_raise(task_state, task_id)
     return task_state

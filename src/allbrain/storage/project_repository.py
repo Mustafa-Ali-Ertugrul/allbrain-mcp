@@ -13,7 +13,7 @@ from sqlmodel import col, select
 
 from allbrain.config import PathTraversalError, canonicalize_project_path
 from allbrain.models.entities import Project, QueueItemRecord, SnapshotRecord, utc_now
-from allbrain.storage.database import open_session
+from allbrain.storage.database import open_session, read_session
 
 
 def _expand_short_path_names(path: str) -> str:
@@ -514,9 +514,11 @@ class ProjectRepository:
         db.refresh(project)
         return project
 
-    def get_project_by_path(self, project_path: str | Path | None) -> Project | None:
+    def get_project_by_path(
+        self, project_path: str | Path | None, *, _session: DbSession | None = None
+    ) -> Project | None:
         canonical_path = self.resolve_project_path(project_path)
-        with open_session(self.engine) as db:
+        with read_session(self.engine, _session) as db:
             return resolve_project_by_key(db, canonical_path)
 
     def list_project_paths(self) -> list[str]:

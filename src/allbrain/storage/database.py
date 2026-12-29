@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import quote
 
@@ -156,9 +156,15 @@ def create_engine_for_url(database_url: str) -> Engine:
     if url.get_backend_name() == "postgresql":
         # The timestamp columns have no time zone and are read back as UTC, but PostgreSQL
         # stores aware values in the zone of the connection. connect_args replaces options
-        # from the URL, so keep those; the last -c wins.
-        url_options = url.query.get("options", ())
-        options = [url_options] if isinstance(url_options, str) else list(url_options)
+        # from the URL and the PGOPTIONS variable, so keep the URL options (which win over
+        # PGOPTIONS as in libpq), else PGOPTIONS; the last -c wins.
+        url_options = url.query.get("options")
+        if url_options is not None:
+            options = [url_options] if isinstance(url_options, str) else list(url_options)
+            options = [option.strip() for option in options if option.strip()]
+        else:
+            pgoptions = os.environ.get("PGOPTIONS", "").strip()
+            options = [pgoptions] if pgoptions else []
         kwargs["connect_args"] = {"options": " ".join([*options, "-c timezone=UTC"])}
     engine = create_engine(database_url, **kwargs)
     if url.get_backend_name() == "sqlite":
@@ -649,6 +655,13 @@ def ensure_stream_position_columns(engine: Engine) -> None:
 
 def open_session(engine: Engine) -> Session:
     return Session(engine)
+
+
+@contextmanager
+def read_session(engine: Engine, session: Session | None = None) -> Iterator[Session]:
+    """Read through the caller's transaction, or open a session for this read only."""
+    with nullcontext(session) if session is not None else open_session(engine) as db:
+        yield db
 
 
 @contextmanager

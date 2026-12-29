@@ -6,6 +6,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -91,6 +92,42 @@ def test_postgres_get_or_create_project_is_case_insensitive() -> None:
         assert found.id == session.project_id
     finally:
         repository.close()
+
+
+def test_postgres_windows_file_filter_ignores_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    database_url = service_url("ALLBRAIN_TEST_POSTGRES_URL")
+    engine = create_engine_for_url(database_url)
+    repository = BrainRepository(engine)
+    project = f"/tmp/allbrain-postgres-{uuid4().hex}"
+    try:
+        init_db(engine)
+        session = repository.create_session(project, "postgres-agent")
+        ascii_event = repository.append_event(
+            project_path=project,
+            session_id=session.id or 0,
+            type="file_modified",
+            source="integration",
+            payload={"path": "Src/File.py"},
+            file_path="Src/File.py",
+        )
+        unicode_event = repository.append_event(
+            project_path=project,
+            session_id=session.id or 0,
+            type="file_modified",
+            source="integration",
+            payload={"path": "Masaüstü/Ä.py"},
+            file_path="Masaüstü/Ä.py",
+        )
+        monkeypatch.setattr("allbrain.storage.event_repository.os", SimpleNamespace(name="nt"))
+        assert [event.id for event in repository.list_events(project_path=project, file_path="src/file.py")] == [
+            ascii_event.id
+        ]
+        for spelling in ("Masaüstü/Ä.py", "MASAüstü/Ä.py"):
+            assert [event.id for event in repository.list_events(project_path=project, file_path=spelling)] == [
+                unicode_event.id
+            ]
+    finally:
+        engine.dispose()
 
 
 def test_postgres_server_time_zone_does_not_shift_locks_and_leases(tmp_path: Path) -> None:

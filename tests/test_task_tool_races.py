@@ -73,3 +73,49 @@ def test_assign_racing_delete_fails_and_writes_no_assignment(tmp_path: Path, mon
     assert "was deleted" in (outer.error or "")
     events = context.repository.list_events(project_path=context.project_path, limit=5000)
     assert not any(event.type == EventType.TASK_ASSIGNED.value for event in events)
+
+
+def test_dependency_rejects_deleted_prerequisite(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for task_id in ("task-a", "task-b"):
+        created = create_task_impl(context, goal=f"goal {task_id}", task_id=task_id)
+        assert created.ok, created.error
+    deleted = delete_task_impl(context, task_id="task-a", reason="test delete")
+    assert deleted.ok, deleted.error
+
+    result = add_task_dependency_impl(context, task_id="task-b", depends_on="task-a")
+
+    assert result.ok is False
+    assert "was deleted" in (result.error or "")
+
+
+def test_dependency_rejects_deleted_dependent(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for task_id in ("task-a", "task-b"):
+        created = create_task_impl(context, goal=f"goal {task_id}", task_id=task_id)
+        assert created.ok, created.error
+    deleted = delete_task_impl(context, task_id="task-b", reason="test delete")
+    assert deleted.ok, deleted.error
+
+    result = add_task_dependency_impl(context, task_id="task-b", depends_on="task-a")
+
+    assert result.ok is False
+    assert "was deleted" in (result.error or "")
+
+
+def test_dependency_allows_completed_prerequisite(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    for task_id in ("task-a", "task-b"):
+        created = create_task_impl(context, goal=f"goal {task_id}", task_id=task_id)
+        assert created.ok, created.error
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=context.active_session_id,
+        type=EventType.TASK_COMPLETED.value,
+        source="test",
+        payload={"task_id": "task-a"},
+    )
+
+    result = add_task_dependency_impl(context, task_id="task-b", depends_on="task-a")
+
+    assert result.ok, result.error

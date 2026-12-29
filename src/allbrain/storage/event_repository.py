@@ -26,7 +26,7 @@ from allbrain.security.quarantine import is_effectively_quarantined, is_quaranti
 from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
-from allbrain.storage.database import open_session, open_write_session
+from allbrain.storage.database import open_session, open_write_session, read_session
 from allbrain.storage.event_read import event_to_read
 from allbrain.storage.project_repository import ProjectRepository, resolve_project_by_key
 from allbrain.storage.session_repository import SessionRepository
@@ -142,9 +142,14 @@ def _apply_path_and_text_filters(
             matches = []
             for spelling in spellings:
                 escaped = _escape_like(spelling)
-                # Windows file names ignore case, as the folder pattern below already does.
-                matches.append(norm_col.like(escaped, escape="\\") if os.name == "nt" else norm_col == spelling)
-                matches.append(norm_col.like(f"{escaped}%" if spelling == "/" else f"{escaped}/%", escape="\\"))
+                folder = f"{escaped}%" if spelling == "/" else f"{escaped}/%"
+                # Windows file names ignore case; SQLite's LIKE only folds ASCII and PostgreSQL's not at all.
+                if os.name == "nt":
+                    matches.append(norm_col.ilike(escaped, escape="\\"))
+                    matches.append(norm_col.ilike(folder, escape="\\"))
+                else:
+                    matches.append(norm_col == spelling)
+                    matches.append(norm_col.like(folder, escape="\\"))
             statement = statement.where(or_(*matches))
     if text_query is not None:
         cleaned_query = text_query.strip()
@@ -534,12 +539,12 @@ class EventRepository:
             events = list(reversed(db.exec(statement).all()))
             return [event_to_read(event) for event in events]
 
-    def get_promoted_event_ids(self, *, project_path: str | Path | None) -> set[str]:
-        project = self.projects.get_project_by_path(project_path)
+    def get_promoted_event_ids(self, *, project_path: str | Path | None, _session: DbSession | None = None) -> set[str]:
+        project = self.projects.get_project_by_path(project_path, _session=_session)
         if project is None:
             return set()
         target = aliased(Event)
-        with open_session(self.engine) as db:
+        with read_session(self.engine, _session) as db:
             statement = (
                 select(Event)
                 .join(target, col(Event.caused_by) == col(target.id))
@@ -638,18 +643,19 @@ class EventRepository:
         text_query: str | None = None,
         limit: int = 50,
         exclude_unsafe_summaries: bool = False,
+        _session: DbSession | None = None,
     ) -> list[EventRead]:
         if limit < 1:
             raise UserInputError("limit must be positive")
-        project = self.projects.get_project_by_path(project_path)
+        project = self.projects.get_project_by_path(project_path, _session=_session)
         if project is None:
             return []
-        promoted_ids = self.get_promoted_event_ids(project_path=project_path)
+        promoted_ids = self.get_promoted_event_ids(project_path=project_path, _session=_session)
         visible: list[EventRead] = []
         session_safety: dict[int, bool] = {}
         position: int | None = None
         batch_size = max(100, min(limit, 500))
-        with open_session(self.engine) as db:
+        with read_session(self.engine, _session) as db:
             while len(visible) < limit:
                 statement = _apply_event_filters(
                     select(Event).where(Event.project_id == project.id, _active_clause(db)),

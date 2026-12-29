@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.dialects import postgresql
 
+from allbrain.models.entities import Event
 from allbrain.server.tools import events as events_tools
 from allbrain.server.tools.events import (
     list_events_impl,
@@ -15,6 +18,7 @@ from allbrain.server.tools.events import (
     save_event_impl,
 )
 from allbrain.server.tools.memory import get_file_history_impl
+from allbrain.storage import event_repository
 from tests._helpers import make_context
 
 
@@ -99,6 +103,33 @@ def test_file_history_finds_every_spelling_of_a_path(context):
     assert history.ok, history.error
     assert _found(context, file_path="src/b.py") == spellings
     assert _found(context, file_path=os.path.join(root, "src")) == spellings
+
+
+def test_windows_file_filter_ignores_case(context, monkeypatch):
+    _save(context, note="ascii", path="Src/File.py")
+    _save(context, note="unicode", path="Masaüstü/Ä.py")
+    monkeypatch.setattr(event_repository, "os", SimpleNamespace(name="nt"))
+    assert _found(context, file_path="src/file.py") == ["ascii"]
+    assert _found(context, file_path="src") == ["ascii"]
+    assert _found(context, file_path="Masaüstü/Ä.py") == ["unicode"]
+    assert _found(context, file_path="MASAüstü/Ä.py") == ["unicode"]
+
+
+def test_posix_file_filter_keeps_exact_match_case(context, monkeypatch):
+    _save(context, note="upper", path="Src/File.py")
+    monkeypatch.setattr(event_repository, "os", SimpleNamespace(name="posix"))
+    assert _found(context, file_path="Src/File.py") == ["upper"]
+    assert _found(context, file_path="src/file.py") == []
+
+
+def test_windows_file_filter_compiles_to_ilike_on_postgresql(monkeypatch):
+    monkeypatch.setattr(event_repository, "os", SimpleNamespace(name="nt"))
+    statement = event_repository._apply_path_and_text_filters(
+        select(Event.id), file_path="src/file.py", project_root=""
+    )
+    sql = str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert sql.count("ILIKE") == 2
+    assert " LIKE " not in sql
 
 
 def test_path_outside_the_project_is_kept(context):

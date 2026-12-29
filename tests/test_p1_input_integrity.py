@@ -21,8 +21,8 @@ from pydantic import ValidationError
 
 from allbrain.models.schemas import SaveEventInput, ToolResult
 from allbrain.server.tools import tasks as tasks_module
-from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools._shared import atomic_write
+from allbrain.server.tools._tasks import load_known_tasks
 from allbrain.server.tools.memory import retrieve_memory_impl
 from allbrain.server.tools.tasks import create_task_impl
 from tests._helpers import make_context
@@ -174,7 +174,7 @@ def test_create_task_duplicate_check_is_inside_write_transaction(tmp_path: Path,
     assert first.ok
 
     state = _duplicate_task_state()
-    real_load = load_task_projection
+    real_load = load_known_tasks
     real_atomic_write = atomic_write
 
     @contextmanager
@@ -191,7 +191,7 @@ def test_create_task_duplicate_check_is_inside_write_transaction(tmp_path: Path,
         return real_load(ctx, *args, **kwargs)
 
     monkeypatch.setattr(tasks_module, "atomic_write", tracking_atomic_write)
-    monkeypatch.setattr(tasks_module, "load_task_projection", recorded_load)
+    monkeypatch.setattr(tasks_module, "load_known_tasks", recorded_load)
 
     second = create_task_impl(context, task_id="DUP-2", goal="second goal", kind="implementation")
     assert not second.ok
@@ -206,7 +206,7 @@ def test_create_task_duplicate_check_is_inside_write_transaction(tmp_path: Path,
 def test_create_task_concurrent_duplicate_id_emits_one_event(tmp_path: Path, monkeypatch) -> None:
     context = make_context(tmp_path)
     state = _duplicate_task_state()
-    real_load = load_task_projection
+    real_load = load_known_tasks
     real_atomic_write = atomic_write
     gate = threading.Event()
 
@@ -230,7 +230,7 @@ def test_create_task_concurrent_duplicate_id_emits_one_event(tmp_path: Path, mon
         return real_load(ctx, *args, **kwargs)
 
     monkeypatch.setattr(tasks_module, "atomic_write", tracking_atomic_write)
-    monkeypatch.setattr(tasks_module, "load_task_projection", barrier_load)
+    monkeypatch.setattr(tasks_module, "load_known_tasks", barrier_load)
 
     results: list[Any] = [None, None]
 

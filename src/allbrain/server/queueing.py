@@ -18,17 +18,17 @@ from allbrain.server.context import BrainContext
 from allbrain.server.tools.projections import has_actionable_goal, queue_task_retired
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
-from allbrain.storage.database import open_session, open_write_session
+from allbrain.storage.database import open_session, open_write_session, read_session
 
 
-def _current_project_id(context: BrainContext) -> int | None:
+def _current_project_id(context: BrainContext, session: Session | None = None) -> int | None:
     """Resolve the current project id, or ``None`` when it does not exist.
 
     ``None`` is the fail-closed signal: queue reads, recovery, and lease
     operations treat an unresolvable project as "no eligible rows" rather
     than falling back to an unscoped scan.
     """
-    project = context.repository.get_project_by_path(context.project_path)
+    project = context.repository.get_project_by_path(context.project_path, _session=session)
     return project.id if project is not None else None
 
 
@@ -94,7 +94,7 @@ class QueueManager:
         """
         if not task_id or not agent_id:
             raise ValueError("task_id and agent_id are required")
-        project_id = _current_project_id(self.context)
+        project_id = _current_project_id(self.context, _session)
         if project_id is None:
             raise ValueError("project does not exist")
         resolved_workflow = str(workflow_id or task_id)
@@ -159,13 +159,13 @@ class QueueManager:
                     return _record_data(existing)
                 raise
 
-    def lease_holder(self, task_id: str) -> str | None:
+    def lease_holder(self, task_id: str, *, _session: Session | None = None) -> str | None:
         """Return the agent whose unexpired lease covers *task_id*, if any."""
-        with open_session(self.context.repository.engine) as db:
+        with read_session(self.context.repository.engine, _session) as db:
             return db.exec(
                 select(QueueItemRecord.agent_id).where(
                     QueueItemRecord.task_id == task_id,
-                    QueueItemRecord.project_id == _current_project_id(self.context),
+                    QueueItemRecord.project_id == _current_project_id(self.context, db),
                     QueueItemRecord.state == "leased",
                     col(QueueItemRecord.lease_expires_at) > utc_now(),
                 )
@@ -191,7 +191,7 @@ class QueueManager:
             db.exec(
                 select(QueueItemRecord).where(
                     QueueItemRecord.task_id == task_id,
-                    QueueItemRecord.project_id == _current_project_id(self.context),
+                    QueueItemRecord.project_id == _current_project_id(self.context, db),
                     col(QueueItemRecord.state).in_(states),
                 )
             ).all()
@@ -217,7 +217,7 @@ class QueueManager:
         if not task_id or not to_agent:
             raise ValueError("task_id and to_agent are required")
         now = utc_now()
-        project_id = _current_project_id(self.context)
+        project_id = _current_project_id(self.context, _session)
         if project_id is not None:
             with _write_session(self.context, _session) as db:
                 records = list(
@@ -289,10 +289,9 @@ class QueueProcessor:
         project.
 
         Claim eligibility is computed from a dependency snapshot
-        (blocked / completed / deleted tasks) read in a separate read
-        session against committed event state; the snapshot is not taken
-        inside the claim write transaction and cannot by itself prevent
-        double claims.  Double-claim protection is the atomic
+        (blocked / completed / deleted tasks) read inside the claim write
+        transaction, on its connection: a second one could wait for a full
+        pool while the write lock is held.  Double-claim protection is the atomic
         ``UPDATE ... WHERE state = 'queued'`` rowcount check in
         ``_try_claim_record``, which rolls back and returns ``None`` when
         another claimant already transitioned the row to ``leased``.
@@ -311,7 +310,7 @@ class QueueProcessor:
                     self._recover_expired(db, project_id=project_id)
                 elif rescue_expired:
                     self._recover_expired(db, project_id=project_id, task_id=task_id)
-                blocked_tasks, completed_tasks, deleted_tasks, task_projection = self._dependency_snapshot()
+                blocked_tasks, completed_tasks, deleted_tasks, task_projection = self._dependency_snapshot(_session=db)
                 if task_id is not None:
                     record = self._select_target_record(
                         db,
@@ -644,11 +643,14 @@ class QueueProcessor:
             items.append(data)
         return {"items": items, "count": len(items)}
 
-    def _dependency_snapshot(self) -> tuple[set[str], set[str], set[str], dict[str, Any]]:
+    def _dependency_snapshot(
+        self, _session: Session | None = None
+    ) -> tuple[set[str], set[str], set[str], dict[str, Any]]:
         events = self.context.repository.list_visible_events(
             project_path=self.context.project_path,
             types=TASK_EVENT_TYPES,  # the same events every other task view is built from
             limit=sys.maxsize,
+            _session=_session,
         )
         task_state = TaskStateReducer().build(events)
         tasks = task_state.get("tasks", {})
@@ -846,7 +848,7 @@ class QueueProcessor:
         record = db.get(QueueItemRecord, queue_item_id)
         if record is None:
             raise ValueError("queue item not found")
-        project_id = _current_project_id(self.context)
+        project_id = _current_project_id(self.context, db)
         # Fail closed: rows of other projects and legacy NULL-project rows are
         # treated as unknown ids rather than leaseable items.
         if project_id is None or record.project_id != project_id:

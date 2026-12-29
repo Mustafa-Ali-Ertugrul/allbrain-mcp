@@ -68,8 +68,10 @@ class BrainRepository:
     def get_or_create_project(self, db: DbSession, project_path: str | Path | None) -> Project:
         return self.projects.get_or_create_project(db, project_path)
 
-    def get_project_by_path(self, project_path: str | Path | None) -> Project | None:
-        return self.projects.get_project_by_path(project_path)
+    def get_project_by_path(
+        self, project_path: str | Path | None, *, _session: DbSession | None = None
+    ) -> Project | None:
+        return self.projects.get_project_by_path(project_path, _session=_session)
 
     def list_project_paths(self) -> list[str]:
         return self.projects.list_project_paths()
@@ -226,8 +228,8 @@ class BrainRepository:
             limit=limit,
         )
 
-    def get_promoted_event_ids(self, *, project_path: str | Path | None) -> set[str]:
-        return self.events.get_promoted_event_ids(project_path=project_path)
+    def get_promoted_event_ids(self, *, project_path: str | Path | None, _session: DbSession | None = None) -> set[str]:
+        return self.events.get_promoted_event_ids(project_path=project_path, _session=_session)
 
     def list_visible_events(
         self,
@@ -241,6 +243,7 @@ class BrainRepository:
         text_query: str | None = None,
         limit: int = 50,
         exclude_unsafe_summaries: bool = False,
+        _session: DbSession | None = None,
     ) -> list[EventRead]:
         return self.events.list_visible_events(
             project_path=project_path,
@@ -252,6 +255,7 @@ class BrainRepository:
             text_query=text_query,
             limit=limit,
             exclude_unsafe_summaries=exclude_unsafe_summaries,
+            _session=_session,
         )
 
     def list_events_paginated(
