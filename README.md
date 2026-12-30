@@ -261,16 +261,18 @@ can find later. `open_issues` is read from the closing outcome event
 `task_updated`. If a matching workflow lacks `root_cause`, `solution`, or
 `verification`, the response includes `outcome_hints` with the workflow id and
 missing fields (at most three workflows; `all_projects` hints also carry
-`project`). Recall indexes only the latest summary per session, ranks fuller
-query coverage first, and prefers a workflow over a goal or session when
-coverage is equal. Session file and tool inventories stay in the displayed
+`project`). Recall indexes only the latest summary per session and ranks by
+word relevance (BM25), with more weight for a workflow than for a goal or
+session, and for finished than for open work. Function words in the query are
+ignored. Session file and tool inventories stay in the displayed
 content but do not count toward `match_coverage`; a file-only query can still
 return the session with `match_coverage=0`. `score` remains the cosine
 similarity and is not the sort key, so read the list order rather than sorting
 by `score`.
 
 Recall requires at least one shared normalized word; it does not expand
-synonyms or translate queries. The event limit selects the latest visible
+synonyms or translate queries. When hardly any query word matches,
+`search.hint` suggests asking again in the language of the notes. The event limit selects the latest visible
 records, not complete task histories. Increase it when earlier task context
 is missing. Quarantined content is excluded until a valid same-project
 promotion is recorded. Stored session summaries with hidden source events

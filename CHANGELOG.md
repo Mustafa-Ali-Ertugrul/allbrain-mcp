@@ -5,16 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-- **Better memory ranking:** `retrieve_memory` now ranks lexical results by BM25 with kind and finished-workflow weighting instead of plain query-token coverage, and its tool description advises querying in the language of stored notes with exact names.
-
-### Fixed
-- **Faster task writes without connection-pool starvation:** task and queue writes now read only task events through the active write session instead of opening nested read sessions under the write lock, and `add_task_dependency` rejects dependencies on deleted tasks.
-- **PostgreSQL Windows file filters and `PGOPTIONS`:** `list_events(file_path=...)` now matches case-insensitively on Windows with PostgreSQL (`ILIKE`), and `create_engine_for_url` preserves `PGOPTIONS` when the database URL sets no `options` query parameter.
-
-## [1.2.0] - 2026-12-27
+## [1.2.0] - 2026-12-30
 
 Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrates the database, and older versions cannot open it afterwards. 1.1.1 was never published to PyPI, so its changes reach PyPI users with this release.
 
@@ -35,7 +26,7 @@ Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrat
 - **Import and repair broke the hash chain:** `allbrain import` and `repair-history --apply` copied events into a project that already had history with their old hashes, so integrity checks reported tampering from then on. Copied events now continue the target's chain; a replaced hash is kept in `_meta.source_integrity_hash`. Rolled-back events also stay rolled back instead of becoming active again.
 - **Exports that could not be imported:** import refused files over 50 MB or 100,000 records and any stored NUL character. The limits are now 2 GB, 5 million records and 16 MB per line, and stored NUL text is accepted. `allbrain export` for a project without history exits with 1 and no longer empties an existing file; it replaces the file only when the new one is complete. Import refuses rows whose payload is not an object, accepts a UTF-8 BOM, and reports a bad file in one line.
 - **Interrupted upgrades:** a killed process or full disk during a schema upgrade could leave a SQLite database that never started again. The whole upgrade is now one transaction, which also keeps live writers out until it is done.
-- **Healthy databases refused:** a new database inside the user's own git repository was treated as an AllBrain developer database when AllBrain was installed in that repository's virtualenv, and two separate folders such as `Strasse` and `Straße` blocked the upgrade to 0014.
+- **Healthy databases refused:** a new database inside the user's own git repository was treated as an AllBrain developer database when AllBrain was installed in that repository's virtualenv, a package installed with `pip install --target /app` refused every `.db` file on the disk, and two separate folders such as `Strasse` and `Straße` blocked the upgrade to 0014.
 - **`repair-history` stopped halfway** when another project lay outside the allowed roots; it now skips and counts it.
 - **`processes --kill` and `restart` could stop unrelated programs** whose command line only mentioned "allbrain start", such as an agent prompt. Whole arguments are compared now.
 - **`resume_project` pointed at old work:** a stored snapshot returned tasks in alphabetical order, so `next_step` could name a months-old task. Open and completed tasks are now ordered from least to most recently active, and `next_step` picks the most recent one among equal priorities. The slim view keeps the newest entries when it shortens a list (it kept the oldest working files), lists each open task once with its ID in `open_task_ids`, and moves open tasks without a usable goal to `invalid_open_task_ids`. The Claude session-start hook and `get_context_pack` trimming follow the same order. `detail="full"` still returns every task.
@@ -55,7 +46,7 @@ Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrat
 - **Intent history with snapshots:** intent extraction keeps safe pre-snapshot history instead of considering only the incremental delta.
 - **Portable snapshot resume:** SQLite JSON inspection is restricted to SQLite; other storage dialects use safe full replay.
 - **Duplicate session summaries in recall:** session memory kept every `stale` → `closed` summary pair for the same session. Recall now indexes only the latest summary per session id, so duplicate hits and wasted result slots are removed.
-- **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; ranking now uses coverage, then workflow → goal → session priority, then similarity. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
+- **Session metadata outranked real workflows:** session items carried long file and tool inventories into token matching, so a summary that merely mentioned `project_repository.py` could beat the workflow that solved the task. Session files and tools remain in the displayed content but are excluded from match coverage; word relevance is weighted by workflow → goal → session priority. `retrieve_memory`'s `similar_workflows` results expose `match_coverage`; `score` remains cosine similarity.
 - **Latest session summary ignored stream position:** read-side deduplication now orders summaries by database stream position first and normalizes naive/aware timestamps, so a later summary from a clock-skewed host is not discarded.
 - **Missing progress and open issues in recall:** workflow memory now indexes the latest `task_updated.done` progress note from the current attempt and `open_issues` values (including lists; non-string items are skipped). `retrieve_memory` also returns up to three `outcome_hints` entries when matching workflows lack `root_cause`, `solution`, or `verification`; `all_projects` hints carry `project`, so the closing record can be completed.
 - **Task queue:** a claim and its `task_started` event are one transaction, so a failed claim no longer uses up an attempt. A claim keeps the task's current goal, and one task cannot be leased twice. `change_task_priority` and `assign_task` reach rows that already wait in the queue. A reopened prerequisite blocks its dependents again, and a task that used all attempts is recorded as failed.
@@ -72,6 +63,9 @@ Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrat
 - **Dashboard:** one stalled client no longer blocks every other one, errors are JSON answers, `--host ::1` works, and a blank `ALLBRAIN_DASHBOARD_TOKEN` counts as unset. Promoting an event that is not quarantined answers 409.
 - **Bad arguments:** lone surrogates, integers beyond 64 bits and similar values are `user_input_error` instead of an internal error.
 - **Client config files** keep their comments, BOM, line endings and permissions when `allbrain install` or `uninstall` edits them.
+- **Task and graph writes could run out of database connections:** they opened further connections while holding the write lock, so several busy agents could block each other until a timeout. They now read through the open write session. `add_task_dependency` refuses a dependency on a deleted task.
+- **File filters on Windows:** `list_events` on PostgreSQL, `retrieve_memory` and `get_file_history` now ignore case in paths, as SQLite event searches already did.
+- **`PGOPTIONS` was dropped** when the PostgreSQL URL set no `options` parameter.
 
 ### Security
 - **Dependencies of the optional extras:** `multidict` 6.9.1 (PYSEC-2026-4244, `distributed`) and `transformers` 5.25.0 (CVE-2026-145808, `semantic`) in the lock file.
@@ -101,6 +95,8 @@ Read [docs/upgrade.md](docs/upgrade.md) before upgrading: the first start migrat
 - `allbrain.core.merge` (`StateMerger`). It was internal; snapshots now store the complete state.
 
 ### Changed
+- **Better memory ranking:** `retrieve_memory` ranks by BM25 word relevance, weighted by kind and by finished work, and ignores function words such as "the" or "ve" in the query. `match_coverage` counts the remaining query words.
+- **Hint for weak matches:** when hardly any query word matches the stored notes, `retrieve_memory` returns `search.hint`, which suggests searching again in the language of the notes. The server instructions and the tool description give the same advice.
 - **Database schema 0014:** databases from 1.1.0 are at 0003, from 1.1.1 at 0004. The first start backs a SQLite file up as `<db>.bak-<timestamp>` and migrates it. A database whose history fails the integrity check is left unchanged, and the server says why it does not start.
 - **`doctor` and `status` no longer migrate:** they only read a local SQLite file, and exit with 1 when it still needs an upgrade.
 - **Commands use the git root:** a command started in a subfolder binds to the repository, not to the subfolder.
