@@ -2,7 +2,7 @@
 
 This roadmap outlines the targets for the upcoming versions, distinguishing between new features and technical debt reduction.
 
-## v1.2.0 — Prepared, not released yet
+## v1.2.0 (2026-12-30) — Shipped
 
 * Durable memories, path locks, agent messages and approvals (74 tools).
 * One-transaction schema upgrades to 0014, with read-only checks before them.
