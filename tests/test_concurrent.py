@@ -5,6 +5,7 @@ concurrent reads and limited concurrent writes without
 "database is locked" errors.
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -90,30 +91,63 @@ def test_concurrent_create_task(tmp_path: Path) -> None:
 def test_concurrent_read_during_write(tmp_path: Path) -> None:
     """1 thread writes while another reads — WAL allows reads during writes."""
     context = _shared_context(tmp_path)
+    first_write = threading.Event()
+    first_read = threading.Event()
+    writer_done = threading.Event()
+    errors: list[str] = []
 
     def _writer() -> int:
         count = 0
-        for i in range(200):
-            result = save_event_impl(context, type="file_modified", payload={"seq": i}, source="writer")
-            if result.ok:
-                count += 1
+        try:
+            for i in range(200):
+                result = save_event_impl(context, type="file_modified", payload={"seq": i}, source="writer")
+                if result.ok:
+                    count += 1
+                else:
+                    errors.append(f"writer seq={i} err={result.error}")
+                    break
+                if i == 0:
+                    first_write.set()
+                    # The other writes wait for a read, so that reads and writes really overlap.
+                    assert first_read.wait(timeout=30), "reader never finished its first read"
+        except Exception as exc:
+            errors.append(f"writer err={exc!r}")
+            raise
+        finally:
+            writer_done.set()
+            first_write.set()
         return count
 
-    def _reader() -> int:
-        total = 0
-        for _ in range(20):
-            events = context.repository.list_events(project_path=context.project_path)
-            total += len(events)
-        return total
+    def _reader() -> list[int]:
+        assert first_write.wait(timeout=30), "writer never signalled its first successful write"
+        counts: list[int] = []
+        try:
+            finished = False
+            while not finished:
+                finished = writer_done.is_set()  # checked before the read, so the last read sees every write
+                events = context.repository.list_events(
+                    project_path=context.project_path, type="file_modified", limit=500
+                )
+                counts.append(len(events))
+                first_read.set()
+        except Exception as exc:
+            errors.append(f"reader err={exc!r}")
+            raise
+        finally:
+            first_read.set()
+        return counts
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         w_future = pool.submit(_writer)
         r_future = pool.submit(_reader)
         written = w_future.result()
-        read_total = r_future.result()
+        counts = r_future.result()
 
+    assert not errors, f"errors: {errors[:5]}"
     assert written == 200
-    assert read_total > 0
+    assert counts[0] == 1
+    assert counts[-1] == 200
+    assert counts == sorted(counts), f"read counts went down: {counts}"
 
 
 def test_no_duplicate_event_ids(tmp_path: Path) -> None:

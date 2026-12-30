@@ -155,6 +155,10 @@ jobs:
         run: uv run allbrain start --help
       - name: Smoke test — installer runs without crash
         run: uv run python scripts/install_mcp_clients.py --help
+      - name: Smoke test — built wheel works outside the checkout
+        run: |
+          uv build --wheel
+          uv run python scripts/wheel_smoke.py "$(ls dist/*.whl)"
 
   broker-contracts:
     name: Experimental broker contracts
