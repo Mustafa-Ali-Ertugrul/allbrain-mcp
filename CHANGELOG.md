@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - Unreleased
+
+No database change: 1.2.0 and 1.2.1 can open the same database.
+
 ### Changed
 - **Notes in another language:** agents are told to write a `retrieve_memory` question in both languages in one query. `search.hint` gives the same advice.
+- **One `uv` version:** CI, the stress tests and the publish workflow all use uv 0.14.0. Releases were built with an older version than the one CI tested. The publish workflow also checks the checksum of uv and no longer reuses a cache from an earlier release.
+
+### Fixed
+- **Links and images on PyPI:** the README used relative links, which do not work on the PyPI project page. The page also gets links to the repository, documentation, changelog and issues. The test count and coverage figure that went out of date are gone.
+- **Internal reports in the source distribution:** the sdist shipped the whole `docs` folder, including internal reports with folder paths from a developer's computer. It now ships only the user guides, and the paths are removed from the repository's docs too. The wheel was not affected.
 
 ## [1.2.0] - 2026-12-30
 

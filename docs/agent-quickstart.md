@@ -2,7 +2,7 @@
 
 Ten-minute walkthrough for an agent (or a human guiding an agent) joining a
 project that uses AllBrain. All commands are MCP tool calls made from your
-client; there is no CLI wizard and no fake session closure in this release.
+client. `allbrain onboard` offers a guided setup instead of step 1.
 
 ## Before you start
 
@@ -14,7 +14,7 @@ client; there is no CLI wizard and no fake session closure in this release.
    uvx allbrain-agent-runtime install --opencode # OpenCode
    ```
 
-   See the [install section of the README](README.md#install-for-one-client)
+   See the [install section of the README](../README.md#install-for-one-client)
    for every supported client and `--all` / `--db-path` options.
 
 2. Restart your client so the new MCP server configuration loads.
@@ -148,12 +148,12 @@ capped.
   isolation, not an operating-system sandbox.
 - **Subagent tracing:** see [agent-tracing.md](agent-tracing.md) for the
   opt-in `_meta` labels, privacy boundaries, and example queries.
-- This release has no guided CLI wizard (`allbrain onboard`) and no fake
-  session closure.
+- **Guided setup:** `allbrain onboard` walks through client selection, install,
+  verification and a first event.
 
 ## What this quickstart is not
 
-- Not a replacement for [docs/setup.md](docs/setup.md) (manual client
+- Not a replacement for [setup.md](setup.md) (manual client
   configuration, shared vs isolated databases, troubleshooting).
 - Not an SLA or effectiveness claim: synthetic fixtures and pilots do not
   establish general effectiveness.

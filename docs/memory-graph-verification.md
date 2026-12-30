@@ -40,15 +40,15 @@ Latest run:
 - Write phase: 27.360277 seconds; 36.549338 saves/second.
 - Write-call latency: p50 199.44 ms; p95 399.94 ms; p99 702.88 ms.
 - Exact expected payload fields, invalid rejection, `PRAGMA integrity_check`: passed.
-- Raw result: `C:\Users\Ali\AppData\Local\Temp\opencode\allbrain-bounded-final-1000.json`.
-- Artifact directory: `C:\Users\Ali\AppData\Local\Temp\opencode\allbrain-bounded-1t38gmyl`.
+- Raw result: `<temp>\opencode\allbrain-bounded-final-1000.json`.
+- Artifact directory: `<temp>\opencode\allbrain-bounded-1t38gmyl`.
 
 This is one MCP server with concurrent in-flight requests, not eight independent server processes. Throughput excludes startup and readback. It is not a saturation ceiling, sustained multi-process benchmark, or proof of agent task quality. Hash-chain validity was not checked. `serverInfo.version=3.4.2` is the observed FastMCP metadata, not proof of the AllBrain package version.
 
 Reproduce on Windows from the project environment:
 
 ```powershell
-.venv\Scripts\python.exe scripts/mcp_bounded_stress.py --events 1000 --concurrency 8 --payload-bytes 200000 --output C:\Users\Ali\AppData\Local\Temp\opencode\allbrain-bounded.json
+.venv\Scripts\python.exe scripts/mcp_bounded_stress.py --events 1000 --concurrency 8 --payload-bytes 200000 --output <temp>\opencode\allbrain-bounded.json
 ```
 
 ## Verification gates
@@ -64,12 +64,12 @@ Reproduce on Windows from the project environment:
 - Two SDK integration tests passed with a temporary PATH wrapper adding `--no-sync` to `uv run`. Ordinary execution attempted to reinstall a locked live `allbrain.exe`. No live process was killed; the wrapper is validation-only, not a product fix. Windows subprocess teardown warnings remain observable.
 - Complete suite before the final explicit dense-encoder guard: 3,434 passed, 5 skipped, 80 warnings, 241.06 seconds, exit 0. The guard's reproducer then failed on the old assertion; after replacement with `ValueError`, 21 selected tests passed.
 - Final complete suite including the encoder guard: 3,435 passed, 5 skipped, 81 warnings, 373.93 seconds. Coverage across `src/allbrain`: 86.72% including branches (27,338 statements, 2,854 missed; 7,232 branches, 1,188 partial). The terminal report rounds this to 87%. Reloading the saved coverage data confirmed coverage exceeds 85%; `config_file=False` means the configured coverage threshold was not automatically enforced by this command.
-- Final run log: `C:\Users\Ali\.local\share\opencode\shell\2ea6dd98cc742a7dee4c8df5efb7a40c85f543b7\sh_19897df70001R4f14e62sMgs4a.out`. Coverage data: `C:\Users\Ali\AppData\Local\Temp\opencode\allbrain-full.coverage`. Coverage measures the current Python process, not separately launched MCP server processes.
+- Final run log: `<home>\.local\share\opencode\shell\2ea6dd98cc742a7dee4c8df5efb7a40c85f543b7\sh_19897df70001R4f14e62sMgs4a.out`. Coverage data: `<temp>\opencode\allbrain-full.coverage`. Coverage measures the current Python process, not separately launched MCP server processes.
 
 The coverage workaround can be reproduced without editing dependencies:
 
 ```powershell
-.venv\Scripts\python.exe -c "import coverage, pytest; c=coverage.Coverage(source_dirs=['src/allbrain'],data_file=r'C:\Users\Ali\AppData\Local\Temp\opencode\allbrain-full.coverage',config_file=False,branch=True); c.start(); code=pytest.main(['tests','-q','-p','no:pytest_cov']); c.stop(); c.save(); c.report(); raise SystemExit(code)"
+.venv\Scripts\python.exe -c "import coverage, pytest; c=coverage.Coverage(source_dirs=['src/allbrain'],data_file=r'<temp>\opencode\allbrain-full.coverage',config_file=False,branch=True); c.start(); code=pytest.main(['tests','-q','-p','no:pytest_cov']); c.stop(); c.save(); c.report(); raise SystemExit(code)"
 ```
 
 SDK tests still require a validation environment where `uv run` does not attempt to replace a running executable. This run used a temporary PATH wrapper to add `--no-sync`; setting `UV_NO_SYNC` on the parent alone did not work because MCP stdio filters inherited environment variables. A normal bare suite in the busy live checkout is not claimed to pass without that wrapper.

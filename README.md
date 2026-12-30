@@ -9,9 +9,9 @@ One brain. Many agents. One shared memory.
 ![License](https://img.shields.io/pypi/l/allbrain-agent-runtime)
 ![Ruff](https://img.shields.io/badge/ruff-passing-22b455)
 
-![AllBrain Agent Runtime banner](docs/images/banner.svg)
+![AllBrain Agent Runtime banner](https://raw.githubusercontent.com/Mustafa-Ali-Ertugrul/allbrain-mcp/main/docs/images/banner.svg)
 
-![demo](docs/images/demo.svg)
+![demo](https://raw.githubusercontent.com/Mustafa-Ali-Ertugrul/allbrain-mcp/main/docs/images/demo.svg)
 
 ## Without AllBrain vs with AllBrain
 
@@ -77,7 +77,7 @@ Record explicit relationships using `save_event(type="knowledge_relation_asserte
 
 Retract an assertion without deleting history using `save_event(type="knowledge_relation_retracted", payload={"source_event_id": "<assertion-id>", "valid_from": "2026-02-01T00:00:00Z"})`; the source must be an assertion in the same project. Assertions default to `cardinality="many"`; explicitly set `cardinality="one"` for single-valued facts. Concurrent differing values conflict only when both assertions are single-valued. Graph/context/conflict responses retain source evidence and report the exact knowledge-relation pair count, a 1,000-pair output limit, and truncation metadata. Conflicts require manual review; no automatic truth resolution.
 
-Verification evidence, MCP load measurements, and limitations: [initial verification](docs/memory-graph-verification.md), [follow-up verification](docs/memory-followup-verification.md), [real local encoder benchmark](docs/semantic-memory-benchmark.md), [ten-session coding pilot](docs/agent-memory-pilot.md). Synthetic fixtures and the uncontrolled pilot do not establish general effectiveness.
+Verification evidence, MCP load measurements, and limitations: [initial verification](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/memory-graph-verification.md), [follow-up verification](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/memory-followup-verification.md), [real local encoder benchmark](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/semantic-memory-benchmark.md), [ten-session coding pilot](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/agent-memory-pilot.md). Synthetic fixtures and the uncontrolled pilot do not establish general effectiveness.
 
 ## 30-second demo
 
@@ -96,7 +96,7 @@ uv run allbrain start --project . --agent agent-b
 #   resume_project()
 ```
 
-See [`examples/two_agent_sqlite_pilot.py`](examples/two_agent_sqlite_pilot.py) for a full two-agent workflow with conflict detection and replay verification.
+See [`examples/two_agent_sqlite_pilot.py`](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/examples/two_agent_sqlite_pilot.py) for a full two-agent workflow with conflict detection and replay verification.
 
 ## Install for one client
 
@@ -206,7 +206,7 @@ uv run allbrain onboard
 
 It walks you through client selection, install, verification, and your first event step by step.
 
-See the [full setup guide](docs/setup.md) for manual config, troubleshooting, and shared-vs-isolated databases.
+See the [full setup guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/setup.md) for manual config, troubleshooting, and shared-vs-isolated databases.
 
 ## First memory save
 
@@ -296,7 +296,7 @@ source filtering was added.
 * **Security:** programs planted in a repository are not run, `orjson` is gone, and quarantine and redaction cover more cases.
 * **Better recall:** resume starts from the most recent task, and search works for non-English text.
 
-Upgrading from 1.1.x migrates the database, and older versions cannot open it afterwards. Read the [upgrade guide](docs/upgrade.md) first.
+Upgrading from 1.1.x migrates the database, and older versions cannot open it afterwards. Read the [upgrade guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/upgrade.md) first.
 
 ## What's New in v1.1.0
 
@@ -321,7 +321,7 @@ Upgrading from 1.1.x migrates the database, and older versions cannot open it af
 * **Backward Compatibility Shims:** Root imports (`allbrain.<module>`) remain functional with `DeprecationWarning` and are slated for removal in `v2.0.0`.
 
 ### 2. High-Performance Benchmarks & FastMCP Engine
-* **Cold Startup:** $\le 0.11$s server initialization.
+* **Cold Startup:** ≤ 0.11 s server initialization.
 * **Throughput:** 277–371+ eps across varying payload sizes on local SQLite WAL.
 * **Snapshot Generation:** 0.091s for 10,000 events.
 * **Memory Footprint:** ~150 MB RSS peak under concurrent load.
@@ -335,34 +335,34 @@ Upgrading from 1.1.x migrates the database, and older versions cannot open it af
 ## Community
 
 - **Issues** — bug reports and feature requests via [issue templates](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/issues/new/choose)
-- **Changelog** — every release documented in [CHANGELOG.md](CHANGELOG.md)
+- **Changelog** — every release documented in [CHANGELOG.md](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/CHANGELOG.md)
 - **Releases** — tagged, tested builds on [GitHub Releases](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/releases) and [PyPI](https://pypi.org/project/allbrain-agent-runtime/)
-- **Contributing** — see [CONTRIBUTING.md](CONTRIBUTING.md); PRs welcome, `make ci-local` before opening one
+- **Contributing** — see [CONTRIBUTING.md](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/CONTRIBUTING.md); PRs welcome, `make ci-local` before opening one
 
 ## Data lifecycle and security
 
 AllBrain stores events, sessions, and audit logs in local SQLite. Data never leaves your machine. Credential-like values are redacted before storage.
 
-- [Data lifecycle](docs/data-lifecycle.md) — what is stored, retention, cleanup, restore
-- [Uninstall guide](docs/uninstall.md) — remove AllBrain from clients and delete data
+- [Data lifecycle](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/data-lifecycle.md) — what is stored, retention, cleanup, restore
+- [Uninstall guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/uninstall.md) — remove AllBrain from clients and delete data
 
 ## Advanced docs
 
-- [Full setup guide](docs/setup.md) — all clients, shared vs isolated databases, troubleshooting
-- [Custom agent integration](docs/custom-agent-integration.md) — use AllBrain from any MCP client
-- [Python SDK](packages/allbrain-sdk/README.md) — typed async client (experimental)
-- [Architecture](docs/ARCHITECTURE.md) — event sourcing, reducers, stream ordering, pipeline, bounded contexts
-- [Storage backends](docs/database_scaling_policy.md) — SQLite vs PostgreSQL vs queue adapters
-- [Package maturity](docs/package-maturity.md) — production core vs opt-in vs experimental packages
-- [Multi-agent pilot](docs/two-agent-pilot.md) — two-agent workflow walkthrough
-- [Upgrade guide](docs/upgrade.md) — migrations, rollback, breaking changes
-- [Community examples](docs/community-examples.md) — real user setups, terminal output, workflows
+- [Full setup guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/setup.md) — all clients, shared vs isolated databases, troubleshooting
+- [Custom agent integration](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/custom-agent-integration.md) — use AllBrain from any MCP client
+- [Python SDK](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/packages/allbrain-sdk/README.md) — typed async client (experimental)
+- [Architecture](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/ARCHITECTURE.md) — event sourcing, reducers, stream ordering, pipeline, bounded contexts
+- [Storage backends](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/database_scaling_policy.md) — SQLite vs PostgreSQL vs queue adapters
+- [Package maturity](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/package-maturity.md) — production core vs opt-in vs experimental packages
+- [Multi-agent pilot](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/two-agent-pilot.md) — two-agent workflow walkthrough
+- [Upgrade guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/upgrade.md) — migrations, rollback, breaking changes
+- [Community examples](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/community-examples.md) — real user setups, terminal output, workflows
 
 ## Status
 
-- Latest complete local suite (Windows): 5,283 passed, 21 skipped
+- Full test suite runs in CI on Linux and Windows for every push to main
 - 74 tools in full profile
 - stdio FastMCP handshake verified
 - Python 3.12 & 3.13 (CI matrix)
-- Coverage: 86.54% (enforced threshold 84%)
-- Released under [MIT](LICENSE) · all releases are reproducible from the tagged source
+- Coverage: at least 84%, enforced in CI
+- Released under [MIT](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/LICENSE) · all releases are reproducible from the tagged source

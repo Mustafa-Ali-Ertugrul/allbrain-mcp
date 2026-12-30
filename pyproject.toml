@@ -1,6 +1,6 @@
 [project]
 name = "allbrain-agent-runtime"
-version = "1.2.0"
+version = "1.2.1"
 description = "Event-sourced memory and orchestration server for multi-agent AI systems"
 authors = [{ name = "Mustafa Ali Ertuğrul", email = "mustafali1230@hotmail.com" }]
 keywords = ["mcp", "agent", "multi-agent", "orchestration", "memory", "event-sourcing", "ai"]
@@ -31,6 +31,12 @@ dependencies = [
     "uuid6>=2024.7.10,<2025.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp"
+Documentation = "https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/setup.md"
+Changelog = "https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/issues"
+
 [project.optional-dependencies]
 semantic = [
     "sentence-transformers>=5.1.1,<6.0",
@@ -59,14 +65,30 @@ allbrain-sdk = { workspace = true }
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "src",
-  "README.md",
-  "LICENSE",
-  "pyproject.toml",
-  "uv.lock",
-  "docs",
-  "examples",
-  "packages/allbrain-sdk/src",
+  "/src",
+  "/README.md",
+  "/LICENSE",
+  "/CHANGELOG.md",
+  "/pyproject.toml",
+  "/uv.lock",
+  "/examples",
+  "/packages/allbrain-sdk/src",
+  "/packages/allbrain-sdk/README.md",
+  "/packages/allbrain-sdk/pyproject.toml",
+  # Docs are listed one by one so that a new internal report is not shipped by accident.
+  "/docs/images",
+  "/docs/ARCHITECTURE.md",
+  "/docs/agent-quickstart.md",
+  "/docs/agent-tracing.md",
+  "/docs/community-examples.md",
+  "/docs/custom-agent-integration.md",
+  "/docs/data-lifecycle.md",
+  "/docs/database_scaling_policy.md",
+  "/docs/package-maturity.md",
+  "/docs/setup.md",
+  "/docs/two-agent-pilot.md",
+  "/docs/uninstall.md",
+  "/docs/upgrade.md",
 ]
 exclude = [
   "/.opencode",
@@ -150,7 +172,7 @@ dev = [
 ]
 
 [tool.bumpversion]
-current_version = "1.2.0"
+current_version = "1.2.1"
 allow_dirty = false
 commit = false
 tag = false

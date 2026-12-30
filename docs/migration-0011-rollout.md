@@ -5,7 +5,7 @@
 `0011_message_receipts` to a live AllBrain SQLite database.
 **Status of this document:** prepared by reading the code at the revision
 named in §8; rehearsed on a synthetic 0010 database on 2026-12-12 (all
-databases under `C:\Users\Ali\AppData\Local\Temp\opencode\rehearsal-0011\`;
+databases under `<temp>\opencode\rehearsal-0011\`;
 no real database touched — see rehearsal-log.md). Sections rehearsed, all
 passing: §3 guard, §3.1, §3.2, §3.3, §3.4, §3.5, §4 (incl. pytest),
 §5 normal path, §6.1, §6.2, §6.3, §7.1, §7.2; §6.4 was substituted with a
@@ -91,7 +91,7 @@ write call `init_db`.
   `C:\ABMCP\.allbrain.db` or any `*.db` inside the repository working tree
   unless `ALLBRAIN_ALLOW_LIVE_MIGRATION=1` is set (an already-at-head
   protected DB opens without migrating). The default path
-  `%USERPROFILE%\.allbrain\allbrain.db` (`~/.allbrain/allbrain.db` on
+  `<home>\.allbrain\allbrain.db` (`~/.allbrain/allbrain.db` on
   POSIX; `APP_DIR_NAME`/`DB_FILE_NAME` in `config.py`) is not in the
   protected list. Know which case your target is before §5.
 
@@ -118,7 +118,7 @@ the absolute path of the checkout whose code will run against the live DB,
 record `git -C "<REPO_PATH>" rev-parse HEAD` in the rollout log (§8), and
 use `uv run --project "<REPO_PATH>"` for every `uv run` in this document.
 Confirm which worktree the OpenCode runtime actually launches from — it may
-be a different worktree (`C:\Users\Ali\AllBrain MCP-runtime`) than
+be a different worktree (`<runtime-worktree>`) than
 `<REPO_PATH>`. The code that runs against the live DB must contain migration
 0011 (`0011_message_receipts`); a worktree without it will refuse to start
 against a 0011 database with an Alembic revision error.

@@ -54,7 +54,7 @@ part of measurement. A new output path is required if preserving an earlier repo
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 $env:HF_HUB_OFFLINE = '1'
-& 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-env/Scripts/python.exe' scripts/semantic_memory_benchmark.py --model-path 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-multilingual-model' --output 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-benchmark.json' --repeats 3
+& '<temp>/opencode/allbrain-semantic-env/Scripts/python.exe' scripts/semantic_memory_benchmark.py --model-path '<temp>/opencode/allbrain-multilingual-model' --output '<temp>/opencode/allbrain-semantic-benchmark.json' --repeats 3
 ```
 
 Model: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`.
@@ -93,7 +93,7 @@ psutil process, socket denial, repeated-pass stability, report preservation, and
 
 Recorded successful measurement: command above, `BENCHMARK_EXIT=0` (**kesin**, captured command output).
 Exactly-one-run, pre-run fixture freeze, and no tuning are operator/session attestations, not audited counters.
-Report: `C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-benchmark.json`, 35,484 bytes.
+Report: `<temp>/opencode/allbrain-semantic-benchmark.json`, 35,484 bytes.
 V1 harness and fixture SHA256 were rechecked immediately after measurement; both matched then.
 The harness changed for provenance hardening afterward; the fixture and original report remain unchanged.
 
@@ -137,7 +137,7 @@ Queries SHA256: `468d635cc4ebacbcad4ab7d51bf17214e98066c3c9429b1e7c1bfa6876ad539
 
 ## Supplementary provenance (post-run attestation; not original capture)
 
-Artifact: `C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-benchmark-provenance.json`.
+Artifact: `<temp>/opencode/allbrain-semantic-benchmark-provenance.json`.
 Created separately, without loading the model or running dense/lexical retrieval. Original report preserved.
 This records current bytes and imported paths only: it cannot prove original tokenizer/configuration bytes
 or original process imports. Reviewer confirmation of original `PYTHONPATH` is external review evidence,
@@ -146,7 +146,7 @@ not a fact inferred from the supplementary hashes.
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 $env:HF_HUB_OFFLINE = '1'
-& 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-env/Scripts/python.exe' scripts/semantic_memory_benchmark.py --model-path 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-multilingual-model' --attest-report 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-benchmark.json' --output 'C:/Users/Ali/AppData/Local/Temp/opencode/allbrain-semantic-benchmark-provenance.json'
+& '<temp>/opencode/allbrain-semantic-env/Scripts/python.exe' scripts/semantic_memory_benchmark.py --model-path '<temp>/opencode/allbrain-multilingual-model' --attest-report '<temp>/opencode/allbrain-semantic-benchmark.json' --output '<temp>/opencode/allbrain-semantic-benchmark-provenance.json'
 ```
 
 `ATTESTATION_EXIT=0`; `capture_kind=post_run_attestation_not_original_capture`; `measurement_rerun=false`.

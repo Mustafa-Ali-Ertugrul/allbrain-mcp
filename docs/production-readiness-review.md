@@ -2,7 +2,7 @@
 
 > **Date:** 2026-11-29 (Sun)
 > **Scope:** docs-only review of verified controls and explicit limits.
-> **Worktree:** `C:\Users\Ali\OneDrive\Masaüstü\AllBrain MCP`; recovery reference
+> **Worktree:** `<repo>`; recovery reference
 > `.recovery/allbrain-mcp-usability-a1f836e` (read-only, not modified).
 > **Changes made:** none to code, config, Git, or the live DB. This file is the only
 > artifact added. `plans/allbrain-mcp-usability.md` was inspected and intentionally

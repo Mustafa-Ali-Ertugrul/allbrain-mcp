@@ -21,7 +21,7 @@ P07 failed the new-subtree nested-null case: override `{"c":{"x":null,"y":2}}` w
 Prepared run directory:
 
 ```text
-C:\Users\Ali\AppData\Local\Temp\opencode\agent-memory-pilot-vw8dp0i2
+<temp>\opencode\agent-memory-pilot-vw8dp0i2
 ```
 
 Each task directory contains `BRIEF.md`, `solution.py`, and `.memory/`. `prepared.json` contains raw seed MCP replies, initialized server/protocol versions, event IDs, all starter grader outputs, dependency versions, and manifest SHA-256. `dispatches.json` records actual session IDs and timestamps; `results.json` preserves the first hidden grading, raw MCP reads/outcomes, and solution hashes. A controller smoke retrieval succeeded for P01; it does not count as agent memory usage.

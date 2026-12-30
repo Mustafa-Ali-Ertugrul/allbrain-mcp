@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  UV_VERSION: "0.6.x"
+  UV_VERSION: "0.14.0"
   PYTHON_VERSION: "3.13"
   # Hosted-runner tail latency fluctuates: p50 swings 0.19–0.28s run-to-run
   # on the same commit. Nightlies #25-#29 repeatedly breach a 0.500s p95 gate

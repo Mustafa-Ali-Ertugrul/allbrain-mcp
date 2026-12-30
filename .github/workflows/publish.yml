@@ -28,7 +28,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UV_VERSION: "0.6.x"
+  UV_VERSION: "0.14.0"
+  # setup-uv only knows the checksums of older uv versions. Update this together with UV_VERSION.
+  UV_CHECKSUM: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
   PYTHON_VERSION: "3.13"
 
 jobs:
@@ -50,6 +52,7 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
 
@@ -153,8 +156,9 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ env.PYTHON_VERSION }}
-          enable-cache: true
+          enable-cache: false
 
       - name: Download dist artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -169,6 +173,7 @@ jobs:
           if uv pip install --dry-run --python "$(which python)" \
             --default-index https://test.pypi.org/simple/ \
             --no-deps \
+            --refresh \
             "allbrain-agent-runtime==${version}" 2>/dev/null; then
             echo "exists=true" >> $GITHUB_OUTPUT
             echo "Version ${version} already exists on TestPyPI — skipping publish"
@@ -239,8 +244,9 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_CHECKSUM }}
           python-version: ${{ env.PYTHON_VERSION }}
-          enable-cache: true
+          enable-cache: false
 
       - name: Download dist artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -254,6 +260,7 @@ jobs:
           version="${{ needs.build-and-validate.outputs.version }}"
           if uv pip install --dry-run --python "$(which python)" \
             --no-deps \
+            --refresh \
             "allbrain-agent-runtime==${version}" 2>/dev/null; then
             echo "exists=true" >> $GITHUB_OUTPUT
             echo "Version ${version} already exists on PyPI — skipping publish"
