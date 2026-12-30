@@ -514,11 +514,12 @@ class EventRepository:
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int = 50,
+        _session: DbSession | None = None,
     ) -> list[EventRead]:
-        project = self.projects.get_project_by_path(project_path)
+        project = self.projects.get_project_by_path(project_path, _session=_session)
         if project is None:
             return []
-        with open_session(self.engine) as db:
+        with read_session(self.engine, _session) as db:
             statement = _apply_event_filters(
                 select(Event).where(Event.project_id == project.id, _active_clause(db)),
                 session_id=session_id,
@@ -696,18 +697,25 @@ class EventRepository:
         return list(reversed(visible))
 
     def list_graph_events(
-        self, *, project_path: str | Path | None, batch_size: int = 500
+        self,
+        *,
+        project_path: str | Path | None,
+        batch_size: int = 500,
+        _session: DbSession | None = None,
     ) -> tuple[list[EventRead], int]:
         if type(batch_size) is not int or not 1 <= batch_size <= 5000:
             raise UserInputError("batch_size must be an integer between 1 and 5000")
         events: list[EventRead] = []
         scanned = 0
         canonical_path = self.projects.resolve_project_path(project_path)
-        with open_session(self.engine) as db:
-            if self.engine.dialect.name == "sqlite":
-                db.connection().exec_driver_sql("BEGIN")
-            else:
-                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        with read_session(self.engine, _session) as db:
+            # The caller's transaction is already open: SQLite refuses a second BEGIN and
+            # PostgreSQL a new isolation level, and the write lock keeps other writers out.
+            if _session is None:
+                if self.engine.dialect.name == "sqlite":
+                    db.connection().exec_driver_sql("BEGIN")
+                else:
+                    db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             project = resolve_project_by_key(db, canonical_path)
             if project is None:
                 return [], 0

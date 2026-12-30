@@ -61,12 +61,14 @@ def capture_knowledge_graph(
     hops: int = 1,
     as_of: datetime | None = None,
     exclude_audit: bool = False,
+    _session: Any | None = None,
 ) -> dict[str, Any]:
     promoted: set[str] | None = None
     if full_history:
         events, scanned = context.repository.events.list_graph_events(
             project_path=context.project_path,
             batch_size=min(limit, 500),
+            _session=_session,
         )
         window_full = False
     else:
@@ -75,16 +77,18 @@ def capture_knowledge_graph(
                 project_path=context.project_path,
                 limit=limit,
                 exclude_types=set(_AUDIT_EVENT_TYPES),
+                _session=_session,
             )
         else:
             events = context.repository.list_visible_events(
                 project_path=context.project_path,
                 limit=limit,
+                _session=_session,
             )
         scanned = len(events)
         window_full = len(events) == limit
         if any(event.quarantined for event in events):
-            promoted = context.repository.get_promoted_event_ids(project_path=context.project_path)
+            promoted = context.repository.get_promoted_event_ids(project_path=context.project_path, _session=_session)
     graph = build_knowledge_graph(
         events,
         entity=entity,
@@ -117,7 +121,7 @@ def query_knowledge_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResu
 
 
 def _competing_edges(
-    context: BrainContext, relation: KnowledgeRelation
+    context: BrainContext, relation: KnowledgeRelation, _session: Any | None = None
 ) -> tuple[dict[str, Any] | None, list[str], str | None]:
     """Return the identical active edge, the edges to retract, and when a later edge takes over."""
 
@@ -129,6 +133,7 @@ def _competing_edges(
             entity=relation.subject,
             predicate=relation.predicate,
             as_of=moment,
+            _session=_session,
         )
         return [
             edge
@@ -168,7 +173,7 @@ def upsert_relation_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     iso_time = relation.valid_from.isoformat()
     # Read the current edges inside the write lock: two agents writing at once must see each other's edge.
     with open_write_session(context.repository.engine) as db:
-        same_edge, retract_source_ids, valid_to = _competing_edges(context, relation)
+        same_edge, retract_source_ids, valid_to = _competing_edges(context, relation, _session=db)
         payload = {
             "subject": relation.subject,
             "predicate": relation.predicate,

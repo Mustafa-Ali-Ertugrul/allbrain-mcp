@@ -19,6 +19,7 @@ from allbrain.domains.collaboration.agents.queues import SQLiteTaskQueue
 from allbrain.domains.collaboration.workflow.models import TaskNode
 from allbrain.models.entities import Session, utc_now
 from allbrain.server.queueing import QueueCoordinator
+from allbrain.server.tools.knowledge_graph import capture_knowledge_graph, upsert_relation_impl
 from allbrain.storage import BrainRepository, create_engine_for_url, init_db
 from allbrain.storage.database import open_session
 from tests._helpers import make_context_from_repo, service_url
@@ -228,6 +229,14 @@ def test_postgres_writers_in_two_processes_take_turns(tmp_path: Path, monkeypatc
                 )
             )
             assert sum(bool(lock["acquired"]) for lock in locks) == 1
+            edges = both(
+                lambda index, subject=f"app-{number}": upsert_relation_impl(
+                    contexts[index], subject=subject, predicate="uses", object=f"db-{index}", cardinality="one"
+                )
+            )
+            assert all(edge.ok for edge in edges), edges
+            graph = capture_knowledge_graph(contexts[0], limit=500, full_history=True, entity=f"app-{number}")
+            assert len([edge for edge in graph["relations"] if edge["valid_to"] is None]) == 1, graph["relations"]
         integrity = contexts[0].repository.verify_integrity(root)
         assert integrity["ok"], integrity
     finally:

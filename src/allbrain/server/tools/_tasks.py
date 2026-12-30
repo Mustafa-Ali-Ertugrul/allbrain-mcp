@@ -51,7 +51,7 @@ def load_known_tasks(
         raise UserInputError("project does not exist")
     if include_quarantined:
         events = context.repository.list_events(
-            project_path=context.project_path, types=TASK_EVENT_TYPES, limit=sys.maxsize
+            project_path=context.project_path, types=TASK_EVENT_TYPES, limit=sys.maxsize, _session=_session
         )
     else:
         events = context.repository.list_visible_events(

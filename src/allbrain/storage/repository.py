@@ -212,6 +212,7 @@ class BrainRepository:
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int = 50,
+        _session: DbSession | None = None,
     ) -> list[EventRead]:
         return self.events.list_events(
             project_path=project_path,
@@ -226,6 +227,7 @@ class BrainRepository:
             since=since,
             until=until,
             limit=limit,
+            _session=_session,
         )
 
     def get_promoted_event_ids(self, *, project_path: str | Path | None, _session: DbSession | None = None) -> set[str]:
