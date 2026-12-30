@@ -272,9 +272,10 @@ by `score`.
 
 Recall requires at least one shared normalized word; it does not expand
 synonyms or translate queries. When hardly any query word matches,
-`search.hint` suggests asking again in the language of the notes. The event limit selects the latest visible
-records, not complete task histories. Increase it when earlier task context
-is missing. Quarantined content is excluded until a valid same-project
+`search.hint` suggests asking again with the question in both languages in
+one query. The event limit selects the latest visible records, not complete
+task histories. Increase it when earlier task context is missing. Quarantined
+content is excluded until a valid same-project
 promotion is recorded. Stored session summaries with hidden source events
 are withheld conservatively, including older summaries created before
 source filtering was added.

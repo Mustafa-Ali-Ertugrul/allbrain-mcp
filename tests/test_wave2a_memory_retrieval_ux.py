@@ -417,8 +417,9 @@ def test_retrieve_memory_reports_lexical_miss_with_stored_counts(tmp_path: Path)
         "matched": {"project": 0},
         "stored_active": {"project": 1},
         "hint": (
-            "Few query words match the stored notes. If the notes are in another language, search again in that "
-            "language, with exact names such as files, error texts, or identifiers."
+            "Few query words match the stored notes. If the query is in one language and the notes may be in another, "
+            "search again with both languages in one query. Otherwise use exact names such as files, error texts, or "
+            "identifiers."
         ),
     }
 

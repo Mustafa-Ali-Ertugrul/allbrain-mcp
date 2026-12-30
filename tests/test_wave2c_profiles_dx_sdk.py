@@ -72,7 +72,10 @@ def test_fastmcp_instructions_content(tmp_path: Path) -> None:
     assert "claim_paths" in coding_instr
     assert "send_message" in coding_instr
     assert "allbrain://schema/events" in coding_instr
-    assert "Write `retrieve_memory` queries in the language of the stored notes." in coding_instr
+    assert (
+        "`retrieve_memory` compares words: if the notes may be in another language than the question, "
+        "write the question in both languages in one query."
+    ) in coding_instr
 
     ctx = make_context(tmp_path)
     server = create_mcp_server(ctx, tool_profile="coding")

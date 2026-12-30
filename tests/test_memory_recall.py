@@ -408,7 +408,7 @@ def test_retrieve_memory_tool_description_guides_query_language(tmp_path: Path) 
     finally:
         context.repository.close()
 
-    assert "language of the stored notes" in description
+    assert "both languages in one query" in description
     assert "exact names" in description
     assert 'search["hint"]' in description
 
@@ -777,8 +777,8 @@ def test_turkish_query_matches_turkish_content() -> None:
 
 
 _FEW_MATCHES_HINT = (
-    "Few query words match the stored notes. If the notes are in another language, search again in that language, "
-    "with exact names such as files, error texts, or identifiers."
+    "Few query words match the stored notes. If the query is in one language and the notes may be in another, search "
+    "again with both languages in one query. Otherwise use exact names such as files, error texts, or identifiers."
 )
 
 

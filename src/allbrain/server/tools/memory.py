@@ -45,8 +45,8 @@ _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
 _WEAK_MATCH_COVERAGE = 0.2
 _FEW_MATCHES_HINT = (
-    "Few query words match the stored notes. If the notes are in another language, search again in that language, "
-    "with exact names such as files, error texts, or identifiers."
+    "Few query words match the stored notes. If the query is in one language and the notes may be in another, search "
+    "again with both languages in one query. Otherwise use exact names such as files, error texts, or identifiers."
 )
 
 # ``get_file_history_impl`` ignores these self-generated tool audit events when
@@ -764,7 +764,7 @@ def _few_matches_hint(
     event_items_searched: bool,
     stored_active: object,
 ) -> str | None:
-    """Advise another query language only when notes were searched and the words, not a filter, missed them."""
+    """Advise a bilingual query only when notes were searched and the words, not a filter, missed them."""
     words = set(filter_query_tokens(_tokens(opts["query"])))
     coverages = [float(str(item.get("match_coverage", 0.0))) for item in event_workflows]
     # Failure patterns carry no coverage, and one word of their fixed prefix is enough for a hit.
@@ -786,8 +786,8 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     searched, how many records matched per scope, and how many active records
     are stored per scope so an empty result set can be interpreted correctly.
     ``search["hint"]`` appears for a weak lexical match and suggests searching
-    again in the language of the stored notes. ``outcome_hints`` covers both
-    sources once per record.
+    again with the question in both languages in one query. ``outcome_hints``
+    covers both sources once per record.
     """
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -1032,9 +1032,9 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
 
         Durable records appear only in ``memories``; ``similar_workflows`` holds event-derived
         items. ``outcome_hints`` covers durable and workflow records without duplicates.
-        Search compares words, so write the query in the language of the stored notes and include
-        exact names such as files, error texts, or identifiers. A weak lexical match returns
-        ``search["hint"]`` with this advice.
+        Search compares words: if the notes may be in another language than the question, write the
+        question in both languages in one query. Include exact names such as files, error texts, or
+        identifiers. A weak lexical match returns ``search["hint"]`` with this advice.
         """
         return retrieve_memory_impl(
             context,
