@@ -416,6 +416,10 @@ def test_retrieve_memory_reports_lexical_miss_with_stored_counts(tmp_path: Path)
         "scopes_searched": ["project"],
         "matched": {"project": 0},
         "stored_active": {"project": 1},
+        "hint": (
+            "Few query words match the stored notes. If the notes are in another language, search again in that "
+            "language, with exact names such as files, error texts, or identifiers."
+        ),
     }
 
     hit = retrieve_memory_impl(context, query="observability", scope="project", top_k=5)
@@ -646,6 +650,16 @@ def test_context_pack_excludes_audit_window_fallback_signals_and_max_tokens(tmp_
     ):
         assert required_key in trimmed
     assert len(json.dumps(trimmed, default=str)) < len(json.dumps(pack, default=str))
+
+
+def test_edge_mentions_path_folds_case_only_on_windows(monkeypatch) -> None:
+    monkeypatch.setattr(memory_tools.os, "name", "nt")
+    assert memory_tools._edge_mentions_path({"subject": "Src/Service.py"}, "src/service.py")
+    assert memory_tools._edge_mentions_path({"object": "SRC/service.py/utils.py"}, "src/service.py")
+    assert not memory_tools._edge_mentions_path({"object": "src/service.py2"}, "src/service.py")
+
+    monkeypatch.setattr(memory_tools.os, "name", "posix")
+    assert not memory_tools._edge_mentions_path({"subject": "Src/Service.py"}, "src/service.py")
 
 
 def test_get_file_history_graph_cached_until_new_event(tmp_path: Path, monkeypatch) -> None:

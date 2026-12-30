@@ -410,6 +410,7 @@ def test_retrieve_memory_tool_description_guides_query_language(tmp_path: Path) 
 
     assert "language of the stored notes" in description
     assert "exact names" in description
+    assert 'search["hint"]' in description
 
 
 def test_normalize_event_workflow_preserves_source_scope() -> None:
@@ -773,3 +774,207 @@ def test_turkish_query_matches_turkish_content() -> None:
     ranked = retriever.retrieve_similar_workflows("kimlik dogrulama cozumu", top_k=1)
 
     assert _score(ranked[0]) > 0.7
+
+
+_FEW_MATCHES_HINT = (
+    "Few query words match the stored notes. If the notes are in another language, search again in that language, "
+    "with exact names such as files, error texts, or identifiers."
+)
+
+
+def test_retrieve_memory_weak_match_gives_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_weak", "goal": "alpha beta gamma delta epsilon"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="alpha one two three four", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["similar_workflows"][0]["match_coverage"] == 0.2
+    assert result.data["search"]["hint"] == _FEW_MATCHES_HINT
+
+
+def test_retrieve_memory_unmatched_event_search_gives_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_stored", "goal": "alpha beta"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="zebra", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["similar_workflows"] == []
+    assert result.data["search"]["hint"] == _FEW_MATCHES_HINT
+
+
+def test_retrieve_memory_good_match_has_no_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_good", "goal": "alpha beta gamma delta epsilon"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="alpha beta gamma", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["similar_workflows"][0]["match_coverage"] > 0.2
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_durable_hit_has_no_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context,
+        kind="fact",
+        title="Recovery runbook",
+        content="Recovery worker flushes writes.",
+    )
+    assert saved.ok, saved.error
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_weak", "goal": "one"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="recovery one two three four", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["memories"]
+    assert result.data["similar_workflows"][0]["match_coverage"] == 0.2
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_empty_project_has_no_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+
+    result = retrieve_memory_impl(context, query="alpha beta gamma")
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["memories"] == []
+    assert result.data["similar_workflows"] == []
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_dense_backend_has_no_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Encoder:
+        def encode(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="task_created",
+        payload={"task_id": "task_dense", "goal": "car repair"},
+        agent_id="codex",
+    ).ok
+    monkeypatch.setenv("ALLBRAIN_MEMORY_BACKEND", "dense")
+    monkeypatch.setattr("allbrain.server.tools.memory.load_local_encoder", lambda: Encoder())
+
+    result = retrieve_memory_impl(context, query="vehicle", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["retrieval_backend"] == "dense"
+    assert result.data["similar_workflows"][0]["match_coverage"] == 0.0
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_failure_pattern_hit_has_no_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="failure",
+        payload={"error": "SQLite database locked", "root_cause": "missing busy_timeout"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="busy_timeout", kind="failure_pattern", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["failure_patterns"]
+    assert result.data["similar_workflows"] == []
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_failure_pattern_miss_gives_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="failure",
+        payload={"error": "SQLite database locked", "root_cause": "missing busy_timeout"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="zebra", kind="failure_pattern", top_k=5)
+
+    assert result.ok is True, result.error
+    assert result.data is not None
+    assert result.data["failure_patterns"] == []
+    assert result.data["similar_workflows"] == []
+    assert result.data["search"]["hint"] == _FEW_MATCHES_HINT
+
+
+@pytest.mark.parametrize("filters", [{"file_path": "src/other.py"}, {"since": "2099-01-01"}, {"kind": "decision"}])
+def test_retrieve_memory_filtered_out_note_gives_no_hint(tmp_path: Path, filters: dict[str, str]) -> None:
+    context = make_context(tmp_path)
+    saved = remember_impl(
+        context, kind="fact", title="Auth rules", content="Tokens expire daily.", files=["src/auth.py"]
+    )
+    assert saved.ok, saved.error
+
+    result = retrieve_memory_impl(context, query="auth", **filters)
+
+    assert result.ok is True, result.error
+    assert result.data["memories"] == []
+    assert "hint" not in result.data["search"]
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload", "kind"),
+    [
+        ("file_modified", {"path": "src/app.py"}, None),
+        ("task_created", {"task_id": "task_only", "goal": "alpha beta"}, "failure_pattern"),
+    ],
+)
+def test_retrieve_memory_gives_no_hint_when_no_searched_kind_is_stored(
+    tmp_path: Path, event_type: str, payload: dict[str, str], kind: str | None
+) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(context, type=event_type, payload=payload, agent_id="codex").ok
+
+    result = retrieve_memory_impl(context, query="zebra", kind=kind)
+
+    assert result.ok is True, result.error
+    assert "hint" not in result.data["search"]
+
+
+def test_retrieve_memory_weak_failure_pattern_does_not_silence_the_hint(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    assert save_event_impl(
+        context,
+        type="failure",
+        payload={"error": "veritabani baglanti zamani asimi", "root_cause": "havuz dolu"},
+        agent_id="codex",
+    ).ok
+
+    result = retrieve_memory_impl(context, query="authentication failure database migration timeout")
+
+    assert result.ok is True, result.error
+    assert result.data["failure_patterns"]
+    assert result.data["search"]["hint"] == _FEW_MATCHES_HINT

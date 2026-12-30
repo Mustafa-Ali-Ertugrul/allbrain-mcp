@@ -142,12 +142,12 @@ _CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
 
 def filter_query_tokens(tokens: list[str]) -> list[str]:
-    """Drop 1-char tokens and ``QUERY_STOPWORDS`` from query tokens.
+    """Drop single letters and ``QUERY_STOPWORDS`` from query tokens; digits stay, as in "phase 2" or "1.2.0".
 
     If every token is filtered out, the original tokens are returned so that
     stopword-only queries keep their lexical behaviour.
     """
-    kept = [token for token in tokens if len(token) >= 2 and token not in QUERY_STOPWORDS]
+    kept = [token for token in tokens if (len(token) >= 2 or token.isdigit()) and token not in QUERY_STOPWORDS]
     return kept if kept else tokens
 
 

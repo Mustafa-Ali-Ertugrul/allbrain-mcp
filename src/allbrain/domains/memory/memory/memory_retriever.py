@@ -6,7 +6,13 @@ from datetime import UTC, datetime
 from math import isfinite, log, sqrt
 
 from allbrain.domains.memory.memory.dense import TextEncoder
-from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, MemoryItem, SemanticMemory, _tokens
+from allbrain.domains.memory.memory.semantic_memory import (
+    FINISHED_STATUSES,
+    MemoryItem,
+    SemanticMemory,
+    _tokens,
+    filter_query_tokens,
+)
 
 # BM25 constants and relevance = BM25 * (1 + boost * kind priority), times the factor for an unfinished workflow.
 _BM25_K1 = 1.2
@@ -179,8 +185,9 @@ class MemoryRetriever:
         Kind priority, finished before open work, similarity, importance, and
         recency break remaining ties. ``score`` remains the cosine similarity
         for backward compatibility and ``match_coverage`` is the share of
-        matched query tokens. The list is not necessarily sorted by ``score``
-        because lexical relevance takes precedence.
+        matched query words remaining after function words are dropped. The
+        list is not necessarily sorted by ``score`` because lexical relevance
+        takes precedence.
         """
         target_kinds = kinds if kinds is not None else set(_SIMILAR_WORKFLOW_KINDS)
         return self._rank(
@@ -190,6 +197,10 @@ class MemoryRetriever:
             prefer_experience=True,
             include_embeddings=include_embeddings,
         )
+
+    @staticmethod
+    def _query_tokens(query: str) -> set[str]:
+        return set(filter_query_tokens(_tokens(query)))
 
     def retrieve_workflow_experience(
         self,
@@ -250,7 +261,7 @@ class MemoryRetriever:
                 include_coverage=prefer_experience,
                 include_embeddings=include_embeddings,
             )
-        query_tokens = self.semantic.tokens(query)
+        query_tokens = self._query_tokens(query)
         if not query_tokens:
             return []
         query_embedding = self.semantic.embed(query)
@@ -427,7 +438,7 @@ class MemoryRetriever:
                 match[1].id,
             ),
         )
-        tokens = self.semantic.tokens(query)
+        tokens = self._query_tokens(query)
         results: list[dict[str, object]] = []
         for score, item in ranked[:top_k]:
             if score <= 0:

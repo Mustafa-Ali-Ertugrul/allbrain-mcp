@@ -22,7 +22,7 @@ def test_rare_word_beats_several_common_words() -> None:
     ranked = MemoryRetriever(items).retrieve_similar_workflows("the database how zebracrossing", top_k=3)
 
     assert ranked[0]["id"] == "fact:rare"
-    assert ranked[0]["match_coverage"] == 0.25
+    assert ranked[0]["match_coverage"] == 1 / 3
 
 
 def test_long_note_repeating_common_words_does_not_beat_short_exact_one() -> None:
@@ -36,7 +36,7 @@ def test_long_note_repeating_common_words_does_not_beat_short_exact_one() -> Non
     ranked = MemoryRetriever(items).retrieve_similar_workflows("the database timeout zzunique", top_k=3)
 
     assert ranked[0]["id"] == "fact:exact"
-    assert ranked[0]["match_coverage"] == 0.25
+    assert ranked[0]["match_coverage"] == 1 / 3
 
 
 def test_session_inventory_does_not_score() -> None:
@@ -110,3 +110,50 @@ def test_empty_and_single_item_lists() -> None:
     assert ranked[0]["match_coverage"] == 1.0
     assert ranked[0]["why_matched"] == ["matched:alpha,beta", "kind:workflow"]
     assert retriever.retrieve_similar_workflows("gamma", top_k=5) == []
+
+
+def test_turkish_function_words_do_not_match_a_wrong_note() -> None:
+    semantic = SemanticMemory()
+    items = [
+        _item(semantic, "fact:stopwords", "ve bu ve bu", "fact"),
+        _item(semantic, "fact:dogru", "veritabani gocu hatasi", "fact"),
+    ]
+
+    ranked = MemoryRetriever(items).retrieve_similar_workflows("veritabanı göçü ve bu hata", top_k=3)
+
+    assert [item["id"] for item in ranked] == ["fact:dogru"]
+
+
+def test_english_function_words_do_not_match_a_wrong_note() -> None:
+    semantic = SemanticMemory()
+    items = [
+        _item(semantic, "fact:stopwords", "the of it the of it", "fact"),
+        _item(semantic, "fact:signal", "zebra report notes", "fact"),
+    ]
+
+    ranked = MemoryRetriever(items).retrieve_similar_workflows("what about the zebra report of it", top_k=3)
+
+    assert [item["id"] for item in ranked] == ["fact:signal"]
+
+
+def test_match_coverage_ignores_function_words() -> None:
+    semantic = SemanticMemory()
+    item = _item(semantic, "fact:coverage", "alpha beta notes", "fact")
+
+    ranked = MemoryRetriever([item]).retrieve_similar_workflows("the alpha of beta and", top_k=1)
+
+    assert ranked[0]["match_coverage"] == 1.0
+
+
+def test_version_digits_still_tell_notes_apart() -> None:
+    semantic = SemanticMemory()
+    items = [
+        _item(semantic, "fact:other", "version 3.4.5 released", "fact"),
+        _item(semantic, "fact:wanted", "version 2.0.1 released", "fact"),
+    ]
+
+    ranked = MemoryRetriever(items).retrieve_similar_workflows("version 2.0.1", top_k=2)
+
+    assert [item["id"] for item in ranked] == ["fact:wanted", "fact:other"]
+    assert ranked[0]["match_coverage"] == 1.0
+    assert ranked[1]["match_coverage"] == 0.25

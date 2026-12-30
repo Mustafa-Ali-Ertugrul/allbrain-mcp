@@ -16,7 +16,8 @@ from pydantic import ConfigDict, Field, field_validator
 from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
 from allbrain.domains.memory.memory.dense import load_local_encoder
-from allbrain.domains.memory.memory.semantic_memory import MemoryItem
+from allbrain.domains.memory.memory.memory_retriever import _SIMILAR_WORKFLOW_KINDS
+from allbrain.domains.memory.memory.semantic_memory import MemoryItem, _tokens, filter_query_tokens
 from allbrain.events import EventType
 from allbrain.models.schemas import (
     BaseInputModel,
@@ -42,6 +43,11 @@ logger = logging.getLogger(__name__)
 _BUILD_MEMORY_MAX_ITEMS = 1000
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+_WEAK_MATCH_COVERAGE = 0.2
+_FEW_MATCHES_HINT = (
+    "Few query words match the stored notes. If the notes are in another language, search again in that language, "
+    "with exact names such as files, error texts, or identifiers."
+)
 
 # ``get_file_history_impl`` ignores these self-generated tool audit events when
 # computing the graph watermark, so capturing and auditing one history call does
@@ -490,9 +496,12 @@ def get_file_history_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
 
 def _edge_mentions_path(edge: dict[str, Any], norm_path: str) -> bool:
+    path = norm_path.casefold() if os.name == "nt" else norm_path
     for field in ("subject", "object"):
         val = _normalize_rel_path(str(edge.get(field) or ""))
-        if val == norm_path or val.startswith(f"{norm_path}/"):
+        if os.name == "nt":
+            val = val.casefold()
+        if val == path or val.startswith(f"{path}/"):
             return True
     return False
 
@@ -604,12 +613,12 @@ def _retrieve_event_memories(
     file_path: str | None,
     since_dt: datetime | None,
     include_embeddings: bool,
-) -> tuple[list[dict[str, object]], list[dict[str, object]], str]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]], str, bool]:
     backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
     if backend not in {"lexical", "dense"}:
         raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
     if scope == "global":
-        return [], [], backend
+        return [], [], backend, False
     if all_projects:
         items = _memory_items_across_projects(context, limit, since=since_dt, file_path=file_path)
     else:
@@ -637,7 +646,8 @@ def _retrieve_event_memories(
         if kind is not None and kind != "failure_pattern"
         else retriever.retrieve_failure_patterns(query, top_k=top_k)
     )
-    return workflows, failures, backend
+    searched_kinds = {kind} if kind else {*_SIMILAR_WORKFLOW_KINDS, "failure_pattern"}
+    return workflows, failures, backend, any(item.tags.get("kind") in searched_kinds for item in items)
 
 
 def _reject_null_bytes(*values: Any) -> None:
@@ -744,6 +754,29 @@ def _search_diagnostics(
     return diagnostics
 
 
+def _few_matches_hint(
+    opts: dict[str, Any],
+    *,
+    backend: str,
+    durable_hits: list[dict[str, Any]],
+    event_workflows: list[dict[str, object]],
+    failure_patterns: list[dict[str, object]],
+    event_items_searched: bool,
+    stored_active: object,
+) -> str | None:
+    """Advise another query language only when notes were searched and the words, not a filter, missed them."""
+    words = set(filter_query_tokens(_tokens(opts["query"])))
+    coverages = [float(str(item.get("match_coverage", 0.0))) for item in event_workflows]
+    # Failure patterns carry no coverage, and one word of their fixed prefix is enough for a hit.
+    coverages += [len(words & set(_tokens(str(item["content"])))) / max(len(words), 1) for item in failure_patterns]
+    if backend != "lexical" or durable_hits or max(coverages, default=0.0) > _WEAK_MATCH_COVERAGE:
+        return None
+    # The stored counts ignore these filters, so a filtered search cannot tell a missing word from a filtered note.
+    filtered = any(opts[name] is not None for name in ("kind", "file_path", "since_dt"))
+    durable_searched = not filtered and isinstance(stored_active, dict) and any(stored_active.values())
+    return _FEW_MATCHES_HINT if event_items_searched or durable_searched else None
+
+
 @handle_tool_errors
 def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Search durable memories and event-derived workflows.
@@ -752,7 +785,9 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     contains event-derived workflows. ``search`` reports which scopes were
     searched, how many records matched per scope, and how many active records
     are stored per scope so an empty result set can be interpreted correctly.
-    ``outcome_hints`` covers both sources once per record.
+    ``search["hint"]`` appears for a weak lexical match and suggests searching
+    again in the language of the stored notes. ``outcome_hints`` covers both
+    sources once per record.
     """
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -768,7 +803,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         include_superseded=opts["include_superseded"],
         include_embeddings=opts["include_embeddings"],
     )
-    event_workflows, failure_patterns, backend = _retrieve_event_memories(
+    event_workflows, failure_patterns, backend, event_items_searched = _retrieve_event_memories(
         context,
         query=opts["query"],
         limit=opts["limit"],
@@ -781,16 +816,28 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         include_embeddings=opts["include_embeddings"],
     )
     merged_workflows = _merge_workflow_results(durable_hits, event_workflows, opts["top_k"])
+    search = _search_diagnostics(
+        context,
+        scope=opts["scope"],
+        all_projects=opts["all_projects"],
+        durable_hits=durable_hits,
+    )
+    hint = _few_matches_hint(
+        opts,
+        backend=backend,
+        durable_hits=durable_hits,
+        event_workflows=event_workflows,
+        failure_patterns=failure_patterns,
+        event_items_searched=event_items_searched,
+        stored_active=search.get("stored_active"),
+    )
+    if hint:
+        search["hint"] = hint
     result: dict[str, object] = {
         "memories": durable_hits,
         "similar_workflows": merged_workflows,
         "failure_patterns": failure_patterns,
-        "search": _search_diagnostics(
-            context,
-            scope=opts["scope"],
-            all_projects=opts["all_projects"],
-            durable_hits=durable_hits,
-        ),
+        "search": search,
     }
     if backend == "dense":
         result["retrieval_backend"] = backend
@@ -986,7 +1033,8 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         Durable records appear only in ``memories``; ``similar_workflows`` holds event-derived
         items. ``outcome_hints`` covers durable and workflow records without duplicates.
         Search compares words, so write the query in the language of the stored notes and include
-        exact names such as files, error texts, or identifiers.
+        exact names such as files, error texts, or identifiers. A weak lexical match returns
+        ``search["hint"]`` with this advice.
         """
         return retrieve_memory_impl(
             context,
