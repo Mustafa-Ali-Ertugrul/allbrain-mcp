@@ -305,8 +305,7 @@ def test_an_installed_package_does_not_protect_the_users_own_repository(
 
     root = database_module._find_repo_root()
 
-    assert not (tmp_path / "allbrain.db").is_relative_to(root)
-    assert not (tmp_path / ".allbrain" / "allbrain.db").is_relative_to(root)
+    assert root is None
 
 
 def test_only_real_server_processes_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:

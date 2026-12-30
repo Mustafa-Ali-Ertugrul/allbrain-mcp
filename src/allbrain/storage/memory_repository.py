@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,9 +130,12 @@ def _parse_json_list(raw: str | None) -> list[str]:
 
 
 def _matches_file_filter(files: list[str], file_filter: str) -> bool:
+    windows = os.name == "nt"
+    filter_key = file_filter.casefold() if windows else file_filter
     for item in files:
         norm_item = _normalize_rel_path(item)
-        if norm_item == file_filter or norm_item.startswith(f"{file_filter}/"):
+        item_key = norm_item.casefold() if windows else norm_item
+        if item_key == filter_key or item_key.startswith(f"{filter_key}/"):
             return True
     return False
 

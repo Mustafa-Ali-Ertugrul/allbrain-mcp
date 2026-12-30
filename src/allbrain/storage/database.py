@@ -419,18 +419,26 @@ def _normalize_db_path(path: str | Path) -> Path:
     return Path(os.path.normcase(os.path.realpath(str(Path(path).expanduser()))))
 
 
-def _find_repo_root() -> Path:
+def _find_repo_root() -> Path | None:
     """Locate the AllBrain working tree from this file's location.
 
     Do not search upwards for ``.git``: for a package installed in a virtualenv
     that would find the user's own repository and refuse their database.
     """
     # .../src/allbrain/storage/database.py -> repository root
-    return Path(__file__).resolve().parents[3]
+    path = Path(__file__).resolve()
+    if len(path.parents) < 4 or path.parents[2].name != "src":
+        return None
+    root = path.parents[3]
+    try:
+        project = (root / "pyproject.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    return root if 'name = "allbrain-agent-runtime"' in project else None
 
 
 _REPO_ROOT = _find_repo_root()
-_REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT)
+_REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT) if _REPO_ROOT is not None else None
 _KNOWN_LIVE_NORMALIZED = frozenset(_normalize_db_path(p) for p in _KNOWN_LIVE_DB_PATHS)
 
 
@@ -447,7 +455,11 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
         return None
     if target in _KNOWN_LIVE_NORMALIZED:
         return f"the live runtime database at {db_str}"
-    if Path(db_str).suffix.lower() == ".db" and target.is_relative_to(_REPO_ROOT_NORMALIZED):
+    if (
+        _REPO_ROOT_NORMALIZED is not None
+        and Path(db_str).suffix.lower() == ".db"
+        and target.is_relative_to(_REPO_ROOT_NORMALIZED)
+    ):
         return f"a developer database inside the repository working tree ({_REPO_ROOT})"
     return None
 

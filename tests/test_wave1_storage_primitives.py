@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from alembic import command as alembic_command
@@ -22,8 +23,14 @@ from allbrain.models.schemas import UserInputError
 from allbrain.security.quarantine import mark_quarantined
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db, open_session
 from allbrain.storage import database as database_module
+from allbrain.storage import memory_repository as memory_repository_module
 from allbrain.storage.history_repair import HistoryRepairer, export_project_jsonl, import_project_jsonl
-from allbrain.storage.memory_repository import VALID_MEMORY_KINDS, VALID_MEMORY_SCOPES, tokenize_code_aware
+from allbrain.storage.memory_repository import (
+    VALID_MEMORY_KINDS,
+    VALID_MEMORY_SCOPES,
+    _matches_file_filter,
+    tokenize_code_aware,
+)
 from allbrain.storage.project_repository import _resolve_worktree_project_path
 
 
@@ -506,6 +513,66 @@ def test_memory_search_falls_back_gracefully_without_fts5_table(tmp_path: Path) 
         assert len(results) == 1
         assert results[0]["id"] == m["id"]
         assert any(reason.startswith("token_overlap:") for reason in results[0]["why_matched"])
+    finally:
+        repo.close()
+
+
+@pytest.mark.parametrize(
+    ("files", "file_filter", "expected"),
+    [
+        (["Src/File.py"], "src/file.py", True),
+        (["Src/Auth/Login.py"], "src/auth", True),
+        (["Masaüstü/Ä.py"], "mASAüstü/ä.py", True),
+        (["Src/File.py"], "src/other.py", False),
+        (["/"], "/", True),
+        (["src/a.py"], "/", False),
+    ],
+)
+def test_memory_file_filter_ignores_case_on_windows(
+    monkeypatch: pytest.MonkeyPatch, files: list[str], file_filter: str, expected: bool
+) -> None:
+    monkeypatch.setattr(memory_repository_module, "os", SimpleNamespace(name="nt"), raising=False)
+
+    assert _matches_file_filter(files, file_filter) is expected
+
+
+@pytest.mark.parametrize(
+    ("files", "file_filter", "expected"),
+    [
+        (["Src/File.py"], "Src/File.py", True),
+        (["Src/File.py"], "src/file.py", False),
+        (["Src/Auth/Login.py"], "src/auth", False),
+        (["/"], "/", True),
+        (["src/a.py"], "/", False),
+    ],
+)
+def test_memory_file_filter_keeps_case_on_posix(
+    monkeypatch: pytest.MonkeyPatch, files: list[str], file_filter: str, expected: bool
+) -> None:
+    monkeypatch.setattr(memory_repository_module, "os", SimpleNamespace(name="posix"), raising=False)
+
+    assert _matches_file_filter(files, file_filter) is expected
+
+
+def test_windows_memory_file_filter_keeps_stored_spelling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _make_repo(tmp_path)
+    project = tmp_path / "proj"
+    project.mkdir()
+    try:
+        memory = repo.memories.create_memory(
+            project,
+            kind="fact",
+            title="Case note",
+            content="Case note",
+            files=["Src/File.py"],
+        )
+        monkeypatch.setattr(memory_repository_module, "os", SimpleNamespace(name="nt"), raising=False)
+        listed = repo.memories.list_memories(project, scope="project", file_path="src/file.py")
+        assert [item["id"] for item in listed] == [memory["id"]]
+        assert listed[0]["files"] == ["Src/File.py"]
+        searched = repo.memories.search_memories(project, "case", file_path="SRC/")
+        assert [item["id"] for item in searched] == [memory["id"]]
+        assert searched[0]["files"] == ["Src/File.py"]
     finally:
         repo.close()
 

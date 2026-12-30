@@ -58,6 +58,74 @@ def test_protected_db_reason_skips_non_file_targets() -> None:
     assert _protected_db_reason("file:memdb1?mode=memory&cache=shared&uri=true") is None
 
 
+def _layout_module(root: Path, relative: str = "allbrain/storage/database.py") -> Path:
+    module = root / relative
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("", encoding="utf-8")
+    return module
+
+
+def test_copied_package_layout_is_not_a_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = tmp_path / "app"
+    module = _layout_module(app)
+    monkeypatch.setattr(database_module, "__file__", str(module))
+
+    assert database_module._find_repo_root() is None
+
+    monkeypatch.setattr(database_module, "_REPO_ROOT", None)
+    monkeypatch.setattr(database_module, "_REPO_ROOT_NORMALIZED", None)
+    assert _protected_db_reason(str(app / "user.db")) is None
+    assert _protected_db_reason(str(module.parent / "user.db")) is None
+    assert _protected_db_reason(_LIVE_DB) is not None
+
+
+def test_foreign_src_checkout_is_not_a_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other = tmp_path / "other-repo"
+    (other / "src").mkdir(parents=True)
+    (other / "pyproject.toml").write_text('[project]\nname = "other-package"\n', encoding="utf-8")
+    module = _layout_module(other / "src")
+    monkeypatch.setattr(database_module, "__file__", str(module))
+
+    assert database_module._find_repo_root() is None
+
+
+def test_unreadable_pyproject_means_no_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / "repo"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_bytes(b"\xff\xfe\x00")
+    module = _layout_module(checkout / "src")
+    monkeypatch.setattr(database_module, "__file__", str(module))
+
+    assert database_module._find_repo_root() is None
+
+
+def test_database_path_with_few_parents_has_no_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(database_module, "__file__", "/allbrain/storage/database.py")
+
+    assert database_module._find_repo_root() is None
+
+
+def test_source_checkout_layout_is_detected_and_protects_repo_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "repo"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text('[project]\nname = "allbrain-agent-runtime"\n', encoding="utf-8")
+    module = _layout_module(checkout / "src")
+    monkeypatch.setattr(database_module, "__file__", str(module))
+
+    root = database_module._find_repo_root()
+    assert root == checkout
+    monkeypatch.setattr(database_module, "_REPO_ROOT", root)
+    monkeypatch.setattr(
+        database_module,
+        "_REPO_ROOT_NORMALIZED",
+        database_module._normalize_db_path(root),
+    )
+    assert _protected_db_reason(str(checkout / "user.db")) is not None
+    assert _protected_db_reason(str(tmp_path / "elsewhere.db")) is None
+
+
 def test_init_db_raises_live_database_error_on_repo_db(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
