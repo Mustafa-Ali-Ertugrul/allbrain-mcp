@@ -138,7 +138,8 @@ QUERY_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
-_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+# Only positions are matched: with "([A-Z]+)" a long run of capitals took quadratic time.
+_CAMEL_BOUNDARY_2 = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def filter_query_tokens(tokens: list[str]) -> list[str]:
@@ -167,7 +168,7 @@ def _split_code_identifier(raw: str) -> tuple[str, ...]:
     for part in stripped.split("_"):
         if not part:
             continue
-        expanded = _CAMEL_BOUNDARY_2.sub(r"\1 \2", _CAMEL_BOUNDARY_1.sub(r"\1 \2", part))
+        expanded = _CAMEL_BOUNDARY_2.sub(" ", _CAMEL_BOUNDARY_1.sub(r"\1 \2", part))
         for piece in expanded.split():
             lowered = piece.lower()
             if lowered:
