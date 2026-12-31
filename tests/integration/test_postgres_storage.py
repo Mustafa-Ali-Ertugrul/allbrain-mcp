@@ -147,7 +147,9 @@ def test_postgres_server_time_zone_does_not_shift_locks_and_leases(tmp_path: Pat
         repository = BrainRepository(engine)
         locks = [
             bool(
-                repository.collab.claim_paths(root, paths=["src/x.py"], owner_agent=agent, ttl_seconds=300)["acquired"]
+                repository.collab.claim_paths(
+                    root, paths=["src/x.py"], owner_agent=agent, task_id="t", ttl_seconds=300
+                )["acquired"]
             )
             for agent in ("agent_a", "agent_b")
         ]
@@ -162,6 +164,15 @@ def test_postgres_server_time_zone_does_not_shift_locks_and_leases(tmp_path: Pat
             server_instance_id="srv_a",
             lease_ttl_seconds=300,
         )
+        done = queue.complete(
+            queue_item_id=claim["queue_item_id"],
+            lease_id=claim["lease_id"],
+            server_instance_id="srv_a",
+            output="written",
+            artifacts=[],
+        )
+        assert [lock["path_pattern"] for lock in done["released_locks"]] == ["src/x.py"]
+        assert repository.collab.list_active_locks(root) == []
     finally:
         engine.dispose()
         with admin.connect() as conn:

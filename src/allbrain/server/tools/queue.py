@@ -53,6 +53,12 @@ class FailTaskInput(BaseInputModel):
     requeue: bool = True
 
 
+class _UnclaimedToolResult(ToolResult):
+    """Answer of ``claim_task`` when nothing was claimed: ``data`` stays null and ``reason`` says why."""
+
+    reason: dict[str, Any]
+
+
 def _run(context: BrainContext, operation, **kwargs: Any) -> ToolResult:
     context.ensure_active_session()
     try:
@@ -70,9 +76,9 @@ def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("claim_task")
     data = ClaimTaskInput.model_validate(kwargs)
     coordinator = QueueCoordinator(context)
-    return _run(
+    result = _run(
         context,
-        coordinator.claim,
+        coordinator.claim_with_reason,
         agent_id=context.agent_name,
         server_instance_id=context.server_instance_id,
         task_id=data.task_id,
@@ -82,6 +88,8 @@ def claim_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         rescue_expired=data.rescue_expired,
         record_start=True,
     )
+    claimed, reason = result.data
+    return ToolResult(ok=True, data=claimed) if reason is None else _UnclaimedToolResult(ok=True, reason=reason)
 
 
 @handle_tool_errors
@@ -166,7 +174,9 @@ def _register_claim_task_tool(mcp, context: BrainContext) -> None:
 
         Returns:
             Claim result with queue_item_id, lease_id, and task details, or None
-            when no eligible task is available.
+            when no eligible task is available. In that case ``reason`` next to
+            ``data`` has a ``code`` (for example leased, assigned_to_other_agent,
+            waiting_for_dependencies, unknown_task) and a ``message``.
         """
         return claim_task_impl(
             context,

@@ -26,18 +26,18 @@ User opens two terminals, starts an agent in each, and observes shared memory:
 **Terminal 1 — Agent A (codex):**
 
 ```text
-save_event(type="task_planned", payload={"task": "implement auth"})
-→ {"ok": true, "event_id": "01J5..."}
+save_event(type="task_started", payload={"task_id": "shop:auth", "goal": "implement auth"})
+→ {"ok": true, "data": {"id": "01J5...", "type": "task_started", ...}}
 ```
 
 **Terminal 2 — Agent B (claude):**
 
 ```text
 list_events()
-→ [{"type": "task_planned", "agent": "codex", "payload": {"task": "implement auth"}}]
+→ {"ok": true, "data": {"events": [{"type": "task_started", "agent_id": "codex", "payload": {"task_id": "shop:auth", "goal": "implement auth"}, ...}], ...}}
 
 resume_project()
-→ {"domain_event_count": 1, "agents": ["codex"]}
+→ {"ok": true, "data": {"open_tasks": ["implement auth"], "next_step": "continue task shop:auth", ...}}
 ```
 
 The event written by Agent A (Codex) is immediately visible to Agent B (Claude Code) without any export, file sharing, or manual handoff.
@@ -45,15 +45,15 @@ The event written by Agent A (Codex) is immediately visible to Agent B (Claude C
 ## Example 3: Conflict detection in action
 
 ```text
-# Agent A writes a plan
-save_event(type="plan_set", payload={"plan": "use Passport.js"})
+# Agent A changes a file
+save_event(type="file_modified", file_path="src/auth.py", payload={"task_id": "shop:auth", "change": "use Passport.js"})
 
-# Agent B writes a conflicting plan  
-save_event(type="plan_set", payload={"plan": "use Auth0"})
+# Agent B changes the same file for another task
+save_event(type="file_modified", file_path="src/auth.py", payload={"task_id": "shop:sso", "change": "use Auth0"})
 
 # Either agent checks for conflicts
 detect_conflicts()
-→ [{"type": "plan_set", "agents": ["codex", "claude"], "status": "conflict"}]
+→ {"ok": true, "data": {"count": 1, "conflicts": [{"file": "src/auth.py", "agents": ["claude", "codex"], ...}], ...}}
 ```
 
 ## Share your example

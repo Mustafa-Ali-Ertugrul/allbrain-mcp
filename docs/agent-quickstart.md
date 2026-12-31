@@ -126,11 +126,11 @@ verification evidence instead of guessing.
 
 ## Token budget
 
-Pass `max_tokens` (e.g. `max_tokens=500`) to trim the pack to a budget.
+Pass `max_tokens` (e.g. `max_tokens=1500`) to trim the pack to a budget.
 The budget is a heuristic: pack size is estimated at roughly four characters
 per token, not measured with an exact tokenizer. The response always reports
 `token_budget`, `token_count`, `trimmed`, `trimmed_sections` (the sections
-dropped or shortened, in order) and `token_budget_exceeded`. If even full
+dropped or shortened, in alphabetical order) and `token_budget_exceeded`. If even full
 trimming cannot reach the budget, `token_budget_exceeded` is `true` and
 `budget_exceeded_reason` says whether nothing was trimmable
 (`no_trimmable_sections`) or the trimmable sections were exhausted
@@ -139,7 +139,10 @@ trimming cannot reach the budget, `token_budget_exceeded` is `true` and
 decision; `generated_at` changes on every call, so the full response is not
 byte-identical. Trimming never removes `next_step_provenance` or
 `verification`; recent-event previews are dropped before per-file history is
-capped.
+capped. Long texts are shortened before entries are dropped. Events, file history
+and search results go first; pinned memories, open tasks and, last of all, path
+locks go only when nothing else is left. About 800 tokens of the pack are fixed,
+so a smaller `max_tokens` is always reported as exceeded.
 
 ## Status notes
 

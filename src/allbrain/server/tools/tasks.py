@@ -384,16 +384,33 @@ def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str, _
         raise UserInputError(f"{holder} is working on {task_id}; only a handoff from {holder} can move it")
 
 
+def _release_handoff_locks(
+    context: BrainContext, db: Any, *, project_id: int, task_id: str, from_agent: str, to_agent: str
+) -> dict[str, Any]:
+    """Release the caller's own locks for the task it gives away.
+
+    ``from_agent`` is only a claim, so locks stay when somebody else is named there:
+    otherwise any agent could free the locks of another one.
+    """
+    if from_agent != context.agent_name or to_agent == from_agent:
+        return {"released_locks": []}
+    collab = context.repository.collab
+    released = collab.release_task_locks(db, project_id=project_id, task_id=task_id, owner_agent=from_agent)
+    untagged = collab.untagged_lock_paths(db, project_id=project_id, owner_agent=from_agent)
+    return {"released_locks": released, **({"untagged_locks_kept": untagged} if untagged else {})}
+
+
 def _append_handoff_events(
     context: BrainContext,
     *,
     bound_session_id: int,
+    project_id: int,
     data: _HandoffTaskExtendedInput,
     task: dict[str, Any],
     assignment: dict[str, Any],
     resolved_to: str,
     handoff_extras: dict[str, Any],
-) -> tuple[Any, Any, Any, dict[str, Any] | None]:
+) -> tuple[Any, Any, Any, dict[str, Any] | None, dict[str, Any]]:
     handoff_payload = {
         "task_id": data.task_id,
         "from_agent": data.from_agent,
@@ -464,7 +481,15 @@ def _append_handoff_events(
             enqueue_if_missing=True,
             _session=db,
         )
-    return handoff_event, assigned_event, decision_event, queue_item
+        locks = _release_handoff_locks(
+            context,
+            db,
+            project_id=project_id,
+            task_id=data.task_id,
+            from_agent=data.from_agent,
+            to_agent=resolved_to,
+        )
+    return handoff_event, assigned_event, decision_event, queue_item, locks
 
 
 @handle_tool_errors
@@ -489,9 +514,10 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     handoff_extras = {
         field: getattr(data, field) for field in _STRUCTURED_HANDOFF_FIELDS if getattr(data, field) is not None
     }
-    handoff_event, assigned_event, decision_event, queue_item = _append_handoff_events(
+    handoff_event, assigned_event, decision_event, queue_item, locks = _append_handoff_events(
         context,
         bound_session_id=bound_session_id,
+        project_id=project.id,
         data=data,
         task=task,
         assignment=recommendation["assignment"],
@@ -507,6 +533,7 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             "decision_event": event_to_read(decision_event).model_dump(mode="json"),
             "handoff": recommendation,
             "queue": queue_item,
+            **locks,
         },
     )
 

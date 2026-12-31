@@ -211,6 +211,18 @@ def _canonical_request_hash(prepared: list[tuple[SaveEventInput, int]]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _release_completed_task_locks(
+    context: BrainContext, db: Any, event: Any, data: SaveEventInput
+) -> list[dict[str, Any]]:
+    """Release the writer's own path locks for a task it reports as completed."""
+    task_id = data.payload.get("task_id")
+    if data.type != "task_completed" or is_quarantined(data.payload) or not isinstance(task_id, str) or not task_id:
+        return []
+    return context.repository.collab.release_task_locks(
+        db, project_id=event.project_id, task_id=task_id, owner_agent=context.agent_name
+    )
+
+
 def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarantined_indices: set[int]) -> ToolResult:
     """Non-idempotent batch write: legacy semantics, envelope preserved."""
     prepared = _prepare_batch_events(context, request.events, quarantined_indices)
@@ -220,6 +232,7 @@ def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarant
             fields = data.model_dump()
             fields["session_id"] = session_id
             event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
+            _release_completed_task_locks(context, db, event, data)
             saved.append(event_to_read(event).model_dump(mode="json"))
         audit_tool_call(
             context,
@@ -286,6 +299,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                     fields = data.model_dump()
                     fields["session_id"] = session_id
                     event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
+                    _release_completed_task_locks(context, db, event, data)
                     saved.append(event_to_read(event).model_dump(mode="json"))
                 context.repository.batch_receipts.finalize_receipt(
                     db, receipt, event_ids=[event["id"] for event in saved]
@@ -510,11 +524,14 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             session_id=bound_session_id,
             _session=db,
         )
+        released_locks = _release_completed_task_locks(context, db, event, data)
         db.commit()
         # A saved event may be a quarantine_lifted promotion (or any type),
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
         result_data = event_to_read(event).model_dump(mode="json")
+    if released_locks:
+        result_data["released_locks"] = released_locks
     if warnings:
         result_data["warnings"] = warnings
     try:

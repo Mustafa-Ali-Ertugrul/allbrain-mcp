@@ -267,7 +267,11 @@ class QueueProcessor:
         self.context = context
         self.max_attempts = max_attempts
 
-    def claim(
+    def claim(self, **kwargs: Any) -> dict[str, Any] | None:
+        """Claim a queue item, or return None; see :meth:`claim_with_reason`."""
+        return self.claim_with_reason(**kwargs)[0]
+
+    def claim_with_reason(
         self,
         *,
         agent_id: str,
@@ -278,8 +282,8 @@ class QueueProcessor:
         rescue_expired: bool = True,
         task_id: str | None = None,
         record_start: bool = False,
-    ) -> dict[str, Any] | None:
-        """Claim a queue item.
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Claim a queue item; returns ``(claimed, None)`` or ``(None, reason)``.
 
         When *task_id* is given the match is exact: only that task (in the
         current project) is considered, only that task's expired lease is
@@ -301,9 +305,10 @@ class QueueProcessor:
         """
         if lease_ttl_seconds < 30 or lease_ttl_seconds > 3600:
             raise ValueError("lease_ttl_seconds must be between 30 and 3600")
+        nothing = _reason("no_claimable_task", "no queued task is available to this agent")
         project_id = _current_project_id(self.context)
         if project_id is None:
-            return None
+            return None, nothing if task_id is None else _missing_row_reason(None)
         for _ in range(5):
             with open_write_session(self.context.repository.engine) as db:
                 if task_id is None:
@@ -312,7 +317,7 @@ class QueueProcessor:
                     self._recover_expired(db, project_id=project_id, task_id=task_id)
                 blocked_tasks, completed_tasks, deleted_tasks, task_projection = self._dependency_snapshot(_session=db)
                 if task_id is not None:
-                    record = self._select_target_record(
+                    record, reason = self._select_target_record(
                         db,
                         task_id=task_id,
                         project_id=project_id,
@@ -326,6 +331,7 @@ class QueueProcessor:
                         task_projection=task_projection,
                     )
                 else:
+                    reason = nothing
                     record = self._select_claimable_record(
                         db,
                         project_id=project_id,
@@ -340,7 +346,7 @@ class QueueProcessor:
                     )
                 if record is None:
                     db.commit()
-                    return None
+                    return None, reason
                 claimed = self._try_claim_record(
                     db,
                     record,
@@ -352,8 +358,8 @@ class QueueProcessor:
                 )
                 if claimed is None:
                     continue
-                return claimed
-        return None
+                return claimed, None
+        return None, _reason("lost_race", "other agents claimed the work first; try again")
 
     def preview_claimable_tasks(
         self,
@@ -392,7 +398,10 @@ class QueueProcessor:
             )
         return self._preview_page(candidates, limit, task_projection)
 
-    def _record_claimable(
+    def _record_claimable(self, record: QueueItemRecord, *args: Any) -> bool:
+        return self._unclaimable_reason(record, *args) is None
+
+    def _unclaimable_reason(
         self,
         record: QueueItemRecord,
         agent_id: str,
@@ -403,28 +412,48 @@ class QueueProcessor:
         completed_tasks: set[str],
         deleted_tasks: set[str],
         task_projection: dict[str, Any],
-    ) -> bool:
-        if record.state != "queued" or record.attempts >= self.max_attempts:
-            return False
-        if _record_is_unworkable(record, task_projection):
-            return False
-        agent_match = (
-            record.agent_id == agent_id
-            or (include_shared_pool and record.agent_id == "any")
-            or (rescue_expired and record.attempts >= 1)
-        )
-        if not agent_match:
-            return False
+    ) -> dict[str, Any] | None:
+        """Return why this agent cannot claim the row, or None when it can."""
         if workflow_id is not None and record.workflow_id != workflow_id:
-            return False
+            return _reason("workflow_mismatch", "the task belongs to another workflow")
+        keys = {record.task_id, record.node_id}
         if (
-            record.task_id in blocked_tasks
-            or record.node_id in blocked_tasks
-            or record.task_id in deleted_tasks
-            or record.node_id in deleted_tasks
+            record.state != "queued"
+            or record.attempts >= self.max_attempts
+            or _record_is_unworkable(record, task_projection)
+            or keys & deleted_tasks
         ):
-            return False
-        return not _payload_deps_blocked(record, completed_tasks)
+            return self._closed_row_reason(record, _projected_statuses(record, task_projection))
+        mismatch = _owner_reason(record, agent_id, include_shared_pool, rescue_expired)
+        if mismatch is not None:
+            return mismatch
+        if keys & blocked_tasks and "blocked" in _projected_statuses(record, task_projection):
+            return _reason("blocked", "the task is blocked")
+        if keys & blocked_tasks or _payload_deps_blocked(record, completed_tasks):
+            return _reason("waiting_for_dependencies", "the task waits for other tasks to be completed")
+        return None
+
+    def _closed_row_reason(self, record: QueueItemRecord, statuses: set[str]) -> dict[str, Any]:
+        """Say why a row is out of the queue; the task's own status counts more than the state of its row."""
+        if "completed" in statuses or (record.state == "completed" and not statuses):
+            return _reason("already_completed", "the task is already completed")
+        if "deleted" in statuses or record.state == "deleted":
+            return _reason("deleted", "the task was deleted")
+        if record.state == "leased":
+            expires = record.lease_expires_at
+            return _reason(
+                "leased",
+                "another worker holds the task",
+                held_by=record.agent_id,
+                lease_expires_at=expires.isoformat() if expires is not None else None,
+            )
+        if record.state not in ("queued", "failed"):
+            return _missing_row_reason({})
+        if record.attempts >= self.max_attempts:
+            return _reason("attempts_exhausted", f"the task was tried {record.attempts} times and is not retried")
+        if record.state == "failed":
+            return _reason("failed", "the task failed and was not put back into the queue")
+        return _reason("invalid_goal", "the task has no usable goal; set one with update_task")
 
     def _claimable_candidates(
         self,
@@ -516,15 +545,15 @@ class QueueProcessor:
         completed_tasks: set[str],
         deleted_tasks: set[str],
         task_projection: dict[str, Any],
-    ) -> QueueItemRecord | None:
-        """Select the exact *task_id* across all of its rows for the project.
+    ) -> tuple[QueueItemRecord | None, dict[str, Any] | None]:
+        """Select the exact *task_id* across all of its rows for the project, or say why none is claimable.
 
         Duplicate task rows are scanned in the common claim ordering and the
         first eligible row wins; an arbitrary ``.first()`` row must never
         strand an eligible duplicate. There is no fallback to other tasks.
         """
         if project_id is None:
-            return None
+            return None, _missing_row_reason(None)
         records = list(
             db.exec(
                 select(QueueItemRecord).where(
@@ -533,12 +562,10 @@ class QueueProcessor:
                 )
             ).all()
         )
-        if any(record.state == "leased" for record in records):
-            busy = _leased_work(db, project_id)
-            records = [record for record in records if (record.task_id, record.node_id) not in busy]
-        records.sort(key=_claim_sort_key)
-        for record in records:
-            if self._record_claimable(
+        leased = {(record.task_id, record.node_id): record for record in records if record.state == "leased"}
+        reasons: list[dict[str, Any]] = []
+        for record in sorted(records, key=_claim_sort_key):
+            reason = self._unclaimable_reason(
                 record,
                 agent_id,
                 workflow_id,
@@ -548,9 +575,15 @@ class QueueProcessor:
                 completed_tasks,
                 deleted_tasks,
                 task_projection,
-            ):
-                return record
-        return None
+            )
+            holder = leased.get((record.task_id, record.node_id))
+            if reason is None and holder is None:
+                return record, None
+            # A second row for work in progress waits for the one that is leased.
+            reasons.append(reason or self._closed_row_reason(holder or record, set()))
+        if not reasons:
+            return None, _missing_row_reason(task_projection.get(task_id))
+        return None, min(reasons, key=lambda reason: _REASON_ORDER.index(reason["code"]))
 
     def _try_claim_record(
         self,
@@ -730,8 +763,9 @@ class QueueProcessor:
                 record,
                 {"lease_id": lease_id, "worker_id": server_instance_id, "queue_backend": "sqlite"},
             )
+            released = self._release_locks(db, record)
             db.commit()
-            return _record_data(record)
+            return {**_record_data(record), "released_locks": released}
 
     def fail(
         self,
@@ -765,8 +799,31 @@ class QueueProcessor:
                     record,
                     {"reason": reason, "queue_backend": "sqlite"},
                 )
+            released = self._release_locks(db, record)
             db.commit()
-            return _record_data(record)
+            return {**_record_data(record), "released_locks": released}
+
+    def _release_locks(self, db, record: QueueItemRecord) -> list[dict[str, Any]]:
+        """Release the path locks the worker took for this task, in the caller's transaction.
+
+        Locks name the task but not its node, so they stay while the worker still holds another node of it.
+        """
+        if not record.agent_id or record.agent_id == "any" or record.project_id is None:
+            return []
+        other_node = db.exec(
+            select(QueueItemRecord.id).where(
+                QueueItemRecord.project_id == record.project_id,
+                QueueItemRecord.task_id == record.task_id,
+                QueueItemRecord.agent_id == record.agent_id,
+                QueueItemRecord.state == "leased",
+                QueueItemRecord.id != record.id,
+            )
+        ).first()
+        if other_node is not None:
+            return []
+        return self.context.repository.collab.release_task_locks(
+            db, project_id=record.project_id, task_id=record.task_id, owner_agent=record.agent_id
+        )
 
     def recover_expired(self, *, grace_seconds: int) -> None:
         """Requeue this project's expired leases and record it, so the task view agrees with the queue."""
@@ -910,6 +967,9 @@ class QueueCoordinator:
     def claim(self, **kwargs: Any) -> dict[str, Any] | None:
         return self.processor.claim(**kwargs)
 
+    def claim_with_reason(self, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        return self.processor.claim_with_reason(**kwargs)
+
     def preview_claimable_tasks(self, **kwargs: Any) -> dict[str, Any]:
         return self.processor.preview_claimable_tasks(**kwargs)
 
@@ -1048,6 +1108,57 @@ def _leased_work(db, project_id: int) -> set[tuple[str, str]]:
         )
     ).all()
     return {(task_id, node_id) for task_id, node_id in rows}
+
+
+# When a task has several queue rows, the first of these codes is reported.
+_REASON_ORDER = (
+    "leased",
+    "assigned_to_other_agent",
+    "shared_pool_excluded",
+    "blocked",
+    "waiting_for_dependencies",
+    "already_completed",
+    "deleted",
+    "invalid_goal",
+    "failed",
+    "attempts_exhausted",
+    "not_queued",
+    "workflow_mismatch",
+)
+
+
+def _reason(code: str, message: str, **details: Any) -> dict[str, Any]:
+    return {"code": code, "message": message, **details}
+
+
+def _owner_reason(
+    record: QueueItemRecord, agent_id: str, include_shared_pool: bool, rescue_expired: bool
+) -> dict[str, Any] | None:
+    """Return why an open row is not meant for this agent, or None when it is."""
+    if record.agent_id == agent_id or (rescue_expired and record.attempts >= 1):
+        return None
+    if record.agent_id != "any":
+        return _reason("assigned_to_other_agent", "the task is assigned to another agent", assigned_to=record.agent_id)
+    if not include_shared_pool:
+        return _reason("shared_pool_excluded", "the task is in the shared pool; use include_shared_pool=true")
+    return None
+
+
+def _missing_row_reason(task: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the reason for a task without an open queue row; *task* is its projection, None when unknown."""
+    if task is None:
+        return _reason("unknown_task", "this project has no task with this id")
+    if task.get("status") == "completed":
+        return _reason("already_completed", "the task is already completed")
+    if task.get("status") == "deleted":
+        return _reason("deleted", "the task was deleted")
+    return _reason("not_queued", "the task exists but is not waiting in the queue")
+
+
+def _projected_statuses(record: QueueItemRecord, task_projection: dict[str, Any]) -> set[str]:
+    tasks = [task_projection.get(key) for key in (record.task_id, record.node_id)]
+    known = [task for task in tasks if isinstance(task, dict)]
+    return {"deleted" if task.get("deleted_reason") else task["status"] for task in known if task.get("status")}
 
 
 def _record_is_unworkable(record: QueueItemRecord, task_projection: dict[str, Any]) -> bool:

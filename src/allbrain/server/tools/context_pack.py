@@ -63,7 +63,8 @@ def _payload_preview(payload: Any, *, max_chars: int = _PREVIEW_MAX_CHARS) -> st
         return None
     parts: list[str] = []
     running = 0
-    for key, value in payload.items():
+    # Stored payloads have sorted keys, so a long nested value could hide the short facts after it.
+    for key, value in sorted(payload.items(), key=lambda item: isinstance(item[1], dict)):
         if str(key).startswith("_"):
             continue
         rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
@@ -230,17 +231,31 @@ def _resolve_task_focus(context: BrainContext, task_id: str | None, limit: int) 
     return task if isinstance(task, dict) else None
 
 
+def _search_text(goal: Any) -> str | None:
+    """Return a goal as search words, without its ``| next:`` marker but with the step after it."""
+    return " ".join(goal.replace("| next:", " ").split()) or None if isinstance(goal, str) else None
+
+
+def _next_open_goal(project: dict[str, Any]) -> str | None:
+    """Return the goal of the open task ``next_step`` points to, else of the newest open task."""
+    goals = project.get("open_tasks")
+    if not isinstance(goals, list):
+        return None
+    ids = project.get("open_task_ids")
+    if isinstance(ids, list) and len(ids) == len(goals):
+        for task_id, goal in zip(ids, goals, strict=True):
+            if project.get("next_step") == f"continue task {task_id}" and _search_text(goal):
+                return _search_text(goal)
+    return next(filter(None, map(_search_text, reversed(goals))), None)
+
+
 def _memory_query(*, explicit: str | None, task: dict[str, Any] | None, project: dict[str, Any] | None) -> str:
     if explicit and explicit.strip():
         return explicit.strip()
-    if task and isinstance(task.get("goal"), str) and task["goal"].strip():
-        return task["goal"].strip()
-    if project:
-        for key in ("goal", "next_step"):
-            value = project.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    return "recent project work"
+    goal = _search_text(task.get("goal")) if task else None
+    if goal is None and project:
+        goal = _search_text(project.get("goal")) or _next_open_goal(project) or _search_text(project.get("next_step"))
+    return goal or "recent project work"
 
 
 def _load_recent_events(
@@ -506,6 +521,20 @@ def _verification_evidence(*, events: list[Any], task_id: str | None) -> dict[st
     }
 
 
+def _shorten_entries(items: list[Any], *, max_items: int, max_chars: int) -> list[Any]:
+    """Return the first entries with ``content`` and ``rationale`` cut; the originals stay as they are."""
+    shortened: list[Any] = []
+    for entry in items[:max_items]:
+        if isinstance(entry, dict):
+            entry = dict(entry)
+            for key in ("content", "rationale"):
+                value = entry.get(key)
+                if isinstance(value, str) and len(value) > max_chars:
+                    entry[key] = f"{value[: max_chars - 1]}…"
+        shortened.append(entry)
+    return shortened
+
+
 def _shrink_memory_section(memory: Any, *, max_items: int, max_content_chars: int) -> list[str]:
     changed: list[str] = []
     if not isinstance(memory, dict):
@@ -514,19 +543,27 @@ def _shrink_memory_section(memory: Any, *, max_items: int, max_content_chars: in
         items = memory.get(key)
         if not isinstance(items, list):
             continue
-        trimmed_items: list[Any] = []
-        for entry in items[:max_items]:
-            if isinstance(entry, dict) and isinstance(entry.get("content"), str):
-                copy = dict(entry)
-                if len(copy["content"]) > max_content_chars:
-                    copy["content"] = f"{copy['content'][: max_content_chars - 1]}…"
-                trimmed_items.append(copy)
-            else:
-                trimmed_items.append(entry)
+        trimmed_items = _shorten_entries(items, max_items=max_items, max_chars=max_content_chars)
         if trimmed_items != items:
             memory[key] = trimmed_items
             changed.append(f"memory.{key}")
     return changed
+
+
+def _shrink_pinned_memories(pack: dict[str, Any], *, max_items: int, max_chars: int) -> list[str]:
+    pinned = pack.get("pinned_memories")
+    if not isinstance(pinned, list):
+        return []
+    pack["pinned_memories"] = _shorten_entries(pinned, max_items=max_items, max_chars=max_chars)
+    return ["pinned_memories"] if pack["pinned_memories"] != pinned else []
+
+
+def _shrink_active_locks(pack: dict[str, Any], *, max_items: int) -> list[str]:
+    locks = pack.get("active_locks")
+    if not isinstance(locks, list) or len(locks) <= max_items:
+        return []
+    pack["active_locks"] = locks[:max_items]
+    return ["active_locks"]
 
 
 def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
@@ -549,23 +586,6 @@ def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
             changed.append(f"project.{key}")
             if key == "open_tasks" and "open_tasks_truncated" in project:
                 project["open_tasks_truncated"] = True
-    return changed
-
-
-def _apply_trim_stage(pack: dict[str, Any], stage: int) -> list[str]:
-    if stage == 0:
-        changed = _trim_stage_0_recent_events(pack)
-    elif stage == 1:
-        changed = _trim_stage_1_events_and_session_details(pack)
-    elif stage == 2:
-        changed = _trim_stage_2_knowledge_graph_memory_file_history(pack)
-    elif stage == 3:
-        changed = _trim_stage_3_clear_events_and_shrink_memory(pack)
-    elif stage == 4:
-        changed = _trim_stage_4_shrink_lists(pack)
-    else:
-        changed = _trim_stage_5_truncate_project_lists(pack)
-    _refresh_returned_page_freshness(pack)
     return changed
 
 
@@ -639,31 +659,47 @@ def _trim_stage_3_clear_events_and_shrink_memory(pack: dict[str, Any]) -> list[s
             kg["conflicts"] = []
             changed.append("knowledge_graph.conflicts")
     changed.extend(_shrink_memory_section(pack.get("memory"), max_items=1, max_content_chars=100))
-    pinned = pack.get("pinned_memories", [])
-    pack["pinned_memories"] = pinned[:3]
-    if len(pack["pinned_memories"]) != len(pinned):
-        changed.append("pinned_memories")
     return changed
 
 
-def _trim_stage_4_shrink_lists(pack: dict[str, Any]) -> list[str]:
-    changed: list[str] = []
-    changed.extend(_shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80))
-    if pack.get("pinned_memories"):
-        pack["pinned_memories"] = []
-        changed.append("pinned_memories")
-    if pack.get("active_locks"):
-        pack["active_locks"] = []
-        changed.append("active_locks")
-    changed.extend(_shrink_project_lists(pack.get("project"), max_items=2))
-    return changed
+def _trim_stage_4_shorten_pinned(pack: dict[str, Any]) -> list[str]:
+    return _shrink_pinned_memories(pack, max_items=3, max_chars=160)
 
 
-def _trim_stage_5_truncate_project_lists(pack: dict[str, Any]) -> list[str]:
-    changed: list[str] = []
-    changed.extend(_shrink_project_lists(pack.get("project"), max_items=0))
-    return changed
+def _trim_stage_5_drop_memory_and_shrink_project(pack: dict[str, Any]) -> list[str]:
+    changed = _shrink_memory_section(pack.get("memory"), max_items=0, max_content_chars=80)
+    return changed + _shrink_project_lists(pack.get("project"), max_items=2)
 
+
+def _trim_stage_6_shrink_pinned_and_locks(pack: dict[str, Any]) -> list[str]:
+    return _shrink_pinned_memories(pack, max_items=1, max_chars=100) + _shrink_active_locks(pack, max_items=3)
+
+
+def _trim_stage_7_drop_pinned(pack: dict[str, Any]) -> list[str]:
+    return _shrink_pinned_memories(pack, max_items=0, max_chars=100)
+
+
+def _trim_stage_8_drop_project_lists(pack: dict[str, Any]) -> list[str]:
+    return _shrink_project_lists(pack.get("project"), max_items=0)
+
+
+def _trim_stage_9_drop_locks(pack: dict[str, Any]) -> list[str]:
+    """Locks protect files another agent is working on, so they go last."""
+    return _shrink_active_locks(pack, max_items=0)
+
+
+_TRIM_STAGES = (
+    _trim_stage_0_recent_events,
+    _trim_stage_1_events_and_session_details,
+    _trim_stage_2_knowledge_graph_memory_file_history,
+    _trim_stage_3_clear_events_and_shrink_memory,
+    _trim_stage_4_shorten_pinned,
+    _trim_stage_5_drop_memory_and_shrink_project,
+    _trim_stage_6_shrink_pinned_and_locks,
+    _trim_stage_7_drop_pinned,
+    _trim_stage_8_drop_project_lists,
+    _trim_stage_9_drop_locks,
+)
 
 _TOKEN_CHARS = 4
 
@@ -705,10 +741,11 @@ def _trim_pack_to_budget(pack: dict[str, Any], max_tokens: int | None) -> dict[s
     pack["token_budget_exceeded"] = False
     pack["budget_exceeded_reason"] = None
     _sync_token_count(pack)
-    stage = 0
-    while max_tokens is not None and pack["token_count"] > max_tokens and stage < 6:
-        trimmed_sections.extend(_apply_trim_stage(pack, stage))
-        stage += 1
+    for trim in _TRIM_STAGES:
+        if max_tokens is None or pack["token_count"] <= max_tokens:
+            break
+        trimmed_sections.extend(trim(pack))
+        _refresh_returned_page_freshness(pack)
         pack["trimmed"] = bool(trimmed_sections)
         pack["trimmed_sections"] = sorted(set(trimmed_sections))
         _sync_session_detail_selection(pack)

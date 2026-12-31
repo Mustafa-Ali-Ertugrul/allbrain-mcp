@@ -13,9 +13,15 @@ No database change: 1.2.0 and 1.2.1 can open the same database.
 
 ### Changed
 - **Notes in another language:** agents are told to write a `retrieve_memory` question in both languages in one query. `search.hint` gives the same advice.
+- **A small `max_tokens` keeps the important parts:** `get_context_pack` shortens long texts first (now also `rationale`) and then gives up search results, pinned memories, open tasks and, last, path locks. Before, one step removed all of them, so a pack could come back almost empty with room to spare.
 - **One `uv` version:** CI, the stress tests and the publish workflow all use uv 0.14.0. Releases were built with an older version than the one CI tested. The publish workflow also checks the checksum of uv and no longer reuses a cache from an earlier release.
 
 ### Fixed
+- **Taking over work found no memories:** `get_context_pack` without a task or a query searched for the words "continue task" and the task's id. It now searches with the goal and next step of that task. Event previews show short facts such as the reason of a handoff before long nested data.
+- **Path locks stayed behind:** `handoff_task`, `complete_task`, `fail_task` and a saved `task_completed` event now release the agent's own locks for that task. The answer lists them in `released_locks`; `save_event` adds the field only when a lock was released, and `save_events` does not add it. Locks of other agents, and locks claimed without a `task_id`, stay; a handoff names the latter in `untagged_locks_kept`.
+- **No reason when nothing happened:** `release_paths` lists in `skipped` what it did not release and why. When `claim_task` claims nothing, `data` is still null, and `reason` next to it says why (for example leased, assigned to another agent, waiting for other tasks, or unknown).
+- **The result given to `complete_task` could not be found:** its `output` is now part of the task's memory.
+- **Examples that failed:** the README demo and the community examples used event types that do not exist. They are now tested.
 - **Links and images on PyPI:** the README used relative links, which do not work on the PyPI project page. The page also gets links to the repository, documentation, changelog and issues. The test count and coverage figure that went out of date are gone.
 - **Internal reports in the source distribution:** the sdist shipped the whole `docs` folder, including internal reports with folder paths from a developer's computer. It now ships only the user guides, and the paths are removed from the repository's docs too. The wheel was not affected.
 

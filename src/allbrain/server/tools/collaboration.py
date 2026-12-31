@@ -345,7 +345,11 @@ def _register_lock_tools(mcp, context: BrainContext) -> None:
         paths: list[str] | None = None,
         lock_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Release advisory path locks owned by the current agent."""
+        """Release advisory path locks owned by the current agent.
+
+        ``skipped`` lists every requested path or lock id that was not released, with a reason:
+        ``not_found_or_expired``, ``held_by_other_agent`` (plus ``held_by``) or ``does_not_match_both``.
+        """
         return release_paths_impl(context, paths=paths, lock_ids=lock_ids).model_dump(mode="json")
 
     @mcp.tool

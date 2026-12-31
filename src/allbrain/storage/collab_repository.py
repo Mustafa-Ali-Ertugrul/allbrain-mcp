@@ -302,6 +302,35 @@ def _matches_release_criteria(
     return True
 
 
+def _skipped_requests(
+    active: list[PathLockRecord],
+    released_ids: set[str],
+    *,
+    owner_agent: str | None,
+    paths: list[str] | None,
+    lock_ids: list[str] | None,
+    force: bool,
+) -> list[dict[str, Any]]:
+    """Say for every requested path or lock id that was not released why it was not."""
+    requests = [("path", path) for path in dict.fromkeys(_normalize_lock_path(str(path)) for path in paths or [])]
+    requests.extend(("lock_id", lock_id) for lock_id in dict.fromkeys(lock_ids or []))
+    skipped: list[dict[str, Any]] = []
+    for key, value in requests:
+        matches = [lock for lock in active if (lock.path_pattern if key == "path" else lock.id) == value]
+        if any(lock.id in released_ids for lock in matches):
+            continue
+        entry: dict[str, Any] = {key: value}
+        if not matches:
+            entry["reason"] = "not_found_or_expired"
+        elif owner_agent is not None and not force and all(lock.owner_agent != owner_agent for lock in matches):
+            entry["reason"] = "held_by_other_agent"
+            entry["held_by"] = matches[0].owner_agent
+        else:
+            entry["reason"] = "does_not_match_both"
+        skipped.append(entry)
+    return skipped
+
+
 class CollabRepository:
     """Repository for path locks, agent messages, human approvals, and blocking event waits."""
 
@@ -442,11 +471,12 @@ class CollabRepository:
         if not force and owner_agent is None and not paths and not lock_ids:
             raise UserInputError("provide owner_agent, paths, lock_ids, or force=True")
         norm_paths = {_normalize_lock_path(str(p)) for p in paths} if paths is not None else None
+        clean_owner = owner_agent.strip() if owner_agent is not None else None
         project = self.projects.get_project_by_path(project_path)
         if project is None:
-            return {"released": [], "released_count": 0}
+            skipped = _skipped_requests([], set(), owner_agent=clean_owner, paths=paths, lock_ids=lock_ids, force=force)
+            return {"released": [], "released_count": 0, "skipped": skipped}
         id_set = set(lock_ids) if lock_ids is not None else None
-        clean_owner = owner_agent.strip() if owner_agent is not None else None
 
         with open_write_session(self.engine) as db:
             now = utc_now()
@@ -464,8 +494,53 @@ class CollabRepository:
                 lock.released_at = now
                 db.add(lock)
                 released.append(_lock_to_dict(lock))
+            skipped = _skipped_requests(
+                active,
+                {lock["id"] for lock in released},
+                owner_agent=clean_owner,
+                paths=paths,
+                lock_ids=lock_ids,
+                force=force,
+            )
             db.flush()
-            return {"released": released, "released_count": len(released)}
+            return {"released": released, "released_count": len(released), "skipped": skipped}
+
+    def _active_owner_locks(self, db: DbSession, *, project_id: int, owner_agent: str) -> list[PathLockRecord]:
+        locks = db.exec(
+            select(PathLockRecord)
+            .where(
+                PathLockRecord.project_id == project_id,
+                PathLockRecord.owner_agent == owner_agent.strip(),  # as claim_paths stores it
+                col(PathLockRecord.released_at).is_(None),
+            )
+            .order_by(col(PathLockRecord.path_pattern), col(PathLockRecord.id))
+        ).all()
+        now = utc_now()
+        return [lock for lock in locks if _as_utc(lock.expires_at) > now]
+
+    def release_task_locks(
+        self, db: DbSession, *, project_id: int, task_id: str, owner_agent: str
+    ) -> list[dict[str, Any]]:
+        """Release the owner's active locks for one task; the caller owns the transaction and commits it."""
+        locks = [
+            lock
+            for lock in self._active_owner_locks(db, project_id=project_id, owner_agent=owner_agent)
+            if lock.task_id == task_id
+        ]
+        now = utc_now()
+        for lock in locks:
+            lock.released_at = now
+            db.add(lock)
+        db.flush()
+        return [_lock_to_dict(lock) for lock in locks]
+
+    def untagged_lock_paths(self, db: DbSession, *, project_id: int, owner_agent: str) -> list[str]:
+        """Return the paths of the owner's active locks that name no task; nothing releases those with a task."""
+        return [
+            lock.path_pattern
+            for lock in self._active_owner_locks(db, project_id=project_id, owner_agent=owner_agent)
+            if lock.task_id is None
+        ]
 
     def list_active_locks(
         self,

@@ -430,7 +430,17 @@ _ATTEMPT_START_EVENTS = {
     EventType.TASK_REQUEUED.value,
     EventType.AGENT_EXECUTION_STARTED.value,
 }
-_OUTCOME_FIELDS = ("root_cause", "solution", "decision", "outcome", "verification", "summary", "result", "open_issues")
+_OUTCOME_FIELDS = (
+    "root_cause",
+    "solution",
+    "decision",
+    "outcome",
+    "verification",
+    "summary",
+    "result",
+    "open_issues",
+    "output",  # what complete_task stores
+)
 
 
 def _format_outcome_value(value: object) -> str | None:

@@ -85,7 +85,7 @@ Verification evidence, MCP load measurements, and limitations: [initial verifica
 # Agent A: save a plan
 uv run allbrain start --project . --agent agent-a
 # In Agent A's client, call:
-#   save_event(type="task_planned", payload={"task": "implement auth"})
+#   save_event(type="task_started", payload={"task_id": "shop:auth", "goal": "implement auth"})
 ```
 
 ```shell
@@ -213,8 +213,10 @@ See the [full setup guide](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/
 Once AllBrain is installed and the client is restarted, call:
 
 ```text
-save_event(type="task_started", payload={"task": "implement auth", "agent": "codex"})
+save_event(type="task_started", payload={"task_id": "shop:auth", "goal": "implement auth"})
 ```
+
+Always send both fields: `task_id` ties later updates to the same task, and `goal` is what the next agent sees and searches for.
 
 Then verify it was recorded:
 
