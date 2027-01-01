@@ -1014,15 +1014,21 @@ class EventRepository:
                 return None
             return event_to_read(event)
 
-    def get_events(self, *, project_path: str | Path | None, event_ids: list[str]) -> list[EventRead]:
+    def get_events(
+        self,
+        *,
+        project_path: str | Path | None,
+        event_ids: list[str],
+        _session: DbSession | None = None,
+    ) -> list[EventRead]:
         """Return existing events by ID in caller-supplied order, project-scoped.
 
         Missing IDs are silently skipped; order always matches *event_ids*.
         """
-        project = self.projects.get_project_by_path(project_path)
+        project = self.projects.get_project_by_path(project_path, _session=_session)
         if project is None or not event_ids:
             return []
-        with open_session(self.engine) as db:
+        with read_session(self.engine, _session) as db:
             rows = db.exec(
                 select(Event).where(
                     Event.project_id == project.id,

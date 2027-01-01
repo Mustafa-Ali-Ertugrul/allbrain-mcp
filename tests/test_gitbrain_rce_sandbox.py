@@ -291,28 +291,28 @@ def test_env_hard_overrides_defined() -> None:
     assert GitBrain._ENV_HARD_OVERRIDES["GIT_TERMINAL_PROMPT"] == "0"
 
 
-def test_safe_git_uses_execute_no_shell(tmp_path: Path) -> None:
-    """_safe_git must pass argv (not shell string) to repo.git.execute.
+def test_safe_git_uses_argv_no_shell_and_time_limit(tmp_path: Path) -> None:
+    """_safe_git must run git through subprocess with argv, no shell and a timeout.
 
-    GitPython's ``execute()`` accepts either a string (shell) or list (argv).
-    We verify via AST inspection that ``_safe_git`` passes the ``argv``
-    variable (a list) as the first positional argument, which prevents shell
-    injection. An optional ``env=`` kwarg is also expected and accepted —
-    it carries the sandboxed environment dict.
+    We verify via AST inspection that ``_safe_git`` passes the ``argv`` list to
+    ``_run_git_process`` and that ``_run_git_process`` calls ``subprocess.run``
+    with that argv list as the first positional argument, without ``shell=True``
+    and with an explicit timeout.
     """
     source = Path(__file__).resolve().parents[1] / "src" / "allbrain" / "domains" / "memory" / "gitbrain" / "parser.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
 
-    # Locate the GitBrain._safe_git method.
-    safe_git_node: ast.AsyncFunctionDef | ast.FunctionDef | None = None
+    functions: dict[str, ast.AsyncFunctionDef | ast.FunctionDef] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "_safe_git":
-            # Ensure it is the method on GitBrain (not a free function).
-            safe_git_node = node
-            break
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name in {"_safe_git", "_run_git_process"}:
+            functions[node.name] = node
+    assert "safe_git" not in functions
+    safe_git_node = functions.get("_safe_git")
+    run_node = functions.get("_run_git_process")
     assert safe_git_node is not None, "GitBrain._safe_git method not found in parser.py"
+    assert run_node is not None, "_run_git_process helper not found in parser.py"
 
-    # Assert `argv: list[str] = ["git", ...]` assignment appears in the body.
+    # Assert `argv: list[str] = ["git", ...]` assignment appears in _safe_git.
     has_argv_list_init = False
     for child in ast.walk(safe_git_node):
         if isinstance(child, ast.AnnAssign) and getattr(child.target, "id", None) == "argv":
@@ -323,24 +323,37 @@ def test_safe_git_uses_execute_no_shell(tmp_path: Path) -> None:
                     has_argv_list_init = True
     assert has_argv_list_init, 'argv must be a list literal starting with "git"'
 
-    # Find `self.repo.git.execute(...)` in _safe_git and confirm its first
-    # positional arg is the `argv` name (a list), not a string literal.
-    execute_calls: list[ast.Call] = []
-    for child in ast.walk(safe_git_node):
+    # _safe_git hands argv to _run_git_process (no repo.git.execute shell path).
+    run_calls = [
+        child
+        for child in ast.walk(safe_git_node)
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "_run_git_process"
+    ]
+    assert run_calls, "_safe_git must call _run_git_process(...)"
+    first_arg = run_calls[0].args[0] if run_calls[0].args else None
+    assert isinstance(first_arg, ast.Name) and first_arg.id == "argv", (
+        "first positional arg to _run_git_process() must be the `argv` list"
+    )
+
+    # _run_git_process calls subprocess.run(argv, ..., timeout=...), no shell.
+    subprocess_calls: list[ast.Call] = []
+    for child in ast.walk(run_node):
         if isinstance(child, ast.Call):
             func = child.func
             if (
                 isinstance(func, ast.Attribute)
-                and func.attr == "execute"
-                and isinstance(func.value, ast.Attribute)
-                and func.value.attr == "git"
+                and func.attr == "run"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "subprocess"
             ):
-                execute_calls.append(child)
-
-    assert execute_calls, "_safe_git must call self.repo.git.execute(...)"
-    first_call = execute_calls[0]
-    assert first_call.args, "_safe_git must pass argv as the first positional arg to execute()"
+                subprocess_calls.append(child)
+    assert subprocess_calls, "_run_git_process must call subprocess.run(...)"
+    first_call = subprocess_calls[0]
+    assert first_call.args, "_run_git_process must pass argv positionally"
     first_arg = first_call.args[0]
     assert isinstance(first_arg, ast.Name) and first_arg.id == "argv", (
-        "first positional arg to repo.git.execute() must be the `argv` list, not a shell string"
+        "first positional arg to subprocess.run() must be the `argv` list"
     )
+    keywords = {kw.arg: kw.value for kw in first_call.keywords if kw.arg}
+    assert "timeout" in keywords, "subprocess.run must have an explicit timeout"
+    assert not (isinstance(keywords.get("shell"), ast.Constant) and keywords["shell"].value is True)

@@ -295,7 +295,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                 )
                 if receipt is not None:
                     if receipt.request_hash == request_hash:
-                        return _replay_stored_batch(context, receipt, expected_count=len(prepared))
+                        return _replay_stored_batch(context, receipt, expected_count=len(prepared), db=db)
                     raise UserInputError(f"Batch key {batch_key!r} is already bound to a different request")
                 receipt = context.repository.batch_receipts.insert_receipt(
                     db,
@@ -340,7 +340,13 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
     return ToolResult(ok=True, data=result_data)
 
 
-def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int) -> ToolResult:
+def _replay_stored_batch(
+    context: BrainContext,
+    receipt: BatchReceiptRecord,
+    *,
+    expected_count: int,
+    db: Any | None = None,
+) -> ToolResult:
     """Return the original events of a completed receipt without writing.
 
     Replay is all-or-nothing: the receipt must be completed, must record
@@ -358,7 +364,11 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
         or not all(isinstance(event_id, str) and event_id for event_id in event_ids)
     ):
         raise UserInputError(f"Batch key {batch_key!r} does not record a complete batch")
-    stored = context.repository.get_events(project_path=context.project_path, event_ids=event_ids)
+    stored = context.repository.events.get_events(
+        project_path=context.project_path,
+        event_ids=event_ids,
+        _session=db,
+    )
     if [event.id for event in stored] != event_ids:
         raise UserInputError(f"Batch key {batch_key!r} original events are no longer available")
     return ToolResult(

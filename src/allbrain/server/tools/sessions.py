@@ -116,42 +116,6 @@ def _verify_project_session(context: BrainContext, session_id: int) -> bool:
     return _load_project_session(context, session_id) is not None
 
 
-def _ensure_session_summary_before_close(
-    context: BrainContext,
-    session: Session,
-    *,
-    reason: str,
-    ended_at: datetime,
-) -> bool:
-    """Append a deterministic SESSION_SUMMARY if the active session does not have one yet."""
-    if session.status != "active" or session.id is None:
-        return False
-    events = context.repository.list_session_events(session.id)
-    if any(event.type == EventType.SESSION_SUMMARY.value for event in events):
-        return False
-    summary = build_session_summary(
-        session,
-        events,
-        status="closed",
-        reason=reason,
-        git={},
-        ended_at=ended_at,
-        promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
-    )
-    agent = session.agent_name or context.agent_name
-    context.repository.append_event(
-        project_path=context.project_path,
-        session_id=session.id,
-        type=EventType.SESSION_SUMMARY.value,
-        source="allbrain",
-        payload=summary,
-        agent_id=agent,
-        branch=agent,
-        importance=3,
-    )
-    return True
-
-
 @handle_tool_errors
 def close_session_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """Manually close an active session."""
@@ -171,13 +135,36 @@ def close_session_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     if session is None:
         return ToolResult(ok=False, error=f"Session {session_id} not found")
     ended_at = utc_now()
-    summary_created = _ensure_session_summary_before_close(
-        context,
-        session,
+    agent = session.agent_name or context.agent_name
+    summary: dict[str, Any] | None = None
+    if session.status == "active":
+        try:
+            events = context.repository.list_session_events(session_id)
+            if not any(event.type == EventType.SESSION_SUMMARY.value for event in events):
+                summary = build_session_summary(
+                    session,
+                    events,
+                    status="closed",
+                    reason=reason,
+                    git={},
+                    ended_at=ended_at,
+                    promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
+                )
+        except Exception:
+            logger.exception("Session summary could not be built for session %s", session_id)
+    closed, summary_created, _changed = context.repository.sessions.close_session_with_summary(
+        session_id,
+        status="closed",
         reason=reason,
         ended_at=ended_at,
+        summary=summary,
+        summary_project_path=context.project_path,
+        summary_agent=agent,
+        summary_branch=agent,
+        summary_source="allbrain",
+        summary_importance=3,
+        write_summary=True,
     )
-    closed = context.repository.close_session(session_id, status="closed", reason=reason, ended_at=ended_at)
     if closed is None:
         return ToolResult(ok=False, error=f"Session {session_id} not found")
     with suppress(UserInputError):

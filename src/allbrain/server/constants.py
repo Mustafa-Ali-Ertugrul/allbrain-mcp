@@ -67,13 +67,6 @@ A lease past its TTL is reclaimed only after this buffer has elapsed, so clock
 skew or a still-live worker does not lose its lease (and its item) mid-write.
 """
 
-WORKER_LIVENESS_SECONDS = _env_int("ALLBRAIN_WORKER_LIVENESS_SECONDS", 300, minimum=0)
-"""A worker with a heartbeat record newer than this is considered live.
-
-Leases of live workers are fenced from reclamation even after expiry; the
-heartbeat must go stale before the reaper reclaims the lease.
-"""
-
 # Snapshot trigger
 DEFAULT_AUTO_SNAPSHOT_THRESHOLD = 50
 """Default snapshot weight threshold before auto-snapshot is triggered.

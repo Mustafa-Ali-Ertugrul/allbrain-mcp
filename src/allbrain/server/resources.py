@@ -87,7 +87,6 @@ def _git_fingerprint(context: BrainContext) -> dict[str, Any]:
             fp = GitBrain(context.project_path).build_fingerprint()
             if fp.get("is_repo"):
                 baseline = fp
-                context.git_baseline = baseline
         except Exception:
             baseline = None
     if baseline is None:

@@ -96,10 +96,7 @@ def test_old_git_refuses_a_repository_with_filters_instead_of_running_them(tmp_p
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "filter.x.clean", "evil"], check=True)
 
-    class OldGit:
-        version_info = (2, 30, 1)
-
-    monkeypatch.setattr(git_parser, "Git", OldGit)
+    monkeypatch.setattr(git_parser, "_git_version_tuple", lambda env: (2, 30, 1))
     with pytest.raises(git_parser.GitCommandError):
         git_parser.repo_command_overrides(tmp_path, dict(os.environ))
 

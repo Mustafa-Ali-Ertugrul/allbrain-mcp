@@ -154,6 +154,7 @@ def get_reliability_status_impl(context: BrainContext, **kwargs: Any) -> ToolRes
         "reconciled": 0,
         "deleted_empty": 0,
     }
+    result["middleware_failure_counts"] = context.failure_counts()
     semantic_events = [e for e in events if e.type not in NON_SEMANTIC_EVENT_TYPES]
     memory_event_count = len(semantic_events)
     memory_items = 0

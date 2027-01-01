@@ -6,6 +6,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import Any
 
 import anyio
 from sqlalchemy.engine import Engine
@@ -13,10 +14,7 @@ from sqlmodel import col, select
 
 from allbrain.models.entities import (
     PathLockRecord,
-    QueueItemRecord,
     Session,
-    WorkerHeartbeatRecord,
-    WorkerLeaseRecord,
     utc_now,
 )
 from allbrain.server.constants import (
@@ -25,7 +23,6 @@ from allbrain.server.constants import (
     LEASE_EXPIRY_GRACE_SECONDS,
     SESSION_CLEANUP_INTERVAL_SECONDS,
     STALE_SESSION_CLOSE_TTL_SECONDS,
-    WORKER_LIVENESS_SECONDS,
 )
 from allbrain.server.context import BrainContext
 from allbrain.server.lifecycle_middleware import AllBrainMiddleware  # noqa: F401
@@ -41,6 +38,52 @@ from allbrain.storage.database import open_write_session
 
 logger = logging.getLogger(__name__)
 
+SHUTDOWN_TIMEOUT_SECONDS = 45
+
+
+def _active_session_id(context: BrainContext) -> int | None:
+    with context._session_lock:
+        session = context._active_session
+        return session.id if session is not None else None
+
+
+def _detach_if_active(context: BrainContext, session_id: int) -> None:
+    with context._session_lock:
+        if context._active_session is not None and context._active_session.id == session_id:
+            context.active_session = None
+
+
+async def _shutdown_session(
+    context: BrainContext,
+    background: list[asyncio.Task[Any]],
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(SHUTDOWN_TIMEOUT_SECONDS) as scope:
+            for task in background:
+                task.cancel()
+            for task in background:
+                with suppress(asyncio.CancelledError):
+                    try:
+                        await task
+                    except Exception:
+                        logger.exception("Background loop failed during shutdown")
+            try:
+                await anyio.to_thread.run_sync(
+                    partial(finalize_active_session, context, status=status, reason=reason),
+                    abandon_on_cancel=True,
+                    limiter=anyio.CapacityLimiter(1),
+                )
+            except Exception:
+                if status == "failed":
+                    logger.exception("Failed-session finalization failed")
+                else:
+                    logger.exception("Session finalization failed")
+        if scope.cancelled_caught:
+            logger.error("Session shutdown did not finish within %d seconds", SHUTDOWN_TIMEOUT_SECONDS)
+
 
 def create_lifespan(context: BrainContext):
     @asynccontextmanager
@@ -52,25 +95,17 @@ def create_lifespan(context: BrainContext):
             asyncio.create_task(_heartbeat_loop(context)),
             asyncio.create_task(_cleanup_loop(context)),
         ]
+        status, reason = "closed", "stdio_eof"
         try:
             yield {"brain_context": context}
         except Exception:
-            try:
-                finalize_active_session(context, status="failed", reason="server_error")
-            except Exception:
-                logger.exception("Failed-session finalization failed")
+            status, reason = "failed", "server_error"
             raise
-        else:
-            try:
-                finalize_active_session(context, status="closed", reason="stdio_eof")
-            except Exception:
-                logger.exception("Session finalization failed")
+        except BaseException:
+            status, reason = "closed", "cancelled"
+            raise
         finally:
-            for task in background:
-                task.cancel()
-            for task in background:
-                with suppress(asyncio.CancelledError):
-                    await task
+            await _shutdown_session(context, background, status=status, reason=reason)
 
     return lifespan
 
@@ -78,10 +113,9 @@ def create_lifespan(context: BrainContext):
 async def _heartbeat_loop(context: BrainContext) -> None:
     while True:
         await anyio.sleep(HEARTBEAT_INTERVAL_SECONDS)
-        # Acquire the lock once for atomic session+id read (avoid TOCTOU).
-        with context._session_lock:
-            session = context._active_session
-            session_id = session.id if session is not None else None
+        # Read the lock-protected session under a worker thread so a short
+        # lock holder can never freeze the event loop.
+        session_id = await anyio.to_thread.run_sync(_active_session_id, context)
         if session_id is None:
             continue
         try:
@@ -102,9 +136,7 @@ async def _heartbeat_loop(context: BrainContext) -> None:
                 session_id,
                 getattr(touched, "status", "missing"),
             )
-            with context._session_lock:
-                if context._active_session is not None and context._active_session.id == session_id:
-                    context.active_session = None
+            await anyio.to_thread.run_sync(_detach_if_active, context, session_id)
             continue
         try:
             await anyio.to_thread.run_sync(record_git_changes, context, touched)
@@ -127,7 +159,7 @@ async def _cleanup_loop(context: BrainContext) -> None:
             # sleep). Every live session's heartbeat is old at this instant,
             # so reconciling now would mark live sessions stale. Skip one
             # round; heartbeats catch up before the next run.
-            # Worker heartbeats are just as old, so leases and locks wait as well.
+            # Treat the host gap as untrusted time for lease recovery and the sweep too.
             logger.info("Host suspend detected; skipping stale-session reconciliation this round")
         else:
             try:
@@ -170,52 +202,6 @@ async def _cleanup_loop(context: BrainContext) -> None:
             logger.exception("Cleanup bookkeeping failed")
 
 
-def _expire_worker_leases(db, *, stamp, reclaim_limit, liveness_limit, max_attempts):
-    """Release expired worker leases and requeue their leased queue items.
-
-    Safe to run concurrently: every mutation is a conditional update on a
-    committed row, so two servers never reclaim the same row, and a second
-    sweep is a no-op. A lease is reclaimed only when it is past its TTL by
-    more than the grace buffer and its worker shows no recent heartbeat.
-    """
-    live_workers = set(
-        db.exec(
-            select(WorkerHeartbeatRecord.worker_id).where(col(WorkerHeartbeatRecord.last_seen_at) > liveness_limit)
-        ).all()
-    )
-    expired = 0
-    requeued = 0
-    for lease in db.exec(
-        select(WorkerLeaseRecord).where(
-            WorkerLeaseRecord.state == "active",
-            col(WorkerLeaseRecord.expires_at) <= reclaim_limit,
-        )
-    ).all():
-        if lease.worker_id in live_workers:
-            continue
-        lease.state = "expired"
-        lease.released_at = stamp
-        db.add(lease)
-        expired += 1
-        record = db.get(QueueItemRecord, lease.queue_item_id)
-        if record is None or record.state != "leased" or record.lease_id != lease.id:
-            continue
-        if record.lease_expires_at is not None:
-            expires = record.lease_expires_at
-            if expires.tzinfo is None:
-                expires = expires.replace(tzinfo=UTC)
-            if expires > stamp:
-                continue
-        record.state = "queued" if record.attempts < max_attempts else "failed"
-        record.lease_id = None
-        record.leased_by = None
-        record.lease_expires_at = None
-        record.updated_at = stamp
-        db.add(record)
-        requeued += 1
-    return expired, requeued
-
-
 def _expire_path_locks(db, *, stamp):
     """Release unreleased path locks past their TTL."""
     expired = 0
@@ -250,19 +236,13 @@ def _sweep_expired_state(
     engine: Engine,
     *,
     now: datetime | None = None,
-    max_attempts: int = 3,
     stale_ttl_seconds: int = STALE_SESSION_CLOSE_TTL_SECONDS,
 ) -> dict[str, int]:
-    """Release expired leases/locks and close long-stale sessions in one write txn."""
+    """Release expired locks and close long-stale sessions in one write txn."""
     stamp = now or utc_now()
-    reclaim_limit = stamp - timedelta(seconds=LEASE_EXPIRY_GRACE_SECONDS)
-    liveness_limit = stamp - timedelta(seconds=WORKER_LIVENESS_SECONDS)
     cutoff = stamp - timedelta(seconds=stale_ttl_seconds)
-    counts = {"leases_expired": 0, "items_requeued": 0, "locks_expired": 0, "sessions_closed": 0}
+    counts = {"locks_expired": 0, "sessions_closed": 0}
     with open_write_session(engine) as db:
-        counts["leases_expired"], counts["items_requeued"] = _expire_worker_leases(
-            db, stamp=stamp, reclaim_limit=reclaim_limit, liveness_limit=liveness_limit, max_attempts=max_attempts
-        )
         counts["locks_expired"] = _expire_path_locks(db, stamp=stamp)
         counts["sessions_closed"] = _close_stale_sessions(db, cutoff=cutoff)
     return counts

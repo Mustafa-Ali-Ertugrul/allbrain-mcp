@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from allbrain.domains.memory.gitbrain.parser import GitBrain
@@ -15,17 +15,26 @@ logger = logging.getLogger(__name__)
 
 
 def ensure_session_started(context: BrainContext) -> Session:
-    session = context.ensure_active_session()
-    need_init = False
-    with context._session_lock:
-        if context.git_baseline is None:
-            context.git_baseline = {}
-            need_init = True
-    if need_init:
-        try:
+    while True:
+        session = context.ensure_active_session()
+        with context._session_lock:
+            state = context._git_state
+            if state.baseline is not None:
+                return session
+        with context._session_init_lock:
+            session = context.ensure_active_session()
+            with context._session_lock:
+                state = context._git_state
+                if state.baseline is not None:
+                    return session
+                if context._active_session is None or context._active_session.id != state.session_id:
+                    continue
             git_baseline = GitBrain(context.project_path).build_fingerprint()
             real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
             effective_branch = str(real_branch) if real_branch else None
+            with context._session_lock:
+                if context._git_state is not state:
+                    continue
             context.repository.append_event(
                 project_path=context.project_path,
                 session_id=session.id or 0,
@@ -43,12 +52,98 @@ def ensure_session_started(context: BrainContext) -> Session:
                 branch=effective_branch,
             )
             with context._session_lock:
-                context.git_baseline = git_baseline
-        except Exception:
-            with context._session_lock:
-                context.git_baseline = None
-            raise
-    return session
+                if context._git_state is not state:
+                    continue
+                state.baseline = git_baseline
+                return session
+
+
+def _build_summary(
+    context: BrainContext,
+    session: Session,
+    events: list[Any],
+    *,
+    status: str,
+    reason: str,
+    git: dict[str, Any] | None,
+    ended_at: datetime,
+    project_path: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        return build_session_summary(
+            session,
+            events,
+            status=status,
+            reason=reason,
+            git=git,
+            ended_at=ended_at,
+            promoted_ids=context.repository.get_promoted_event_ids(project_path=project_path or context.project_path),
+        )
+    except Exception:
+        logger.exception("Session summary could not be built for session %s", session.id)
+        return None
+
+
+def _active_session_state(context: BrainContext) -> tuple[Session | None, Any]:
+    with context._session_lock:
+        session = context.active_session
+        if session is None or session.id is None or session.status != "active":
+            return session, None
+        return session, context._git_state
+
+
+def _adopt_session(context: BrainContext, state: Any, session: Session) -> None:
+    with context._session_lock:
+        if context._git_state is state:
+            context.active_session = session
+
+
+def _finalize_git_checkpoint(context: BrainContext, session: Session, status: str) -> dict[str, Any]:
+    try:
+        return record_git_changes(
+            context,
+            session,
+            confidence="low" if status == "stale" else "medium",
+        )
+    except Exception:
+        logger.exception("Final git checkpoint failed for session %s", session.id)
+        return {}
+
+
+def _finalize_summary(
+    context: BrainContext,
+    session: Session,
+    *,
+    status: str,
+    reason: str,
+    final_fingerprint: dict[str, Any],
+    ended_at: datetime,
+) -> dict[str, Any] | None:
+    try:
+        events = context.repository.list_session_events(session.id or 0)
+        if any(event.type == EventType.SESSION_SUMMARY.value for event in events):
+            return None
+        return _build_summary(
+            context,
+            session,
+            events,
+            status=status,
+            reason=reason,
+            git=final_fingerprint,
+            ended_at=ended_at,
+        )
+    except Exception:
+        logger.exception("Session summary could not be built for session %s", session.id)
+        return None
+
+
+def _snapshot_after_close(context: BrainContext) -> None:
+    try:
+        from allbrain.server.tools._snapshot import maybe_auto_snapshot
+
+        maybe_auto_snapshot(context, project_path=context.project_path, force_baseline=True)
+    except Exception:
+        logger.exception("Final snapshot check failed")
 
 
 def finalize_active_session(
@@ -57,12 +152,13 @@ def finalize_active_session(
     status: str = "closed",
     reason: str = "stdio_eof",
 ) -> Session | None:
-    with context._session_lock:
-        session = context.active_session
-        if session is None or session.id is None:
-            return None
-        if session.status != "active":
+    with context._git_record_lock:
+        session, state = _active_session_state(context)
+        if state is None:
+            if session is None or session.id is None:
+                return None
             return session
+        assert session is not None and session.id is not None
         # Another process may have reconciled this session as stale while
         # this one was hung (zombie-EOF race). The in-memory copy can still
         # read "active", so re-read the authoritative row before writing a
@@ -70,46 +166,36 @@ def finalize_active_session(
         # reconciler and must not be duplicated here.
         fresh = _load_session(context, session.id)
         if fresh is not None and fresh.status != "active":
-            context.active_session = fresh
+            _adopt_session(context, state, fresh)
             return fresh
-        final_fingerprint = record_git_changes(
+        final_fingerprint = _finalize_git_checkpoint(context, session, status)
+        ended_at = utc_now()
+        summary = _finalize_summary(
             context,
             session,
-            confidence="low" if status == "stale" else "medium",
+            status=status,
+            reason=reason,
+            final_fingerprint=final_fingerprint,
+            ended_at=ended_at,
         )
-        events = context.repository.list_session_events(session.id)
-        ended_at = utc_now()
-        if not any(event.type == EventType.SESSION_SUMMARY.value for event in events):
-            summary = build_session_summary(
-                session,
-                events,
-                status=status,
-                reason=reason,
-                git=final_fingerprint,
-                ended_at=ended_at,
-                promoted_ids=context.repository.get_promoted_event_ids(project_path=context.project_path),
-            )
-            summary_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
-            effective_summary_branch = str(summary_branch) if summary_branch else None
-            context.repository.append_event(
-                project_path=context.project_path,
-                session_id=session.id,
-                type=EventType.SESSION_SUMMARY.value,
-                source="allbrain",
-                payload=summary,
-                agent_id=context.agent_name,
-                branch=effective_summary_branch,
-                importance=3,
-            )
-        closed = context.repository.close_session(session.id, status=status, reason=reason, ended_at=ended_at)
+        summary_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
+        closed, _summary_created, changed = context.repository.sessions.close_session_with_summary(
+            session.id,
+            status=status,
+            reason=reason,
+            ended_at=ended_at,
+            summary=summary,
+            summary_project_path=context.project_path,
+            summary_agent=context.agent_name,
+            summary_branch=str(summary_branch) if summary_branch else None,
+            summary_source="allbrain",
+            summary_importance=3,
+            write_summary=True,
+        )
         if closed is not None:
-            context.active_session = closed
-        try:
-            from allbrain.server.tools._snapshot import maybe_auto_snapshot
-
-            maybe_auto_snapshot(context, project_path=context.project_path, force_baseline=True)
-        except Exception:
-            logger.exception("Final snapshot check failed")
+            _adopt_session(context, state, closed)
+            if changed:
+                _snapshot_after_close(context)
         return closed
 
 
@@ -121,40 +207,137 @@ def reconcile_stale_sessions(
 ) -> list[Session]:
     """Close expired active sessions of this context's project only (never other projects)."""
     now = utc_now()
-    reconciled = context.repository.reconcile_stale_sessions(
+    stale_before = now - timedelta(seconds=stale_after_seconds)
+    hook_stale_before = now - timedelta(seconds=hook_stale_after_seconds)
+    candidates = context.repository.sessions.list_expired_active_sessions(
         project_path=context.project_path,
-        stale_before=now - timedelta(seconds=stale_after_seconds),
-        hook_stale_before=now - timedelta(seconds=hook_stale_after_seconds),
+        stale_before=stale_before,
+        hook_stale_before=hook_stale_before,
     )
-    for session in reconciled:
-        if session.status != "stale" or session.id is None:
+    reconciled: list[Session] = []
+    for session in candidates:
+        if session.status != "active" or session.id is None:
             continue
-        events = context.repository.list_session_events(session.id)
-        if any(event.type == EventType.SESSION_SUMMARY.value for event in events):
-            continue
-        payload = build_session_summary(
-            session,
-            events,
-            status="stale",
-            reason="heartbeat_expired",
-            git={},
-            ended_at=session.ended_at,
-            promoted_ids=context.repository.get_promoted_event_ids(
-                project_path=_project_path_for_session(context, session)
-            ),
-        )
         project_path = _project_path_for_session(context, session)
-        context.repository.append_event(
-            project_path=project_path,
-            session_id=session.id,
-            type=EventType.SESSION_SUMMARY.value,
-            source="allbrain",
-            payload=payload,
-            agent_id=session.agent_name,
-            branch=session.agent_name,
-            importance=3,
+        try:
+            events = context.repository.list_session_events(session.id)
+        except Exception:
+            logger.exception("Session summary could not be built for session %s", session.id)
+            events = None
+        if events:
+            ended_at = max(event.created_at for event in events)
+            summary = None
+            if not any(event.type == EventType.SESSION_SUMMARY.value for event in events):
+                summary = _build_summary(
+                    context,
+                    session,
+                    events,
+                    status="stale",
+                    reason="heartbeat_expired",
+                    git={},
+                    ended_at=ended_at,
+                    project_path=project_path,
+                )
+            status = "stale"
+        else:
+            ended_at = session.started_at if events is not None else utc_now()
+            summary = None
+            status = "empty" if events is not None else "stale"
+        closed, _summary_created, changed = context.repository.sessions.close_session_with_summary(
+            session.id,
+            status=status,
+            reason="heartbeat_expired",
+            ended_at=ended_at,
+            summary=summary,
+            summary_project_path=project_path,
+            summary_agent=session.agent_name,
+            summary_branch=session.agent_name,
+            summary_source="allbrain",
+            summary_importance=3,
+            write_summary=True,
+            stale_before=stale_before,
+            hook_stale_before=hook_stale_before,
         )
+        if changed and closed is not None:
+            reconciled.append(closed)
     return reconciled
+
+
+def _load_git_state(context: BrainContext, session_id: int) -> tuple[Any, dict[str, Any] | None, Any] | None:
+    with context._session_lock:
+        active = context._active_session
+        if active is None or active.id != session_id:
+            return None
+        state = context._git_state
+        return state, state.baseline, state.recorded
+
+
+def _recorded_git_keys(context: BrainContext, session_id: int, state: Any) -> set[Any] | None:
+    events = context.repository.list_session_events(session_id)
+    keys = {
+        (event.file_path, event.payload.get("fingerprint"), event.payload.get("change_kind"))
+        for event in events
+        if event.type == EventType.FILE_MODIFIED.value
+    }
+    with context._session_lock:
+        if context._git_state is not state:
+            return None
+        if state.recorded is None:
+            state.recorded = keys
+        return state.recorded
+
+
+def _store_git_baseline(context: BrainContext, state: Any, fingerprint: dict[str, Any]) -> bool:
+    with context._session_lock:
+        if context._git_state is not state:
+            return False
+        state.baseline = fingerprint
+        return True
+
+
+def _append_git_change(
+    context: BrainContext,
+    session_id: int,
+    state: Any,
+    recorded: set[Any],
+    change: dict[str, str],
+    fingerprints: dict[str, str],
+    branch: str | None,
+    confidence: str,
+) -> bool:
+    path = change["path"]
+    fingerprint = fingerprints.get(path, "missing")
+    key = (path, fingerprint, change["change_kind"])
+    with context._session_lock:
+        if context._git_state is not state:
+            return False
+        if key in recorded:
+            return True
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=session_id,
+        type=EventType.FILE_MODIFIED.value,
+        source="git_observer",
+        payload={
+            "change_kind": change["change_kind"],
+            "attribution": "observed",
+            "confidence": confidence,
+            "fingerprint": fingerprint,
+            "observed_by_session": session_id,
+            # Mirror the first-class event.file_path column so that
+            # consumers reading only payload_json (SQL json_extract,
+            # audit exports) can still attribute the file.
+            "file_path": path,
+        },
+        file_path=path,
+        agent_id=context.agent_name,
+        branch=branch,
+    )
+    with context._session_lock:
+        if context._git_state is not state:
+            return False
+        recorded.add(key)
+        return True
 
 
 def record_git_changes(
@@ -164,64 +347,33 @@ def record_git_changes(
     confidence: str = "low",
 ) -> dict[str, Any]:
     """Persist Git deltas observed since the previous session checkpoint."""
-    # Lock briefly to read baseline + recorded cache (state reads only).
-    with context._session_lock:
-        baseline = context.git_baseline
-        recorded = context._recorded_git_keys
+    with context._git_record_lock:
+        session_id = session.id
+        if session_id is None:
+            return {}
+        loaded = _load_git_state(context, session_id)
+        if loaded is None:
+            return {}
+        state, baseline, recorded = loaded
         if recorded is None:
-            events = context.repository.list_session_events(session.id or 0)
-            recorded = {
-                (event.file_path, event.payload.get("fingerprint"), event.payload.get("change_kind"))
-                for event in events
-                if event.type == EventType.FILE_MODIFIED.value
-            }
-            context._recorded_git_keys = recorded
-
-    # Expensive I/O outside the lock: subprocess calls (~50-200ms).
-    git = GitBrain(context.project_path)
-    final_fingerprint = git.build_fingerprint()
-
-    if baseline is None:
-        with context._session_lock:
-            context.git_baseline = final_fingerprint
-        return final_fingerprint
-
-    changes = git.changed_paths_between(baseline, final_fingerprint)
-
-    # Lock again for state mutation: write events + update baseline.
-    with context._session_lock:
+            recorded = _recorded_git_keys(context, session_id, state)
+            if recorded is None:
+                return {}
+        # Expensive I/O outside the lock: subprocess calls (~50-200ms).
+        git = GitBrain(context.project_path)
+        final_fingerprint = git.build_fingerprint()
+        if baseline is None:
+            return final_fingerprint if _store_git_baseline(context, state, final_fingerprint) else {}
+        changes = git.changed_paths_between(baseline, final_fingerprint)
         real_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
         branch = str(real_branch) if real_branch else None
         fingerprints = dict(final_fingerprint.get("files") or {})
         for change in changes:
-            path = change["path"]
-            fingerprint = fingerprints.get(path, "missing")
-            key = (path, fingerprint, change["change_kind"])
-            if key in recorded:
-                continue
-            context.repository.append_event(
-                project_path=context.project_path,
-                session_id=session.id or 0,
-                type=EventType.FILE_MODIFIED.value,
-                source="git_observer",
-                payload={
-                    "change_kind": change["change_kind"],
-                    "attribution": "observed",
-                    "confidence": confidence,
-                    "fingerprint": fingerprint,
-                    "observed_by_session": session.id,
-                    # Mirror the first-class event.file_path column so that
-                    # consumers reading only payload_json (SQL json_extract,
-                    # audit exports) can still attribute the file.
-                    "file_path": path,
-                },
-                file_path=path,
-                agent_id=context.agent_name,
-                branch=branch,
-            )
-            recorded.add(key)
-        context.git_baseline = final_fingerprint
-    return final_fingerprint
+            if not _append_git_change(context, session_id, state, recorded, change, fingerprints, branch, confidence):
+                return {}
+        if not _store_git_baseline(context, state, final_fingerprint):
+            return {}
+        return final_fingerprint
 
 
 def _project_path_for_session(context: BrainContext, session: Session) -> str:

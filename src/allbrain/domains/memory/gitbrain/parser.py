@@ -10,11 +10,49 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from git import Git, InvalidGitRepositoryError, NoSuchPathError, Repo
+from git import InvalidGitRepositoryError, NoSuchPathError, Repo
 from git.exc import GitCommandError
 
 from allbrain.config import canonicalize_project_path
 from allbrain.security.redaction import sanitize_text
+
+GIT_COMMAND_TIMEOUT_SECONDS = 10
+
+
+def _run_git_process(
+    argv: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str],
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    effective_timeout = GIT_COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        return subprocess.run(  # noqa: S603
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=effective_timeout,
+            **kwargs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", exc.stderr) from exc
+    except OSError as exc:
+        raise GitCommandError(argv, 127, str(exc)) from exc
+
+
+def _git_version_tuple(env: dict[str, str]) -> tuple[int, int]:
+    completed = _run_git_process(["git", "--version"], cwd=None, env=env)
+    if completed.returncode != 0:
+        raise GitCommandError(["git", "--version"], completed.returncode, completed.stderr)
+    match = re.search(r"(\d+)\.(\d+)", completed.stdout.decode("utf-8", errors="replace"))
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
 
 # Environment variables that carry credentials and must be
 # stripped before spawning any git subprocess.
@@ -68,9 +106,7 @@ def repo_command_overrides(repo_path: str | Path, env: dict[str, str]) -> dict[s
     ``GIT_CONFIG_*`` because ``-c`` cuts a name that contains ``=``.
     """
     argv = ["git", "config", "--null", "--name-only", "--get-regexp", r"^(filter|hook)\."]
-    listed = subprocess.run(  # noqa: S603
-        argv, cwd=str(repo_path), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10
-    )
+    listed = _run_git_process(argv, cwd=str(repo_path), env=env)
     if listed.returncode not in (0, 1):  # 1 means nothing is configured
         raise GitCommandError(argv, listed.returncode, listed.stderr)
     settings: dict[str, str] = {}
@@ -81,7 +117,7 @@ def repo_command_overrides(repo_path: str | Path, env: dict[str, str]) -> dict[s
             settings[f"{section}.required"] = "false"
         elif section.startswith("hook."):
             settings[f"{section}.enabled"] = "false"
-    if settings and Git().version_info[:2] < (2, 31):
+    if settings and _git_version_tuple(env) < (2, 31):
         raise GitCommandError(argv, 1, "git 2.31 or newer is needed to switch off this repository's filter commands")
     overrides = {"GIT_CONFIG_COUNT": str(len(settings))}
     for index, (key, value) in enumerate(settings.items()):
@@ -499,23 +535,30 @@ class GitBrain:
         (credential-bearing keys stripped, ``GIT_TERMINAL_PROMPT=0``,
         global/system git config disabled). Safe to call from any thread.
 
-        All ``_safe_git()`` calls pass this dict via ``execute(env=...)`` so
-        the sandbox holds even when GitPython spawns ``git`` subprocesses.
+        All ``_safe_git()`` calls pass this dict to the subprocess environment
+        so the sandbox holds when ``git`` is spawned.
         """
         env = {k: v for k, v in os.environ.items() if not _is_credential_var(k)}
         env.update(self._ENV_HARD_OVERRIDES)
         return env
 
+    def _git_execution_env(self, inline_env: dict[str, str]) -> dict[str, str]:
+        """Match GitPython's environment merge so spawned results stay identical."""
+        env = os.environ.copy()
+        env["LANGUAGE"] = "C"
+        env["LC_ALL"] = "C"
+        env.update(getattr(self.repo.git, "_environment", None) or {})
+        env.update(inline_env)
+        return env
+
     def _safe_git(self, *args: str) -> str:
-        """Run a git command with config overrides and sandboxed env.
+        """Run a git command with config overrides, sandboxed env and a time limit.
 
-        Wraps ``repo.git.execute()`` with mandatory ``-c`` overrides that
+        Passes argv directly (no shell) with mandatory ``-c`` overrides that
         neutralize untrusted-repo RCE vectors (fsmonitor, filters, protocols),
-        and an isolated ``env`` dict (built by ``_build_git_env()``) so the
-        spawned git process never inherits credential-bearing globals and
-        never mutates the process-wide ``os.environ``.
-
-        No shell is used — argv is passed directly.
+        an isolated ``env`` dict (built by ``_build_git_env()``) so the
+        spawned git process never mutates the process-wide ``os.environ``, and
+        ``GIT_COMMAND_TIMEOUT_SECONDS`` so a hung git cannot block forever.
 
         Args:
             *args: git subcommand and flags (e.g. ``"status", "--short"``).
@@ -524,16 +567,29 @@ class GitBrain:
             Command stdout as string.
 
         Raises:
-            GitCommandError: if the git command fails.
+            GitCommandError: if the git command fails or exceeds the time limit.
         """
         if self.repo is None:
             raise GitCommandError(["git"], 128, "repo is not initialized")
         argv: list[str] = ["git", *self._GIT_CONFIG_OVERRIDES, *args]
-        env = {**self._build_git_env(), **self._load_command_overrides()}
-        result = self.repo.git.execute(argv, env=env)
-        if isinstance(result, bytes):
-            return result.decode("utf-8", errors="replace")
-        return str(result)
+        inline_env = {**self._build_git_env(), **self._load_command_overrides()}
+        env = self._git_execution_env(inline_env)
+        cwd: str | None = self.repo.git._working_dir or os.getcwd()
+        try:
+            if not os.access(str(cwd), os.X_OK):
+                cwd = None
+        except (FileNotFoundError, OSError):
+            cwd = None
+        completed = _run_git_process(argv, cwd=str(cwd) if cwd is not None else None, env=env)
+        stdout = completed.stdout
+        if stdout.endswith(b"\n"):
+            stdout = stdout[:-1]
+        stderr = completed.stderr
+        if stderr.endswith(b"\n"):
+            stderr = stderr[:-1]
+        if completed.returncode != 0:
+            raise GitCommandError(argv, completed.returncode, stderr, stdout)
+        return stdout.decode("utf-8", errors="replace")
 
     def _load_command_overrides(self) -> dict[str, str]:
         if self._command_overrides is None:
