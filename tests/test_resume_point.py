@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from allbrain.cli.main import _claude_session_start
+from allbrain.cli._hooks import _claude_session_start
 from allbrain.orchestrator.task_state import split_goal, with_next_step
 from allbrain.server.tools.context_pack import _trim_pack_to_budget, get_context_pack_impl
 from allbrain.server.tools.events import save_event_impl

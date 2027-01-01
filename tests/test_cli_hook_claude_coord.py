@@ -7,6 +7,7 @@ from typing import Any
 
 from typer.testing import CliRunner
 
+from allbrain.cli import _hooks as cli_hooks
 from allbrain.cli import main as cli_main
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
@@ -91,7 +92,7 @@ def test_changes_older_than_window_are_ignored(tmp_path: Path, monkeypatch: Any)
     db_file, project = _setup(tmp_path)
     _edit(db_file, project, "sess-a", "parser.py")
     later = datetime.now(UTC) + timedelta(minutes=16)
-    monkeypatch.setattr(cli_main, "_claude_now", lambda: later)
+    monkeypatch.setattr(cli_hooks, "_claude_now", lambda: later)
 
     assert _pre(db_file, project, "sess-b", "README.md") == {}
 
@@ -143,8 +144,8 @@ def test_exception_path_returns_empty_and_exit_zero(tmp_path: Path, monkeypatch:
     def boom(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("simulated failure")
 
-    monkeypatch.setattr(cli_main, "_claude_pre_edit", boom)
-    monkeypatch.setattr(cli_main, "_claude_post_tool", boom)
+    monkeypatch.setattr(cli_hooks, "_claude_pre_edit", boom)
+    monkeypatch.setattr(cli_hooks, "_claude_post_tool", boom)
 
     assert _pre(db_file, project, "sess-b", "README.md") == {}
     assert _edit(db_file, project, "sess-a", "parser.py") == {}
@@ -240,7 +241,7 @@ def test_lock_check_failure_fails_open_and_logs(tmp_path: Path, monkeypatch: Any
     def boom(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("simulated lock failure")
 
-    monkeypatch.setattr(cli_main, "_lock_conflicts", boom)
+    monkeypatch.setattr(cli_hooks, "_lock_conflicts", boom)
     result = runner.invoke(
         cli_main.app,
         ["hook", "pre-edit", "--claude", "--db-path", str(db_file)],

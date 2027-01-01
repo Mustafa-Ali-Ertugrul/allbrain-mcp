@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from sqlmodel import select
 
-from allbrain.cli.main import _stale_task_line
+from allbrain.cli._hooks import _stale_task_line
 from allbrain.models.entities import QueueItemRecord, WorkerLeaseRecord
 from allbrain.models.schemas import TASK_KINDS
 from allbrain.server.app import create_mcp_server

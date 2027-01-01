@@ -169,6 +169,7 @@ def test_get_file_history_rejects_when_safe_project_file_returns_none(
 
 
 def test_candidate_lock_paths_handles_absolute_relative_and_out_of_project(tmp_path: Path) -> None:
+    from allbrain.cli import _hooks as cli_hooks
     from allbrain.cli import main as cli_main
 
     project = tmp_path / "proj"
@@ -176,8 +177,8 @@ def test_candidate_lock_paths_handles_absolute_relative_and_out_of_project(tmp_p
     target = project / "src" / "parser.py"
     target.write_text("x = 1\n", encoding="utf-8")
 
-    assert cli_main._candidate_lock_paths(str(target), project) == ["src/parser.py"]
-    assert cli_main._candidate_lock_paths("src\\parser.py", project) == ["src/parser.py"]
-    assert cli_main._candidate_lock_paths("/etc/passwd", project) == []
-    assert cli_main._candidate_lock_paths("C:\\Windows\\win.ini", project) == []
-    assert cli_main._candidate_lock_paths("../../secret.py", project) == []
+    assert cli_hooks._candidate_lock_paths(str(target), project) == ["src/parser.py"]
+    assert cli_hooks._candidate_lock_paths("src\\parser.py", project) == ["src/parser.py"]
+    assert cli_hooks._candidate_lock_paths("/etc/passwd", project) == []
+    assert cli_hooks._candidate_lock_paths("C:\\Windows\\win.ini", project) == []
+    assert cli_hooks._candidate_lock_paths("../../secret.py", project) == []

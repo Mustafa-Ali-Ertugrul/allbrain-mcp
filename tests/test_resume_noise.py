@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from allbrain.cli.main import _claude_session_start, _open_task_lines
+from allbrain.cli._hooks import _claude_session_start, _open_task_lines
 from allbrain.server.tools.context_pack import _shrink_project_lists
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.orchestrator import orchestrate_project_impl
