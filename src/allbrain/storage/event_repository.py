@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from sqlalchemy import and_, func, inspect, or_, true, update
+from sqlalchemy import String, and_, func, inspect, or_, true, type_coerce, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
@@ -116,6 +116,13 @@ def _status_column_available(db: DbSession) -> bool:
         # unavailable introspection: legacy schemas read as all-active.
         return False
     return "status" in {column["name"] for column in columns}
+
+
+def _row_matches_digest(row: Mapping[str, Any], digest: str) -> bool:
+    try:
+        return compute_row_digest(row) == digest
+    except (TypeError, ValueError, OverflowError):  # a damaged value, for example text in a number column
+        return False
 
 
 def _active_clause(db: DbSession, model: type[Event] = Event) -> Any:
@@ -1078,7 +1085,12 @@ class EventRepository:
 
     def _integrity_rows(self, project_id: int | None, page_size: int = 500) -> Iterator[Mapping[str, Any]]:
         """Yield what the integrity check needs of every event, oldest first, one page in memory at a time."""
-        columns = [getattr(Event, name) for name in (*ROW_DIGEST_COLUMNS, "payload_json", "stream_position")]
+        names = (*ROW_DIGEST_COLUMNS, "payload_json", "stream_position")
+        columns = [
+            # Read the time as stored: a damaged one must be reported, not stop the query.
+            type_coerce(Event.created_at, String).label(name) if name == "created_at" else getattr(Event, name)
+            for name in names
+        ]
         after: tuple[Any, Any] | None = None
         with open_session(self.engine) as db:
             while True:
@@ -1128,7 +1140,7 @@ class EventRepository:
                 stored is not None and stored != compute_integrity_hash(prev_hash, payload)
             ):
                 mismatches.append(position)
-            if row_digest is not None and row_digest != compute_row_digest(row):
+            if row_digest is not None and not _row_matches_digest(row, row_digest):
                 row_mismatches.append(position)
             prev_hash = stored or GENESIS
 

@@ -14,13 +14,14 @@ CONFLICT_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,
     EventType.TASK_BLOCKED.value,
 }
+SESSION_END_EVENT_TYPES = {EventType.SESSION_SUMMARY.value, EventType.RESOURCE_CLOSED.value}
 # The events above plus those that say who works on what: all that ``detect`` looks at.
 DETECTOR_EVENT_TYPES = CONFLICT_EVENT_TYPES | {
     EventType.TASK_FAILED.value,
     EventType.TASK_DELETED.value,
     EventType.LEASE_ACQUIRED.value,
-    EventType.SESSION_SUMMARY.value,
-    EventType.RESOURCE_CLOSED.value,
+    EventType.SESSION_STARTED.value,
+    *SESSION_END_EVENT_TYPES,
 }
 
 # Comparing every pair is quadratic: thousands of events on one file would take minutes and gigabytes.
@@ -77,8 +78,9 @@ def _build_boundaries(events: list[EventRead]) -> _ExecutionBoundaries:
         if event.source == "git_observer":
             continue
         sid = event.session_id
-        boundaries.session_start.setdefault(sid, idx)
-        if event.type in {EventType.SESSION_SUMMARY.value, EventType.RESOURCE_CLOSED.value}:
+        if event.type in DETECTOR_EVENT_TYPES:  # callers may leave the other events out; the answer must not change
+            boundaries.session_start.setdefault(sid, idx)
+        if event.type in SESSION_END_EVENT_TYPES:
             boundaries.session_end[sid] = idx
             continue
         agent = _agent_of(event)

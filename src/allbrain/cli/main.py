@@ -1433,7 +1433,7 @@ def _extract_hook_file(file_arg: str | None, payload: dict[str, Any]) -> str | N
     candidates: list[Any] = [file_arg, payload.get("file_path"), payload.get("file")]
     tool_input = payload.get("tool_input")
     if isinstance(tool_input, dict):
-        candidates.extend([tool_input.get("file_path"), tool_input.get("path")])
+        candidates.extend([tool_input.get("file_path"), tool_input.get("notebook_path"), tool_input.get("path")])
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()

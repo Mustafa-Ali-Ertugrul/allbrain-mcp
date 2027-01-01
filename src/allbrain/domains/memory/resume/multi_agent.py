@@ -37,7 +37,13 @@ class MultiAgentResumeEngine:
         include_git: bool,
         use_snapshot: bool,
         threshold: float = 0.7,
+        newest_event_at: datetime | None = None,
     ) -> dict[str, Any]:
+        """Build the layered resume.
+
+        ``newest_event_at`` is the time of the project's newest event; pass it when *events* is only a selection,
+        because it decides which conflicts are recent.
+        """
         global_state = self.incremental_engine.resume(
             project_path=project_path,
             project_id=project_id,
@@ -51,7 +57,8 @@ class MultiAgentResumeEngine:
         resolved = self.resolver.resolve(conflicts, events, agent_view)
         merged_events = self.merge_engine.merge(events, resolved)
         merged_state = self.state_engine.build_state({"events": merged_events, "git": global_state.get("git", {})})
-        newest_event_at = max((_as_utc(event.created_at) for event in events), default=None)
+        if newest_event_at is None:
+            newest_event_at = max((_as_utc(event.created_at) for event in events), default=None)
         decision_view = self._decision_view(
             global_state=global_state,
             conflicts=conflicts,

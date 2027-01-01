@@ -172,3 +172,52 @@ def test_installed_commands_keep_session_open_at_stop_and_summarize_once(tmp_pat
         assert len(summaries) == 1
     finally:
         repo.close()
+
+
+def test_reinstall_keeps_a_user_hook_that_shares_an_entry_with_ours(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    settings_path = project / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    guard = {"type": "command", "command": "python scripts/my_user_guard.py"}
+    old = {"type": "command", "command": "allbrain hook pre-edit --db-path /old.db"}
+    settings_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [old, guard]}]}}), encoding="utf-8"
+    )
+
+    install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
+
+    entries = _settings(project)["hooks"]["PreToolUse"]
+    assert entries[0] == {"matcher": "Edit", "hooks": [guard]}
+    assert len(entries) == 2 and "/old.db" not in json.dumps(entries)
+
+
+def test_notebook_edit_respects_path_locks_and_is_recorded(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    database = tmp_path / "hooks.db"
+    install_hooks("claude", project, db_path=database, force=True)
+    hooks = _settings(project)["hooks"]
+    engine = create_engine_for_path(database)
+    init_db(engine)
+    repository = BrainRepository(engine)
+    try:
+        session = repository.create_session(project, "other-agent")
+        repository.collab.claim_paths(project, paths=["locked.ipynb"], owner_agent="other-agent", reason="editing")
+
+        def payload(event: str, name: str) -> dict[str, Any]:
+            return {
+                "session_id": "s1",
+                "cwd": str(project),
+                "hook_event_name": event,
+                "tool_name": "NotebookEdit",
+                "tool_input": {"notebook_path": str(project / name), "new_source": "1"},
+            }
+
+        denied = _invoke_hook(_commands(hooks["PreToolUse"][0])[0], payload("PreToolUse", "locked.ipynb"))
+        assert "deny" in denied.output
+        _invoke_hook(_commands(hooks["PostToolUse"][0])[0], payload("PostToolUse", "free.ipynb"))
+        events = repository.list_events(project_path=project, limit=50)
+        assert [e.file_path for e in events if e.type == "file_modified"] == ["free.ipynb"]
+        assert session.id is not None
+    finally:
+        repository.close()

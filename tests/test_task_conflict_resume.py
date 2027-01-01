@@ -11,7 +11,7 @@ from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
 from allbrain.models.entities import Event
 from allbrain.models.schemas import EventRead
 from allbrain.server.tools.projections import _cap_conflict_view, apply_canonical_task_view
-from allbrain.server.tools.snapshots import resume_project_impl
+from allbrain.server.tools.snapshots import create_snapshot_impl, resume_project_impl
 from allbrain.storage.database import open_write_session
 from tests._helpers import make_context
 
@@ -182,3 +182,106 @@ def test_old_conflict_does_not_hide_task_resume_point(tmp_path) -> None:
     assert resumed.data["conflict_count"] == 1
     assert resumed.data["resume_point"]["task_id"] == "t1"
     assert resumed.data["next_step"] == "continue task t1"
+
+
+def _old_conflict_then_task(context) -> None:
+    def append(event_type: str, payload: dict[str, object], agent_id: str) -> None:
+        context.repository.append_event(
+            project_path=context.project_path,
+            session_id=context.active_session_id,
+            type=event_type,
+            payload=payload,
+            source="test",
+            agent_id=agent_id,
+            file_path=payload.get("file_path"),
+        )
+
+    append("file_modified", {"file_path": "shared.py"}, "agent-a")
+    append("file_modified", {"file_path": "shared.py"}, "agent-b")
+    with open_write_session(context.repository.engine) as db:
+        for event in db.exec(select(Event).where(Event.type == "file_modified")).all():
+            event.created_at -= timedelta(days=30)
+            db.add(event)
+        db.commit()
+    # None of these is an event that the conflict detector reads.
+    append("goal_set", {"goal": "ship"}, "agent-a")
+    append("task_created", {"task_id": "t1", "goal": "ship release"}, "agent-a")
+
+
+def test_age_of_a_conflict_counts_from_the_newest_event_of_any_type(tmp_path) -> None:
+    context = make_context(tmp_path, auto_snapshot_threshold=10**6)
+    _old_conflict_then_task(context)
+    assert create_snapshot_impl(context, force=True).ok
+
+    for use_snapshot in (True, False):
+        for detail in ("slim", "full"):
+            resumed = resume_project_impl(context, detail=detail, include_git=False, use_snapshot=use_snapshot)
+            assert resumed.ok and resumed.data is not None
+            assert resumed.data["next_step"] == "continue task t1", (use_snapshot, detail)
+
+
+def test_requeued_task_is_not_reported_as_blocked(tmp_path) -> None:
+    for end_type in ("task_requeued", "lease_expired", "task_assigned"):
+        context = make_context(tmp_path / end_type, auto_snapshot_threshold=10**6)
+        for event_type, payload in (
+            ("task_created", {"task_id": "t1", "goal": "Deploy"}),
+            ("task_blocked", {"task_id": "t1", "reason": "waiting on review"}),
+            (end_type, {"task_id": "t1", "agent_id": "agent-a"}),
+        ):
+            context.repository.append_event(
+                project_path=context.project_path,
+                session_id=context.active_session_id,
+                type=event_type,
+                payload=payload,
+                source="test",
+            )
+        for detail in ("slim", "full"):
+            data = resume_project_impl(context, detail=detail, include_git=False, use_snapshot=False).data
+            assert data["blocked"] == [], (end_type, detail)
+            assert data["next_step"] == "continue task t1", (end_type, detail)
+            assert "blocked_reason" not in (data["resume_point"] or {}), (end_type, detail)
+
+
+def test_short_and_full_resume_see_the_same_conflicts(tmp_path) -> None:
+    edit = ("file_modified", {"file_path": "a.py"})
+    cases = {
+        # The summary that ends the first session is written by the server itself.
+        "one after the other": ([(1, "a", *edit), (1, "allbrain", "session_summary", {}), (2, "b", *edit)], 0),
+        # The second session began before the first one ended.
+        "at the same time": (
+            [
+                (2, "b", "session_started", {}),
+                (1, "a", *edit),
+                (1, "allbrain", "session_summary", {}),
+                (2, "b", *edit),
+            ],
+            1,
+        ),
+    }
+    for name, (steps, expected) in cases.items():
+        context = make_context(tmp_path / name, auto_snapshot_threshold=10**6)
+        second = context.repository.create_session(context.project_path, "b")
+        sessions = {1: context.active_session_id, 2: second.id}
+        for session, agent_id, event_type, payload in steps:
+            if event_type == "session_summary":
+                payload = {"session_id": sessions[session]}
+            context.repository.append_event(
+                project_path=context.project_path,
+                session_id=sessions[session],
+                type=event_type,
+                payload=payload,
+                source="test",
+                agent_id=agent_id,
+                file_path=payload.get("file_path"),
+            )
+        with open_write_session(context.repository.engine) as db:
+            for event in db.exec(select(Event).where(Event.type == "file_modified")).all():
+                event.type = "FILE_MODIFIED"  # as old versions stored it
+                db.add(event)
+            db.commit()
+        assert create_snapshot_impl(context, force=True).ok
+        for use_snapshot in (True, False):
+            for detail in ("slim", "full"):
+                resumed = resume_project_impl(context, detail=detail, include_git=False, use_snapshot=use_snapshot)
+                view = resumed.data["conflict_view"] if detail == "full" else {"count": resumed.data["conflict_count"]}
+                assert view["count"] == expected, (name, use_snapshot, detail)

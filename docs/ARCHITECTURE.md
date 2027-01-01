@@ -249,7 +249,7 @@ unrelated labels such as `deploy` and `implementation` do not match.
 | arbitration | `allbrain.domains.collaboration.arbitration` | `allbrain.arbitration` | `ArbitrationManager` |
 | reputation | `allbrain.domains.collaboration.reputation` | `allbrain.reputation` | reputation |
 | distributed | `allbrain.domains.collaboration.distributed` | `allbrain.distributed` | distributed coordination |
-| workflow | `allbrain.domains.collaboration.workflow` | `allbrain.workflow` | `WorkflowSnapshotBuilder` |
+| workflow | `allbrain.domains.collaboration.workflow` | `allbrain.workflow` | `WorkflowEngine`, `SubtaskScheduler` |
 | workspace | `allbrain.domains.collaboration.workspace` | `allbrain.workspace` | shared workspace |
 | agents | `allbrain.domains.collaboration.agents` | `allbrain.agents` | agent management |
 | routing | `allbrain.domains.collaboration.routing` | `allbrain.routing` | routing |

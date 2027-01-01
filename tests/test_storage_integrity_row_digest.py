@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -144,7 +144,18 @@ def test_verify_pages_events_and_public_reads_hide_row_digest(tmp_path: Path) ->
     ctx = make_context(tmp_path)
     rows = [_append(ctx, payload={"step": index}) for index in range(501)]
 
-    report = ctx.repository.verify_integrity(ctx.project_path)
+    pages: list[str] = []
+
+    def count_pages(_conn, _cursor, statement, *_args) -> None:
+        if "payload_json" in statement and statement.lstrip().startswith("SELECT"):
+            pages.append(statement)
+
+    sqlalchemy_event.listen(ctx.repository.engine, "before_cursor_execute", count_pages)
+    try:
+        report = ctx.repository.verify_integrity(ctx.project_path)
+    finally:
+        sqlalchemy_event.remove(ctx.repository.engine, "before_cursor_execute", count_pages)
+    assert len(pages) >= 2
     public_list = ctx.repository.list_events(project_path=ctx.project_path, limit=1)[0]
     public_event = ctx.repository.get_event(rows[-1].id)
 
@@ -349,3 +360,56 @@ def test_doctor_warns_about_foreign_key_violations_without_failing(tmp_path: Pat
 
     assert result.exit_code == 0, result.output
     assert "warning foreign key: event: 1 violation(s)" in result.output.lower()
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("created_at", "not-a-timestamp"),
+        ("importance", "high"),
+        ("impact_score", "not-a-float"),
+        ("payload_version", "v2"),
+    ],
+)
+def test_damaged_column_is_reported_instead_of_stopping_the_check(tmp_path: Path, column: str, value: str) -> None:
+    ctx = make_context(tmp_path)
+    row = _append(ctx)
+    _append(ctx)
+    with ctx.repository.engine.begin() as connection:
+        connection.execute(text(f"UPDATE event SET {column}=:value WHERE id=:id"), {"value": value, "id": row.id})
+
+    report = ctx.repository.verify_integrity(ctx.project_path)
+
+    assert report["ok"] is False
+    assert report["row_mismatches"] == [row.stream_position]
+    assert report["total_events"] == 2
+
+
+def test_moved_history_stays_sealed_with_other_time_zone_and_empty_source(tmp_path: Path) -> None:
+    ctx = make_context(tmp_path / "source")
+    row = _append(ctx, source="")
+    shifted = row.created_at.replace(tzinfo=UTC).astimezone(timezone(timedelta(hours=3)))
+    with ctx.repository.engine.begin() as connection:
+        connection.execute(
+            text("UPDATE event SET created_at=:at WHERE id=:id"),
+            {"at": shifted.isoformat(timespec="microseconds"), "id": row.id},
+        )
+    assert ctx.repository.verify_integrity(ctx.project_path)["ok"] is True
+
+    merged = create_engine_for_path(tmp_path / "merged.db")
+    imported = create_engine_for_path(tmp_path / "imported.db")
+    try:
+        init_db(merged)
+        source_path = Path(str(ctx.repository.engine.url.database))
+        HistoryRepairer(merged, project_path=ctx.project_path, target_path=tmp_path / "merged.db").apply([source_path])
+        report = BrainRepository(merged).verify_integrity(ctx.project_path)
+        assert report["total_events"] == 1 and report["ok"] is True
+
+        init_db(imported)
+        export_project_jsonl(merged, ctx.project_path, tmp_path / "events.jsonl")
+        import_project_jsonl(imported, tmp_path / "events.jsonl", ctx.project_path)
+        report = BrainRepository(imported).verify_integrity(ctx.project_path)
+        assert report["total_events"] == 1 and report["ok"] is True
+    finally:
+        merged.dispose()
+        imported.dispose()

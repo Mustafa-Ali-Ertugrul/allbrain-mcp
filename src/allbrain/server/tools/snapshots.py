@@ -22,6 +22,7 @@ from allbrain.server.tools._events import (
     load_events_through_cursor,
     load_resume_conflict_window,
     load_task_projection,
+    newest_activity_at,
     select_resume_conflict_window,
 )
 from allbrain.server.tools._shared import (
@@ -260,12 +261,13 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         snapshot_repo=snapshots,
     )
     surface_events = [event for event in events if event.type not in _AUDIT_EVENT_TYPES]
-    if data.detail == "slim":
-        surface_events = (
-            load_resume_conflict_window(context, project_id=project.id)
-            if reader.delta_only
-            else select_resume_conflict_window(surface_events)
-        )
+    newest_event_at = None
+    if data.detail == "slim" and reader.delta_only:
+        surface_events = load_resume_conflict_window(context, project_id=project.id)
+        newest_event_at = newest_activity_at(context, project_id=project.id, excluded_types=_AUDIT_EVENT_TYPES)
+    elif data.detail == "slim":
+        newest_event_at = max((event.created_at for event in surface_events), default=None)
+        surface_events = select_resume_conflict_window(surface_events)
     resume = MultiAgentResumeEngine(incremental).resume(
         project_path=context.project_path,
         project_id=project.id,
@@ -274,9 +276,8 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         include_git=data.include_git,
         # The snapshot store only exposes a snapshot when the caller requested one.
         use_snapshot=True,
+        newest_event_at=newest_event_at,
     )
-    if snapshots.snapshot_rebuild_required:
-        resume["snapshot_rebuild_required"] = True
     task_view: dict[str, Any] | None = None
     metrics: dict[str, Any] = {}
     if data.use_snapshot and reader.delta_only:

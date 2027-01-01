@@ -251,6 +251,8 @@ class TaskStateReducer:
         handler = self._handlers.get(event.type)
         if handler:
             handler(task, event, dependencies, handoffs)
+        if task["status"] != "blocked":
+            task["blocked_reason"] = None
 
     def _handle_task_created(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]

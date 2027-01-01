@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session as DbSession
@@ -82,6 +83,14 @@ class SnapshotRepo:
         record.metadata_json = metadata_json
         record.created_at = utc_now()
         db.add(record)
+        # The rebuilt snapshot keeps its id. One made later, or with the clock ahead, would still count as the latest.
+        db.execute(
+            delete(SnapshotRecord).where(
+                SnapshotRecord.project_id == record.project_id,
+                SnapshotRecord.id != record.id,
+                col(SnapshotRecord.created_at) >= record.created_at,
+            )
+        )
         db.commit()
         db.refresh(record)
 
@@ -124,8 +133,6 @@ class SnapshotRepo:
 
     def delete_for_project(self, project_id: int) -> int:
         """Delete all snapshot rows for a project. Returns deleted row count."""
-        from sqlalchemy import delete
-
         with open_write_session(self.engine) as db:
             result = db.execute(delete(SnapshotRecord).where(SnapshotRecord.project_id == project_id))
             db.commit()

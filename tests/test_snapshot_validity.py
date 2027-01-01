@@ -11,7 +11,7 @@ from allbrain.models.entities import Event, Project
 from allbrain.security.quarantine import mark_quarantined
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.events import promote_event_impl
-from allbrain.server.tools.snapshots import create_snapshot_impl, resume_project_impl
+from allbrain.server.tools.snapshots import create_snapshot_impl, resume_project_impl, resume_with_intent_impl
 from allbrain.storage.database import open_session, open_write_session
 from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 from tests._helpers import make_context, make_context_from_repo
@@ -281,3 +281,69 @@ def test_git_observer_burst_does_not_hide_fresh_conflict(tmp_path: Path) -> None
     replay = _resume(context, use_snapshot=False, detail="slim")
     assert with_snapshot["conflict_view"] == replay["conflict_view"]
     assert with_snapshot["conflict_view"]["count"] == 1
+
+
+def test_rebuilt_snapshot_is_the_latest_one_even_in_the_same_clock_tick(tmp_path: Path, monkeypatch) -> None:
+    context = make_context(tmp_path)
+    project = context.repository.get_project_by_path(context.project_path)
+    assert project is not None and project.id is not None
+    repo = SnapshotRepo(context.repository.engine)
+    _append(context, "file_modified", {"file_path": "a.py"})
+    maybe_auto_snapshot(context, project_path=context.project_path, force_baseline=True)
+    first = repo.get_latest(project.id)
+    newest = _append(context, "file_modified", {"file_path": "b.py"})
+    repo.save(
+        project_id=project.id,
+        event_cursor=newest.id,
+        state=first.state,
+        metadata={**first.metadata, "aborted_count_through_cursor": 0},
+    )
+    second = repo.get_latest(project.id)
+    assert second is not None and second.event_cursor == newest.id
+    context.repository.events.abort_events(project_path=context.project_path, event_ids=[newest.id])
+
+    monkeypatch.setattr("allbrain.storage.snapshot_repo.utc_now", lambda: second.created_at)
+    repo.save(
+        project_id=project.id,
+        event_cursor=first.event_cursor,
+        state=first.state,
+        metadata=first.metadata,
+        replace_existing=True,
+    )
+
+    latest = repo.get_latest(project.id)
+    assert latest is not None and latest.id == first.id
+    assert not snapshot_is_stale(latest, engine=context.repository.engine)
+
+
+def test_unforced_snapshot_after_abort_is_rebuilt_once_and_then_reused(tmp_path: Path) -> None:
+    context = make_context(tmp_path)
+    aborted = _append(context, "file_modified", {"file_path": "aborted.py"})
+    _append(context, "file_modified", {"file_path": "current.py"})
+    assert create_snapshot_impl(context, force=True).ok
+    context.repository.events.abort_events(project_path=context.project_path, event_ids=[aborted.id])
+
+    for detail_of in (
+        lambda: _resume(context, use_snapshot=True),
+        lambda: _resume(context, use_snapshot=True)["global_view"],
+        lambda: resume_with_intent_impl(context, detail="full", include_git=False).data["global_state"],
+    ):
+        assert detail_of()["snapshot_rebuild_required"] is True
+    assert create_snapshot_impl(context, force=False).data["reused"] is False
+    assert create_snapshot_impl(context, force=False).data["reused"] is True
+    assert _resume(context, use_snapshot=True)["snapshot_rebuild_required"] is False
+
+
+def test_auto_snapshot_ignores_the_waiting_time_when_the_last_one_is_stale(tmp_path: Path) -> None:
+    context = make_context(tmp_path, snapshot_check_interval=1, snapshot_min_interval_seconds=3600)
+    hidden = _append(context, "file_modified", {"file_path": "promoted.py"}, quarantined=True)
+    _append(context, "file_modified", {"file_path": "clean.py"})
+    maybe_auto_snapshot(context, project_path=context.project_path, force_baseline=True)
+    reviewer = make_context_from_repo(context.repository, Path(context.project_path), agent="reviewer")
+    assert promote_event_impl(reviewer, event_id=hidden.id).ok
+
+    maybe_auto_snapshot(context, project_path=context.project_path)
+
+    project = context.repository.get_project_by_path(context.project_path)
+    latest = SnapshotRepo(context.repository.engine).get_latest(project.id)
+    assert "promoted.py" in latest.state["global_view"]["working_files"]

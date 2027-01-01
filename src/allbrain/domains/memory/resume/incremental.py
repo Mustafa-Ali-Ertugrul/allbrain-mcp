@@ -56,7 +56,8 @@ class IncrementalResumeEngine:
                     "snapshot_used": False,
                     "snapshot_cursor": snapshot.event_cursor if snapshot is not None else None,
                     "delta_event_count": len(events),
-                    "snapshot_rebuild_required": snapshot is not None,
+                    "snapshot_rebuild_required": snapshot is not None
+                    or bool(getattr(self.snapshot_repo, "snapshot_rebuild_required", False)),
                 }
             )
             return result

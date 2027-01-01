@@ -28,7 +28,7 @@ These are required for the supported product loop: install → MCP tools → eve
 | `foundations` | Ordering helpers |
 | `replay` | Deterministic replay utilities |
 | `resume` | Project resume engines (incl. multi-agent, slim path) |
-| `snapshot` | Snapshot build / adapters / versions |
+| `snapshot` | Snapshot build / versions |
 | `memory` | Semantic memory builder/retriever |
 | `orchestrator` | Task graph, deterministic scheduler, capabilities |
 | `gitbrain` | Safe git context for tools |

@@ -164,8 +164,8 @@ class HistoryRepairer:
                                 canonical_project_path=source_path,
                                 key=_compute_project_key(source_path),
                                 name=row["name"],
-                                created_at=_datetime(row["created_at"]),
-                                updated_at=_datetime(row["updated_at"]),
+                                created_at=_parse_utc_naive(row["created_at"]),
+                                updated_at=_parse_utc_naive(row["updated_at"]),
                             )
                             target.add(existing)
                             target.flush()
@@ -190,13 +190,13 @@ class HistoryRepairer:
                                 ),
                                 client_name=row["client_name"] if "client_name" in source_columns else None,
                                 client_version=row["client_version"] if "client_version" in source_columns else None,
-                                started_at=_datetime(row["started_at"]),
+                                started_at=_parse_utc_naive(row["started_at"]),
                                 last_heartbeat_at=(
-                                    _datetime(row["last_heartbeat_at"])
+                                    _parse_utc_naive(row["last_heartbeat_at"])
                                     if "last_heartbeat_at" in source_columns and row["last_heartbeat_at"]
-                                    else _datetime(row["started_at"])
+                                    else _parse_utc_naive(row["started_at"])
                                 ),
-                                ended_at=_datetime(row["ended_at"]) if row["ended_at"] else None,
+                                ended_at=_parse_utc_naive(row["ended_at"]) if row["ended_at"] else None,
                                 status=row["status"],
                                 close_reason=row["close_reason"] if "close_reason" in source_columns else None,
                             )
@@ -400,10 +400,6 @@ def backup_sqlite(path: Path) -> Path:
             _remove_backup_artifacts(temp_path)
 
 
-def _datetime(value: str | datetime) -> datetime:
-    return value if isinstance(value, datetime) else datetime.fromisoformat(value)
-
-
 def _remap_payload_session_id(payload_json: str, *, source_session_id: int, target_session_id: int) -> str:
     """Keep imported payload session references aligned with their target row."""
     try:
@@ -446,7 +442,7 @@ def _build_merged_event(
         impact_score=row["impact_score"],
         caused_by=row["caused_by"],
         branch=row["branch"],
-        created_at=_datetime(row["created_at"]),
+        created_at=_parse_utc_naive(row["created_at"]),
         stream_position=stream_position,
         integrity_hash=row["integrity_hash"] if "integrity_hash" in event_columns else None,
         meta_json=row["meta_json"] if "meta_json" in event_columns else None,
@@ -689,7 +685,7 @@ def _import_event_line(
         session_id=target_sid,
         agent_id=row.get("agent_id"),
         type=str(row["type"]),
-        source=str(row.get("source") or "jsonl_import"),
+        source="jsonl_import" if row.get("source") is None else str(row["source"]),
         file_path=row.get("file_path"),
         payload_json=str(row.get("payload_json") or "{}"),
         payload_version=int(row.get("payload_version") or 1),

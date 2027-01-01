@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlmodel import col, select
 
-from allbrain.domains.collaboration.conflict.detector import DETECTOR_EVENT_TYPES
+from allbrain.domains.collaboration.conflict.detector import DETECTOR_EVENT_TYPES, SESSION_END_EVENT_TYPES
 from allbrain.events import EventType
 from allbrain.models.entities import Event
 from allbrain.models.schemas import UserInputError
@@ -73,7 +74,9 @@ def select_resume_conflict_window(events: list, *, limit: int = 1_000) -> list:
     candidates = [
         event
         for event in events
-        if event.type in DETECTOR_EVENT_TYPES and event.source != "git_observer" and event.agent_id != "allbrain"
+        if event.type in DETECTOR_EVENT_TYPES
+        and event.source != "git_observer"
+        and (event.agent_id != "allbrain" or event.type in SESSION_END_EVENT_TYPES)
     ]
     return candidates[-limit:]
 
@@ -86,14 +89,35 @@ def load_resume_conflict_window(context: BrainContext, *, project_id: int, limit
             .where(
                 Event.project_id == project_id,
                 Event.status == "active",
-                col(Event.type).in_(DETECTOR_EVENT_TYPES),
+                col(Event.type).in_(_stored_types(DETECTOR_EVENT_TYPES)),
                 Event.source != "git_observer",
-                or_(Event.agent_id.is_(None), Event.agent_id != "allbrain"),
+                or_(
+                    Event.agent_id.is_(None),
+                    Event.agent_id != "allbrain",
+                    col(Event.type).in_(_stored_types(SESSION_END_EVENT_TYPES)),
+                ),
             )
             .order_by(col(Event.stream_position).desc(), col(Event.id).desc())
             .limit(limit)
         ).all()
     return [event_to_read(row) for row in reversed(rows)]
+
+
+def _stored_types(event_types: set[str]) -> set[str]:
+    """Old rows may hold a type in capitals; reading an event changes it to lower case."""
+    return event_types | {event_type.upper() for event_type in event_types}
+
+
+def newest_activity_at(context: BrainContext, *, project_id: int, excluded_types: set[str]) -> datetime | None:
+    """Return the time of the newest active event that is not one of the excluded types."""
+    with open_session(context.repository.engine) as db:
+        return db.exec(
+            select(func.max(Event.created_at)).where(
+                Event.project_id == project_id,
+                Event.status == "active",
+                col(Event.type).not_in(_stored_types(excluded_types)),
+            )
+        ).one()
 
 
 def iter_event_pages_through_cursor(

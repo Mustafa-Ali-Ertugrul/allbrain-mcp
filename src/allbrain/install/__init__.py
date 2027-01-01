@@ -663,21 +663,25 @@ def _hook_command(event_name: str, db_path: Path | None, *, claude: bool = False
     return cmd
 
 
-def _is_allbrain_hook_entry(entry: Any) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    direct = entry.get("command")
-    if isinstance(direct, str) and direct.strip().startswith("allbrain hook "):
-        return True
-    nested = entry.get("hooks")
-    if isinstance(nested, list):
-        return any(
-            isinstance(item, dict)
-            and isinstance(item.get("command"), str)
-            and item["command"].strip().startswith("allbrain hook ")
-            for item in nested
-        )
-    return False
+def _is_allbrain_hook(item: Any) -> bool:
+    command = item.get("command") if isinstance(item, dict) else None
+    return isinstance(command, str) and command.strip().startswith("allbrain hook ")
+
+
+def _without_allbrain_hooks(entries: list[Any]) -> list[Any]:
+    """Drop our own commands; a user's hook that shares an entry with one of them stays."""
+    retained: list[Any] = []
+    for entry in entries:
+        if _is_allbrain_hook(entry):
+            continue
+        nested = entry.get("hooks") if isinstance(entry, dict) else None
+        if isinstance(nested, list) and any(map(_is_allbrain_hook, nested)):
+            foreign = [item for item in nested if not _is_allbrain_hook(item)]
+            if not foreign:
+                continue
+            entry = {**entry, "hooks": foreign}
+        retained.append(entry)
+    return retained
 
 
 def _build_claude_hooks(db_path: Path | None) -> dict[str, dict[str, Any]]:
@@ -727,9 +731,7 @@ def _install_claude_hooks(
         existing = hooks_section.get(event_name, [])
         if not isinstance(existing, list):
             raise SystemExit(f"Expected 'hooks.{event_name}' to be a list in {path}")
-        retained = [item for item in existing if not _is_allbrain_hook_entry(item)]
-        retained.append(hook_entry)
-        hooks_section[event_name] = retained
+        hooks_section[event_name] = [*_without_allbrain_hooks(existing), hook_entry]
 
     write_json(path, config, dry_run)
     return {
