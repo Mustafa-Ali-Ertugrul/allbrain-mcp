@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import os
 import re
+import signal
 import subprocess
+import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +21,64 @@ from allbrain.config import canonicalize_project_path
 from allbrain.security.redaction import sanitize_text
 
 GIT_COMMAND_TIMEOUT_SECONDS = 10
+_GIT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("allbrain_git_deadline", default=None)
+
+
+@contextlib.contextmanager
+def git_time_budget(seconds: float | None = None) -> Iterator[None]:
+    total = GIT_COMMAND_TIMEOUT_SECONDS if seconds is None else seconds
+    token = _GIT_DEADLINE.set(time.monotonic() + total)
+    try:
+        yield
+    finally:
+        _GIT_DEADLINE.reset(token)
+
+
+def _windows_job(process: subprocess.Popen[bytes]) -> tuple[Any, Any] | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = None
+    job = None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        process_handle = int(process._handle)
+        job = kernel32.CreateJobObjectW(None, None)
+        if job and kernel32.AssignProcessToJobObject(job, process_handle):
+            return kernel32, job
+    except Exception:
+        pass
+    if job and kernel32 is not None:
+        kernel32.CloseHandle(job)
+    return None
+
+
+def _end_process_tree(process: subprocess.Popen[bytes], job: tuple[Any, Any] | None) -> None:
+    if job is not None and job[0].TerminateJobObject(job[1], 1):
+        return
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _strip_one_line_end(data: bytes) -> bytes:
+    if data.endswith(b"\r\n"):
+        return data[:-2]
+    if data.endswith(b"\n"):
+        return data[:-1]
+    return data
 
 
 def _run_git_process(
@@ -27,23 +89,46 @@ def _run_git_process(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     effective_timeout = GIT_COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+    deadline = _GIT_DEADLINE.get()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", None)
+        effective_timeout = min(effective_timeout, remaining)
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
     try:
-        return subprocess.run(  # noqa: S603
+        process = subprocess.Popen(  # noqa: S603
             argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=effective_timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             **kwargs,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", exc.stderr) from exc
     except OSError as exc:
         raise GitCommandError(argv, 127, str(exc)) from exc
+    job = _windows_job(process)
+    try:
+        try:
+            stdout, stderr = process.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired as exc:
+            stderr = exc.stderr
+            _end_process_tree(process, job)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                stdout, stderr = process.communicate(timeout=1)
+            raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", stderr) from exc
+        except BaseException:
+            _end_process_tree(process, job)
+            raise
+    finally:
+        if job is not None:
+            job[0].CloseHandle(job[1])
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def _git_version_tuple(env: dict[str, str]) -> tuple[int, int]:
@@ -189,9 +274,13 @@ class GitBrain:
         with contextlib.suppress(GitCommandError):
             self._load_command_overrides()  # once, before the threads need it
         with ThreadPoolExecutor(max_workers=5) as pool:  # every command starts a process; they do not depend on order
-            branch, head = pool.submit(self._sanitized_branch), pool.submit(self._short_head)
-            status_read, recent = pool.submit(self._sanitized_status, specs), pool.submit(self.get_recent_changes)
-            diff_read = pool.submit(self._sanitized_diff, specs) if include_diff else None
+            branch = pool.submit(contextvars.copy_context().run, self._sanitized_branch)
+            head = pool.submit(contextvars.copy_context().run, self._short_head)
+            status_read = pool.submit(contextvars.copy_context().run, self._sanitized_status, specs)
+            recent = pool.submit(contextvars.copy_context().run, self.get_recent_changes)
+            diff_read = (
+                pool.submit(contextvars.copy_context().run, self._sanitized_diff, specs) if include_diff else None
+            )
             files = self._changed_files(specs)
         status, diff = status_read.result(), diff_read.result() if diff_read else ""
         context: dict[str, Any] = {
@@ -565,19 +654,12 @@ class GitBrain:
         argv: list[str] = ["git", *self._GIT_CONFIG_OVERRIDES, *args]
         inline_env = {**self._build_git_env(), **self._load_command_overrides()}
         env = {**inline_env, "LANGUAGE": "C", "LC_ALL": "C"}
-        cwd: str | None = self.repo.git._working_dir or os.getcwd()
-        try:
-            if not os.access(str(cwd), os.X_OK):
-                cwd = None
-        except (FileNotFoundError, OSError):
-            cwd = None
-        completed = _run_git_process(argv, cwd=str(cwd) if cwd is not None else None, env=env)
-        stdout = completed.stdout
-        if stdout.endswith(b"\n"):
-            stdout = stdout[:-1]
-        stderr = completed.stderr
-        if stderr.endswith(b"\n"):
-            stderr = stderr[:-1]
+        cwd = self.repo.git._working_dir or self.project_path
+        if not os.path.isdir(cwd):
+            raise GitCommandError(argv, 128, f"git working directory does not exist: {cwd}")
+        completed = _run_git_process(argv, cwd=str(cwd), env=env)
+        stdout = _strip_one_line_end(completed.stdout)
+        stderr = _strip_one_line_end(completed.stderr)
         if completed.returncode != 0:
             raise GitCommandError(argv, completed.returncode, stderr, stdout)
         return stdout.decode("utf-8", errors="replace")
@@ -674,8 +756,9 @@ class GitBrain:
         with contextlib.suppress(GitCommandError):
             self._load_command_overrides()  # once, before the threads need it
         with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-            for lines in pool.map(read, commands):
-                files.update(line.strip().replace("\\", "/") for line in lines)
+            futures = [pool.submit(contextvars.copy_context().run, read, cmd) for cmd in commands]
+            for future in futures:
+                files.update(line.strip().replace("\\", "/") for line in future.result())
         files.discard("")
         return sorted(files)
 

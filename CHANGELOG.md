@@ -43,6 +43,8 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
+- A git command that hangs is ended together with the programs it started, and recording git changes takes at most 10 seconds in total, so a session is closed with its summary even when git hangs.
+- When the project folder no longer exists, git calls fail instead of reading the repository of the current folder.
 - Reading tools keep working during many parallel calls while another process holds the database lock.
 - After a session was closed as stale, the next call starts a new session instead of writing into the closed one.
 - When one step of a task failed, a new claim or assignment reopens only the failed step; completed steps stay completed and deleted queue rows are never brought back.

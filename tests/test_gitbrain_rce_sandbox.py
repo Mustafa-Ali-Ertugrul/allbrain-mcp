@@ -292,12 +292,12 @@ def test_env_hard_overrides_defined() -> None:
 
 
 def test_safe_git_uses_argv_no_shell_and_time_limit(tmp_path: Path) -> None:
-    """_safe_git must run git through subprocess with argv, no shell and a timeout.
+    """_safe_git must run git through Popen with argv, no shell and a timeout.
 
     We verify via AST inspection that ``_safe_git`` passes the ``argv`` list to
-    ``_run_git_process`` and that ``_run_git_process`` calls ``subprocess.run``
-    with that argv list as the first positional argument, without ``shell=True``
-    and with an explicit timeout.
+    ``_run_git_process`` and that ``_run_git_process`` calls ``subprocess.Popen``
+    with that argv list as the first positional argument, without ``shell=True``,
+    and waits on ``communicate`` with an explicit timeout.
     """
     source = Path(__file__).resolve().parents[1] / "src" / "allbrain" / "domains" / "memory" / "gitbrain" / "parser.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
@@ -335,25 +335,30 @@ def test_safe_git_uses_argv_no_shell_and_time_limit(tmp_path: Path) -> None:
         "first positional arg to _run_git_process() must be the `argv` list"
     )
 
-    # _run_git_process calls subprocess.run(argv, ..., timeout=...), no shell.
-    subprocess_calls: list[ast.Call] = []
+    # _run_git_process calls subprocess.Popen(argv, ...), no shell, and waits with a timeout.
+    popen_calls: list[ast.Call] = []
+    communicate_calls: list[ast.Call] = []
     for child in ast.walk(run_node):
         if isinstance(child, ast.Call):
             func = child.func
             if (
                 isinstance(func, ast.Attribute)
-                and func.attr == "run"
+                and func.attr == "Popen"
                 and isinstance(func.value, ast.Name)
                 and func.value.id == "subprocess"
             ):
-                subprocess_calls.append(child)
-    assert subprocess_calls, "_run_git_process must call subprocess.run(...)"
-    first_call = subprocess_calls[0]
+                popen_calls.append(child)
+            if isinstance(func, ast.Attribute) and func.attr == "communicate":
+                communicate_calls.append(child)
+    assert popen_calls, "_run_git_process must call subprocess.Popen(...)"
+    first_call = popen_calls[0]
     assert first_call.args, "_run_git_process must pass argv positionally"
     first_arg = first_call.args[0]
     assert isinstance(first_arg, ast.Name) and first_arg.id == "argv", (
-        "first positional arg to subprocess.run() must be the `argv` list"
+        "first positional arg to subprocess.Popen() must be the `argv` list"
     )
     keywords = {kw.arg: kw.value for kw in first_call.keywords if kw.arg}
-    assert "timeout" in keywords, "subprocess.run must have an explicit timeout"
     assert not (isinstance(keywords.get("shell"), ast.Constant) and keywords["shell"].value is True)
+    assert any(any(kw.arg == "timeout" for kw in call.keywords if kw.arg) for call in communicate_calls), (
+        "communicate() must have an explicit timeout"
+    )

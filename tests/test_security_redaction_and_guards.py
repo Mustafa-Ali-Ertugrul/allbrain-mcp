@@ -252,11 +252,11 @@ def test_git_diff_is_sanitized_before_truncation(tmp_path: Path) -> None:
     subprocess.run(["git", "config", "user.name", "Probe"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "probe@example.invalid"], cwd=repo, check=True, capture_output=True)
     target = repo / "notes.txt"
-    target.write_text("baseline\n", encoding="utf-8")
+    target.write_text("baseline\n", encoding="utf-8", newline="\n")
     subprocess.run(["git", "add", "notes.txt"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-qm", "baseline"], cwd=repo, check=True, capture_output=True)
 
-    target.write_text("x\n", encoding="utf-8")
+    target.write_text("x\n", encoding="utf-8", newline="\n")
     with GitBrain(repo) as brain:
         raw_probe = subprocess.run(
             ["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD"],
@@ -266,9 +266,9 @@ def test_git_diff_is_sanitized_before_truncation(tmp_path: Path) -> None:
             text=True,
         ).stdout
         plus_line = raw_probe.index("\n+x\n") + 2
-        filler = GitBrain._MAX_DIFF_CHARS - plus_line - 8
+        filler = GitBrain._MAX_DIFF_CHARS - plus_line - 10
         invented_key = "sk-ant-" + "A" * 24
-        target.write_text("x" * filler + invented_key + "\n", encoding="utf-8")
+        target.write_text("x" * filler + invented_key + " tail\n", encoding="utf-8", newline="\n")
         diff = brain._sanitized_diff()
     assert "sk-ant-" not in diff
     assert diff.endswith(GitBrain._DIFF_TRUNCATED_MARKER)

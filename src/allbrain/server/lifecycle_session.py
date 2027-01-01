@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from allbrain.domains.memory.gitbrain.parser import GitBrain
+from allbrain.domains.memory.gitbrain.parser import GitBrain, git_time_budget
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
@@ -370,7 +370,7 @@ def record_git_changes(
     confidence: str = "low",
 ) -> dict[str, Any]:
     """Persist Git deltas observed since the previous session checkpoint."""
-    with context._git_record_lock:
+    with context._git_record_lock, git_time_budget():
         session_id = session.id
         if session_id is None:
             return {}
