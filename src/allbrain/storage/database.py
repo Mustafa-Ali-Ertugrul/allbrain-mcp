@@ -748,7 +748,6 @@ def read_session(engine: Engine, session: Session | None = None) -> Iterator[Ses
         yield db
 
 
-@contextmanager
 def _set_postgres_wait_timeout(db: Session, engine: Engine) -> None:
     remaining = _remaining_wait(engine)
     if remaining is None:

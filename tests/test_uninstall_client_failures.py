@@ -90,6 +90,88 @@ def test_uninstall_continues_after_broken_settings_and_deletes_data(tmp_path: Pa
     assert "Removed AllBrain hooks" not in combined, reaction
 
 
+def test_broken_mcp_json_still_removes_claude_hooks(tmp_path: Path) -> None:
+    project = _project(tmp_path, "proj with spaces")
+    installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
+    mcp_json = project / ".mcp.json"
+    broken = "{ invalid json\n"
+    mcp_json.write_text(broken, encoding="utf-8")
+    settings = project / ".claude" / "settings.json"
+
+    result = runner.invoke(cli_main.app, ["uninstall", "claude", "--project", str(project)])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1, combined
+    assert mcp_json.read_text(encoding="utf-8") == broken
+    assert "allbrain hook" not in settings.read_text(encoding="utf-8")
+    assert str(mcp_json) in combined
+    assert "invalid JSON" in combined
+
+
+def test_broken_codex_config_still_removes_hook_template(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    installer.install_hooks("codex", project, db_path=tmp_path / "hooks.db", force=True)
+    config = project / ".codex" / "config.toml"
+    broken = "[mcp_servers.allbrain\nbroken = \n"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(broken, encoding="utf-8")
+    template = project / ".allbrain" / "hooks" / "codex-hooks.json"
+
+    result = runner.invoke(cli_main.app, ["uninstall", "codex", "--project", str(project)])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1, combined
+    assert config.read_text(encoding="utf-8") == broken
+    assert not template.exists()
+    assert str(config) in combined
+    assert "TOML" in combined
+
+
+def test_readonly_mcp_json_still_removes_claude_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = _project(tmp_path)
+    installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
+    mcp_json = project / ".mcp.json"
+    _mcp_json(mcp_json)
+    settings = project / ".claude" / "settings.json"
+    real_write = installer.write_config_text
+
+    def deny_mcp_json(path: Path, text: str) -> None:
+        if path == mcp_json:
+            raise PermissionError(13, "Permission denied", str(path))
+        real_write(path, text)
+
+    monkeypatch.setattr(installer, "write_config_text", deny_mcp_json)
+    result = runner.invoke(cli_main.app, ["uninstall", "claude", "--project", str(project)])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1, combined
+    assert _has_allbrain(mcp_json)
+    assert "allbrain hook" not in settings.read_text(encoding="utf-8")
+    assert str(mcp_json) in combined
+    assert "Permission" in combined or "denied" in combined
+
+
+def test_uninstall_reports_each_failed_part_with_its_path(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
+    mcp_json = project / ".mcp.json"
+    broken_mcp = "{ invalid json\n"
+    mcp_json.write_text(broken_mcp, encoding="utf-8")
+    settings = project / ".claude" / "settings.json"
+    broken_settings = "{\n  // user comment\n}\n"
+    settings.write_text(broken_settings, encoding="utf-8")
+
+    result = runner.invoke(cli_main.app, ["uninstall", "claude", "--project", str(project)])
+
+    combined = result.output + result.stderr
+    assert result.exit_code == 1, combined
+    assert mcp_json.read_text(encoding="utf-8") == broken_mcp
+    assert settings.read_text(encoding="utf-8") == broken_settings
+    assert str(mcp_json) in combined
+    assert str(settings) in combined
+    assert combined.count("invalid JSON") >= 2
+
+
 def test_uninstall_readonly_settings_reports_failure_and_cleans_temp(tmp_path: Path) -> None:
     project = _project(tmp_path)
     installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)

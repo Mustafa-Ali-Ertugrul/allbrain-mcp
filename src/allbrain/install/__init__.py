@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -147,9 +148,11 @@ def backup_config_file(path: Path, dry_run: bool) -> Path | None:
     if not path.exists():
         return None
     backup = path.with_name(path.name + MCP_JSON_BACKUP_SUFFIX)
-    print(f"  {'Would backup' if dry_run else 'Backed up'} {path} -> {backup}")
-    if not dry_run:
+    if dry_run:
+        print(f"  Would backup {path} -> {backup}")
+    else:
         shutil.copy2(path, _drop_link(backup))
+        print(f"  Backed up {path} -> {backup}")
     return backup
 
 
@@ -1112,17 +1115,40 @@ def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = Tr
     return True
 
 
+def _uninstall_part(path: Path, action: Callable[[], bool], failures: list[str]) -> bool:
+    try:
+        return bool(action())
+    except (Exception, SystemExit) as exc:
+        detail = exc.code if isinstance(exc, SystemExit) and exc.code else exc
+        reason = " ".join(str(detail).split()) or type(exc).__name__
+        failures.append(reason if str(path) in reason else f"{path}: {reason}")
+        return False
+
+
 def _uninstall_local_client(name: str, project: Path, dry_run: bool, *, force: bool) -> bool | None:
+    failures: list[str] = []
     if name == "codex":
-        removed = uninstall_codex(project, dry_run, force=force)
+        server_path = project / ".codex" / "config.toml"
+        removed = _uninstall_part(server_path, lambda: uninstall_codex(project, dry_run, force=force), failures)
+        hooks_path = project / ".allbrain" / "hooks" / "codex-hooks.json"
     elif name == "claude":
-        removed = remove_server(project / ".mcp.json", "mcpServers", dry_run, force=force)
+        server_path = project / ".mcp.json"
+        removed = _uninstall_part(
+            server_path, lambda: remove_server(server_path, "mcpServers", dry_run, force=force), failures
+        )
+        hooks_path = project / ".claude" / "settings.json"
     elif name == "cursor":
-        removed = remove_server(project / ".cursor" / "mcp.json", "mcpServers", dry_run, force=force)
+        server_path = project / ".cursor" / "mcp.json"
+        removed = _uninstall_part(
+            server_path, lambda: remove_server(server_path, "mcpServers", dry_run, force=force), failures
+        )
+        hooks_path = project / ".allbrain" / "hooks" / "cursor-hooks.json"
     else:
         return None
-    removed_hooks = uninstall_hooks(name, project, dry_run=dry_run)
-    return bool(removed or removed_hooks)
+    removed = _uninstall_part(hooks_path, lambda: uninstall_hooks(name, project, dry_run=dry_run), failures) or removed
+    if failures:
+        raise SystemExit("; ".join(failures))
+    return bool(removed)
 
 
 def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = True) -> bool:

@@ -518,10 +518,13 @@ def test_plain_hooks_fail_open_on_not_ready_database(event: str, case: str, tmp_
 
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
+    state = case.split("-")[0]
     assert data["ok"] is True
     assert data["skipped"] is True
     assert data["event"] == event
     assert "error" not in data
+    assert data["reason"]
+    assert state in data["reason"] or state in result.stderr
     assert len([line for line in result.stderr.splitlines() if line.strip()]) == 1
     assert _files(db_path) == before
 
@@ -608,8 +611,11 @@ def test_hook_still_fails_open_with_a_left_over_init_lock(case: str, tmp_path: P
 
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
+    state = case.split("-")[0]
     assert (data["event"], data["ok"], data["skipped"]) == ("session-start", True, True)
     assert "error" not in data
+    assert data["reason"]
+    assert state in data["reason"] or state in result.stderr
     assert len([line for line in result.stderr.splitlines() if line.strip()]) == 1
     assert _files(db_path) == before
 
@@ -675,7 +681,10 @@ def test_hook_without_db_path_inspects_the_path_resolve_engine_opens(
     result = _invoke("hook", "session-start", "--project", project)
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["skipped"] is True
+    data = json.loads(result.stdout)
+    assert data["skipped"] is True
+    assert data["reason"]
+    assert "pending" in data["reason"] or "pending" in result.stderr
     assert _files(db_path) == before
 
 

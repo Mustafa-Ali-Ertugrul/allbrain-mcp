@@ -48,6 +48,7 @@ No database migration. The next automatic snapshot (at the latest after about te
 - Claude session-start hook: a failed read is no longer reported as "no open tasks", stored text and tracebacks stay out of stderr, and the hook no longer runs git.
 - Hooks on Windows keep their time limit while another process creates the database, and the pre-edit check reads the path locks before it writes anything.
 - `allbrain uninstall` goes on when one client's settings are broken or read-only, names the client, path and reason, exits with code 1, and leaves no temporary files behind.
+- `allbrain uninstall` removes a client's AllBrain hooks even when the same client's server configuration is broken or read-only, and reports every part that failed.
 - Hooks wait at most about 4 seconds for a locked database and then give a neutral answer; before, they stopped the agent for about 35 seconds or ended with an error.
 - `allbrain uninstall` also removes the hooks and hook templates of AllBrain; hooks of other programs and the stored data stay.
 - A git command that hangs is ended together with the programs it started, and recording git changes takes at most 10 seconds in total, so a session is closed with its summary even when git hangs.

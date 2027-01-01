@@ -758,6 +758,7 @@ def _claude_pre_edit(
     claude_sid: str | None,
     target_file: str,
     base_dir: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> dict[str, Any]:
     """PreToolUse (edit tools): deny on another agent's path lock; else warn about recent Claude-hook edits."""
     from allbrain.events import EventType
@@ -765,7 +766,11 @@ def _claude_pre_edit(
     try:
         conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     except Exception as exc:  # fail open: a lock-check crash must not block all editing
-        emit_hook_warning("pre-edit", f"lock check failed: {failure_reason(exc)}")
+        reason = f"lock check failed: {failure_reason(exc)}"
+        if failures is None:
+            emit_hook_warning("pre-edit", reason)
+        else:
+            failures.append(reason)
         return {}
     if conflicts:
         lock = conflicts[0]
@@ -953,7 +958,7 @@ def _run_claude_event(
     failures: list[str],
 ) -> dict[str, Any]:
     if event == "pre-edit":
-        response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
+        response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir, failures)
         try:
             _touch_claude_hook_session(repo, project_path, agent, claude_sid)
         except Exception as exc:  # best effort after the decision; never changes it

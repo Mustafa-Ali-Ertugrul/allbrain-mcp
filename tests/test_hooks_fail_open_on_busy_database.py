@@ -258,11 +258,12 @@ def test_hooks_are_neutral_on_a_broken_database_file(family: str, tmp_path: Path
 def test_hooks_finish_briefly_on_a_missing_database(family: str, tmp_path: Path) -> None:
     env = _env(tmp_path)
     project = _project(tmp_path)
-    db_path = tmp_path / "missing.db"
     cases = [case for case in _cases() if case[0].startswith(f"{family}:")]
     limit = _hook_time_limit(project, env)
 
     for label, args, payload in cases:
+        db_path = tmp_path / f"missing-{label.replace(':', '-')}.db"
+        assert not db_path.exists()
         proc, elapsed = _run_hook(
             [*args, "--db-path", str(db_path)],
             _payload(label.split(":", 1)[1], payload, project),
