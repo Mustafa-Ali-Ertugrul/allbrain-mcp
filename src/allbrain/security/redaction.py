@@ -74,6 +74,10 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
         ),
         "bearer_token",
     ),
+    (
+        re.compile(r"\bauthorization\s*:\s*(?:basic|token|apikey)\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE),
+        "authorization_header",
+    ),
 ]
 
 
@@ -148,6 +152,8 @@ def reload_secret_patterns() -> None:
 _SENSITIVE_FIELD_NAMES: set[str] = {
     "secret",
     "password",
+    "passwd",
+    "passphrase",
     "credential",
     "api_key",
     "api_secret",
@@ -180,6 +186,8 @@ _SENSITIVE_QUERY_NAMES: set[str] = _SENSITIVE_FIELD_NAMES | {
 # (token-boundary style: my_password, user_secret, app_api_key).
 _SENSITIVE_SUFFIXES: tuple[str, ...] = (
     "_password",
+    "_passwd",
+    "_passphrase",
     "_secret",
     "_token",
     "_api_key",
@@ -211,6 +219,7 @@ _SAFE_KEY_DENYLIST: set[str] = {
     "resume_token",
     "cancellation_token",
     "ast_token",
+    "max_token",
 }
 
 MASK = "********"
@@ -236,6 +245,78 @@ def _matches_any_secret_pattern(value: Any) -> bool:
     return any(pattern.search(value) for pattern, _ in SECRET_PATTERNS)
 
 
+_ASSIGNMENT_NAME = (
+    r"_{0,2}(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,8}"
+    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key(?:[_-]id)?|private[_-]?key|secret[_-]?key|auth[_-]?key)"
+)
+_ASSIGNMENT_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_])(["']?)({_ASSIGNMENT_NAME})\1([ \t]*[=:](?!=)[ \t]*)"""
+    r"""(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|([^\s,;"'`]+))""",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?i)(?:your|example|dummy|change|replace|insert|todo|xxx+|test|sample|placeholder|redacted|set)(?:[ _-]?[a-z]+)*"
+    r"|[$<%{*\[].*|\.{3}.*"
+)
+_WORD_VALUE_RE = re.compile(
+    r"(?i)undefined|required|optional|string|boolean|integer|object|missing|invalid|expired|unknown|disabled|enabled|hidden"
+    r"|argon2(?:id|i|d)?|bcrypt|scrypt|pbkdf2|md5|sha-?\d+|hs\d+|rs\d+|oauth-?2?|base64"
+)
+# a.b.c, call(...), items[0]
+_REFERENCE_VALUE_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|[A-Za-z_][\w.]*[(\[].*")
+_PATH_VALUE_RE = re.compile(r"(?:~|\.{1,2})?[\\/][\w.].*|[A-Za-z]:[\\/].*")
+_VERSION_VALUE_RE = re.compile(r"v?\d+(?:\.\d+)+\S*")
+
+
+def _is_placeholder_like(value: str) -> bool:
+    return bool(
+        _PLACEHOLDER_VALUE_RE.fullmatch(value)
+        or _WORD_VALUE_RE.fullmatch(value)
+        or _PATH_VALUE_RE.fullmatch(value)
+        or _VERSION_VALUE_RE.fullmatch(value)
+    )
+
+
+def _is_word_only_secret(name: str, value: str, key: str, *, quoted: bool) -> bool:
+    env_name = name.isupper()
+    if "pass" in key and len(re.findall(r"[-.]", value)) >= 2:
+        return True  # correct-horse-battery
+    mixed = len(value) >= 16 and re.search(r"[a-z]", value) and re.search(r"[A-Z]", value)
+    return bool((mixed and (quoted or env_name)) or (env_name and not quoted and not re.fullmatch(r"[A-Z_]+", value)))
+
+
+def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
+    """Tell a credential from ordinary text, code and placeholders."""
+    if len(value) < 6 or re.search(r"\s", value):
+        return False
+    if _is_placeholder_like(value):
+        return False
+    if not quoted and _REFERENCE_VALUE_RE.fullmatch(value):
+        return False
+    key = _normalize_key(name)
+    if key.endswith("token") and (len(value) < 12 or value.isdigit()):
+        return False  # page numbers, cursors and counters
+    if re.search(r"\d", value) or re.search(r"[^\w.\-:/\\]", value):
+        return True
+    return _is_word_only_secret(name, value, key, quoted=quoted)
+
+
+def mask_assignments(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(2)
+        group = next(number for number in (4, 5, 6) if match.group(number) is not None)
+        value = match.group(group)
+        if group == 6:
+            value = value.rstrip(")]}>.:")
+        if _normalize_key(name) in _SAFE_KEY_DENYLIST or not is_secret_value(name, value, quoted=group != 6):
+            return match.group(0)
+        start = match.start(group) - match.start()
+        whole = match.group(0)
+        return whole[:start] + MASK + whole[start + len(value) :]
+
+    return _ASSIGNMENT_RE.sub(replace, text)
+
+
 def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -> bool:
     if not isinstance(key, str) or not key:
         return False
@@ -247,6 +328,10 @@ def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -
         return value is not None and _matches_any_secret_pattern(value)
     if normalized in _SAFE_KEY_DENYLIST:
         return False
+    if normalized == "token":
+        if for_query:
+            return True
+        return isinstance(value, str) and is_secret_value(key, value, quoted=True)
     names = _SENSITIVE_QUERY_NAMES if for_query else _SENSITIVE_FIELD_NAMES
     if normalized in names:
         return True
@@ -284,7 +369,11 @@ def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
         text = _mask_embedded_url_userinfo(text, found_types)
     if "=" in text:
         text = _mask_query_pairs(text, found_types)
-    return _mask_secrets_patterns(text, found_types)
+    text = _mask_secrets_patterns(text, found_types)
+    masked = mask_assignments(text)
+    if masked != text:
+        found_types["assignment"] = found_types.get("assignment", 0) + 1
+    return masked
 
 
 def _mask_secrets_patterns(text: str, found_types: dict[str, int]) -> str:
@@ -316,7 +405,7 @@ def _sanitize_payload_impl(
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
-            key = _mask_secrets_patterns(k, found_types) if isinstance(k, str) else k
+            key = _mask_url_or_text(k, found_types) if isinstance(k, str) else k
             masked, number = key, len(out)
             while key in out:  # a masked key must not overwrite another entry
                 key, number = f"{masked}#{number}", number + 1

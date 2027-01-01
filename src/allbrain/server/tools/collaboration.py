@@ -12,6 +12,7 @@ from allbrain.security.rate_limit import check_tool_rate
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.storage.collab_repository import APPROVAL_ADVISORY_NOTE
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +259,7 @@ def wait_for_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
 @handle_tool_errors
 def request_approval_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    """Create a pending human approval checkpoint for a sensitive action."""
+    """Create an advisory pending human approval checkpoint for a sensitive action."""
     check_tool_rate("request_approval")
     data = RequestApprovalInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -281,7 +282,7 @@ def request_approval_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
 @handle_tool_errors
 def resolve_approval_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    """Approve or reject a pending approval checkpoint."""
+    """Resolve an advisory pending approval checkpoint."""
     check_tool_rate("resolve_approval")
     data = ResolveApprovalInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -305,7 +306,7 @@ def resolve_approval_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 
 @handle_tool_errors
 def list_approvals_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
-    """List approval checkpoints for the bound project."""
+    """List advisory approval checkpoints for the bound project."""
     check_tool_rate("list_approvals")
     data = ListApprovalsInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -320,7 +321,15 @@ def list_approvals_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args=data.model_dump(mode="json"),
         session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data={"approvals": approvals, "count": len(approvals)})
+    return ToolResult(
+        ok=True,
+        data={
+            "approvals": approvals,
+            "count": len(approvals),
+            "enforced": False,
+            "note": APPROVAL_ADVISORY_NOTE,
+        },
+    )
 
 
 def _register_lock_tools(mcp, context: BrainContext) -> None:
@@ -429,10 +438,11 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         task_id: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Create an approval checkpoint before executing a sensitive action.
+        """Create an advisory approval checkpoint before executing a sensitive action.
 
         A human can decide it in the dashboard; any agent other than the requester can
-        also decide it through ``resolve_approval``, so it does not prove a human agreed.
+        also decide it through ``resolve_approval``, so it does not prove a human agreed
+        and its decision is not enforced by AllBrain.
         """
         return request_approval_impl(
             context,
@@ -448,7 +458,7 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         decision: str,
         comment: str | None = None,
     ) -> dict[str, Any]:
-        """Approve or reject a pending approval checkpoint another agent requested."""
+        """Approve or reject an advisory approval checkpoint another agent requested."""
         return resolve_approval_impl(
             context,
             approval_id=approval_id,
@@ -461,7 +471,7 @@ def _register_approval_tools(mcp, context: BrainContext) -> None:
         status: str | None = "pending",
         limit: int = 50,
     ) -> dict[str, Any]:
-        """List approval checkpoints filtered by status."""
+        """List advisory approval checkpoints filtered by status. Decisions are not enforced."""
         return list_approvals_impl(context, status=status, limit=limit).model_dump(mode="json")
 
 

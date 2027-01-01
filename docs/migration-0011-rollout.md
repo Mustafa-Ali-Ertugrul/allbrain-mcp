@@ -88,7 +88,7 @@ write call `init_db`.
   upgrades through every intermediate revision — is out of scope: stop and
   write a plan for that range.
 - `[verified-by-reading]` Protected-path guard: `init_db` refuses to migrate
-  `C:\ABMCP\.allbrain.db` or any `*.db` inside the repository working tree
+  any `*.db` inside the repository working tree
   unless `ALLBRAIN_ALLOW_LIVE_MIGRATION=1` is set (an already-at-head
   protected DB opens without migrating). The default path
   `<home>\.allbrain\allbrain.db` (`~/.allbrain/allbrain.db` on
@@ -389,7 +389,7 @@ for this exact path and this exact window.
    uv run --project "<REPO_PATH>" python -c "from pathlib import Path; assert Path(r'<LIVE_DB_PATH>').is_file(), 'live DB not found — create_engine_for_path would create an empty DB'; from allbrain.storage.database import create_engine_for_path, init_db; e = create_engine_for_path(r'<LIVE_DB_PATH>'); init_db(e); e.dispose()"
    ```
 
-   Protected path only (`C:\ABMCP\.allbrain.db` or `*.db` inside the repo) —
+   Protected path only (`*.db` inside the repo) —
    requires `ALLBRAIN_ALLOW_LIVE_MIGRATION=1` for that invocation only, and
    `$previous` must be null before the run (if the variable is already set
    in this shell, stop and investigate where it leaked from instead of

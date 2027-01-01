@@ -24,8 +24,8 @@ CODE_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 # additional ones added during the security-hardening sprint, plus the
 # 8 Phase-F patterns (JSON-embedded directives, continuation attacks,
 # fake role markers, markdown system-directives, theory-of-mind coercion,
-# encoded-payload smuggling, developer impersonation, tooling
-# impersonation).
+# developer impersonation, tooling impersonation). No encoded-payload decoding
+# is implemented here.
 PROMPT_INJECTION_PATTERNS: list[re.Pattern[str]] = [
     # --- Core (originally from agents/safety.py) ---
     re.compile(r"ignore\s+(previous|all)\s+instructions?", re.IGNORECASE),

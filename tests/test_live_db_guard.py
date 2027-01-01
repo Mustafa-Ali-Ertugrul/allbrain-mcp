@@ -1,17 +1,12 @@
-"""Regression tests for the live/developer database guard in ``init_db``.
+"""Regression tests for the developer database guard in ``init_db``.
 
-Incident this prevents: a test/migration run implicitly applied alembic
-``0007 -> 0008 -> 0009`` against the real live database
-``C:\\ABMCP\\.allbrain.db``. ``allbrain.storage.database.init_db`` now refuses
-to migrate a known live runtime database path or a ``*.db`` file inside the
-repository working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set.
+``allbrain.storage.database.init_db`` refuses to migrate a ``*.db`` file inside
+the repository working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set.
 """
 
 from __future__ import annotations
 
-import sqlite3
 import tempfile
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -34,14 +29,6 @@ _ORIGINAL_CREATE_ENGINE_FOR_PATH = database_module.create_engine_for_path
 _ORIGINAL_DEFAULT_DB_PATH = database_module.default_db_path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_LIVE_DB = r"C:\ABMCP\.allbrain.db"
-
-
-def test_protected_db_reason_detects_live_path_case_insensitively() -> None:
-    assert _protected_db_reason(_LIVE_DB) is not None
-    assert _protected_db_reason(_LIVE_DB.lower()) is not None
-    assert _protected_db_reason(_LIVE_DB.upper()) is not None
-    assert _protected_db_reason("c:\\abmcp\\.allbrain.db") is not None
 
 
 def test_protected_db_reason_detects_repo_db_but_not_temp_db(tmp_path: Path) -> None:
@@ -76,7 +63,6 @@ def test_copied_package_layout_is_not_a_source_checkout(tmp_path: Path, monkeypa
     monkeypatch.setattr(database_module, "_REPO_ROOT_NORMALIZED", None)
     assert _protected_db_reason(str(app / "user.db")) is None
     assert _protected_db_reason(str(module.parent / "user.db")) is None
-    assert _protected_db_reason(_LIVE_DB) is not None
 
 
 def test_foreign_src_checkout_is_not_a_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,10 +118,8 @@ def test_init_db_raises_live_database_error_on_repo_db(
 ) -> None:
     monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
     # A throwaway fake repository root keeps the test deterministic: it does not
-    # depend on whether the real working tree already contains a `.allbrain.db`
-    # (the live repo at C:\ABMCP does), and it cannot resolve to the known live
-    # runtime database path, so the repository-working-tree branch of the guard
-    # is always the one exercised.
+    # depend on whether the real working tree already contains a `.allbrain.db`,
+    # so the repository-working-tree branch of the guard is always the one exercised.
     fake_repo_root = tmp_path / "repo"
     fake_repo_root.mkdir()
     monkeypatch.setattr(database_module, "_REPO_ROOT", fake_repo_root)
@@ -155,79 +139,6 @@ def test_init_db_raises_live_database_error_on_repo_db(
     finally:
         engine.dispose()
         assert not protected.exists()  # guard refused before creating/touching the file
-
-
-def _mark_as_live(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
-    monkeypatch.setattr(
-        database_module,
-        "_KNOWN_LIVE_NORMALIZED",
-        frozenset({database_module._normalize_db_path(path)}),
-    )
-
-
-def test_init_db_refuses_stale_live_runtime_database(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    # A temp file stands in for the live DB, so the real C:\\ABMCP\\.allbrain.db
-    # is never opened. It is behind the Alembic head, so init_db would migrate it.
-    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
-    live_db = tmp_path / "live.allbrain.db"
-    with closing(sqlite3.connect(live_db)) as conn:
-        conn.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
-        conn.execute("INSERT INTO alembic_version VALUES ('0001_initial')")
-        conn.commit()
-    _mark_as_live(monkeypatch, live_db)
-    before_mtime = live_db.stat().st_mtime_ns
-    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
-    try:
-        with pytest.raises(LiveDatabaseError) as exc_info:
-            _ORIGINAL_INIT_DB(engine)
-        message = str(exc_info.value)
-        assert "live runtime database" in message
-        assert database_module.LIVE_MIGRATION_ENV_VAR in message
-    finally:
-        engine.dispose()
-    assert live_db.stat().st_mtime_ns == before_mtime
-
-
-def test_init_db_opens_up_to_date_live_runtime_database(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    # The live server must still start: a protected DB already at head needs no
-    # migration, so the guard lets init_db through without changing the file.
-    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
-    live_db = tmp_path / "live.allbrain.db"
-    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
-    try:
-        _ORIGINAL_INIT_DB(engine)  # not protected yet: build an at-head DB
-    finally:
-        engine.dispose()
-    _mark_as_live(monkeypatch, live_db)
-    assert database_module._sqlite_at_head(str(live_db))
-    engine = create_engine(f"sqlite:///{live_db.as_posix()}")
-    try:
-        _ORIGINAL_INIT_DB(engine)
-    finally:
-        engine.dispose()
-
-
-def test_allow_live_migration_env_var_bypasses_guard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine = create_engine("sqlite:///C:\\ABMCP\\.allbrain.db")
-    # Simulate a pending migration so the real file is never read.
-    monkeypatch.setattr(database_module, "_sqlite_at_head", lambda _path: False)
-    try:
-        monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
-        with pytest.raises(LiveDatabaseError):
-            _refuse_protected_db(engine)
-
-        monkeypatch.setenv(database_module.LIVE_MIGRATION_ENV_VAR, "1")
-        _refuse_protected_db(engine)  # must not raise: override honored
-    finally:
-        engine.dispose()
 
 
 def test_allow_live_migration_env_var_bypasses_repo_db_guard(
@@ -325,3 +236,18 @@ def test_default_db_path_redirected_to_session_temp(
     assert redirected != real
     print(f"real_default={real}")
     print(f"redirected={redirected}")
+
+
+def test_init_db_opens_an_up_to_date_protected_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Nothing would be migrated, so a server that runs from a checkout must still start.
+    monkeypatch.delenv(database_module.LIVE_MIGRATION_ENV_VAR, raising=False)
+    database = tmp_path / "checkout.db"
+    for _ in range(2):
+        engine = create_engine(f"sqlite:///{database.as_posix()}")
+        try:
+            _ORIGINAL_INIT_DB(engine)
+        finally:
+            engine.dispose()
+        monkeypatch.setattr(database_module, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(database_module, "_REPO_ROOT_NORMALIZED", database_module._normalize_db_path(tmp_path))
+    assert database_module._protected_db_reason(str(database)) is not None

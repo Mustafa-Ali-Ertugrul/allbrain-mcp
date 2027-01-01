@@ -98,6 +98,8 @@ When multiple agents connect to the same database, all events and sessions are v
 - Shared database (`~/.allbrain/allbrain.db`): every agent sees everything.
 - Isolated databases (`--db-path agent-specific.db`): each agent sees only its own data.
 
+One database has one owner: every project attached to that database can read and manage `scope=global` memories.
+
 ## Export / data portability
 
 Event and memory data can be moved out of AllBrain without touching the running server:

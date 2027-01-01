@@ -102,6 +102,23 @@ class TestSlidingWindowCounter:
         with pytest.raises(ValueError):
             SlidingWindowCounter(window_seconds=-1, max_events=5)
 
+    def test_idle_keys_are_dropped_after_the_window(self) -> None:
+        now = 100.0
+        c = SlidingWindowCounter(window_seconds=10.0, max_events=2, clock=lambda: now)
+        for index in range(1000):
+            c.check_and_record(f"one-off-{index}")
+        assert len(c._buckets) == 1000
+        now = 110.5
+        assert c.check("another") == (True, 0)
+        assert c._buckets == {}
+
+    def test_record_does_not_grow_a_key_past_max_events(self) -> None:
+        c = SlidingWindowCounter(window_seconds=10.0, max_events=3)
+        for _ in range(20):
+            c.record("k")
+        assert len(c._buckets["k"]) == 3
+        assert c.check_and_record("k") == (False, 3)
+
 
 class TestCheckToolRate:
     def test_accepts_normal_rate(self) -> None:
@@ -195,6 +212,41 @@ class TestRateLimiterConcurrency:
 
         assert len(allowed) == max_events, f"Expected exactly {max_events} allowed, got {len(allowed)}"
         assert len(denied) == thread_count * attempts_per_thread - max_events
+
+    def test_check_tool_rate_from_two_threads_respects_the_burst_limit(self) -> None:
+        import threading
+
+        from allbrain.security.rate_limit import _BURST_LIMITER
+
+        reset_rate_limits()
+        old_max = _BURST_LIMITER._max
+        _BURST_LIMITER._max = 10
+        barrier = threading.Barrier(2)
+        outcomes: list[bool] = []
+        errors: list[Exception] = []
+
+        def worker() -> None:
+            barrier.wait()
+            for _ in range(20):
+                try:
+                    check_tool_rate("shared_tool")
+                    outcomes.append(True)
+                except RateLimitError:
+                    outcomes.append(False)
+                except Exception as exc:
+                    errors.append(exc)
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(worker) for _ in range(2)]
+                for fut in as_completed(futs):
+                    fut.result()
+        finally:
+            _BURST_LIMITER._max = old_max
+            reset_rate_limits()
+
+        assert not errors
+        assert outcomes.count(True) == 10
 
     def test_reset_concurrent_with_record(self) -> None:
         """Reset while recording must not raise or corrupt state."""

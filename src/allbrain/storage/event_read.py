@@ -60,3 +60,19 @@ def event_to_read(event: Event) -> EventRead:
         stream_position=event.stream_position,
         quarantined=quarantined,
     )
+
+
+def redact_event_answer(event: EventRead) -> EventRead:
+    """Return a public answer copy with legacy credential text masked.
+
+    Stored rows and their hashes stay unchanged; answer paths call this only for
+    events they return to a caller, so internal reads keep their current speed.
+    """
+    from allbrain.security.redaction import sanitize_payload, sanitize_text
+
+    updates: dict[str, object] = {"payload": sanitize_payload(event.payload)}
+    if isinstance(event.task_hint, str):
+        updates["task_hint"] = sanitize_text(event.task_hint)
+    if isinstance(event.file_path, str):
+        updates["file_path"] = sanitize_text(event.file_path)
+    return event.model_copy(update=updates)

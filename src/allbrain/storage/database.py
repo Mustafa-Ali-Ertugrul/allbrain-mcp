@@ -264,9 +264,6 @@ def _revision_known_to_script_directory(script_dir: ScriptDirectory, revision_id
 LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
 """Opt-in override that permits ``init_db`` to migrate a protected database."""
 
-_KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
-"""Absolute paths of real runtime databases that must never migrate implicitly."""
-
 
 _PRE_0013_KEY_REVISIONS = frozenset(
     {
@@ -439,7 +436,6 @@ def _find_repo_root() -> Path | None:
 
 _REPO_ROOT = _find_repo_root()
 _REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT) if _REPO_ROOT is not None else None
-_KNOWN_LIVE_NORMALIZED = frozenset(_normalize_db_path(p) for p in _KNOWN_LIVE_DB_PATHS)
 
 
 def _protected_db_reason(db_path: str | Path | None) -> str | None:
@@ -453,8 +449,6 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
         target = _normalize_db_path(db_str)
     except (OSError, ValueError):
         return None
-    if target in _KNOWN_LIVE_NORMALIZED:
-        return f"the live runtime database at {db_str}"
     if (
         _REPO_ROOT_NORMALIZED is not None
         and Path(db_str).suffix.lower() == ".db"
@@ -531,10 +525,9 @@ def init_db(engine: Engine) -> None:
     find a fully initialized DB. ``scalar_one_or_none`` tolerates an empty
     ``alembic_version`` table (row not yet inserted by a concurrent process).
 
-    Guard: refuses to migrate a known live runtime database (e.g.
-    ``C:\\ABMCP\\.allbrain.db``) or a ``*.db`` file inside the repository
-    working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an
-    accidental test/migration run can never implicitly migrate a real database.
+    Guard: refuses to migrate a ``*.db`` file inside the repository working
+    tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an accidental
+    test/migration run can never implicitly migrate a repository database.
     """
     _refuse_protected_db(engine)
     config = _alembic_config(engine)

@@ -39,7 +39,7 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     """
     # The JSON form shows directives written as keys; the raw strings show text that JSON escapes (newlines, quotes).
     texts = [json.dumps(payload, default=str, ensure_ascii=False), *_raw_strings(payload)]
-    texts += [visible_text(text) for text in texts if not text.isascii()]
+    texts += [visible for text in texts if (visible := visible_text(text)) != text]
     return [p.pattern for p in PROMPT_INJECTION_PATTERNS if any(p.search(text) for text in texts)]
 
 
@@ -84,6 +84,20 @@ def classify_memory_payload(
             },
         )
     return bool(injection_matches)
+
+
+_INJECTION_MASK = "[REDACTED]"
+_URL_USERINFO_MASK = "[REDACTED]@"
+
+
+def contains_injection_mask(text: str) -> bool:
+    """True when sanitization replaced a directive; a masked URL userinfo is not one."""
+    return _INJECTION_MASK in text.replace(_URL_USERINFO_MASK, "")
+
+
+def is_flagged_text(value: Any) -> bool:
+    """True when text matches an injection pattern or carries the sanitizer's mask."""
+    return bool(scan_prompt_injection(value)) or any(contains_injection_mask(text) for text in _raw_strings(value))
 
 
 def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:

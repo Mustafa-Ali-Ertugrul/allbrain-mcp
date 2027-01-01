@@ -192,6 +192,13 @@ be reported as exceeded.
 
 ## Status notes
 
+- **Global memories:** one database has one owner, so every project attached
+  to that database can read and manage `scope=global` notes.
+- **Approvals are advisory:** any agent other than the requester can resolve
+  an approval, AllBrain does not enforce the decision, and approval answers
+  carry `enforced: false` with a short note. Suspicious text in messages and
+  approvals is replaced with `[REDACTED]` and marked `flagged: true`; the rest
+  of the text is still delivered.
 - **Sandbox:** `allbrain start --sandbox` uses a fresh temporary SQLite
   database with synthetic examples and cleans it up on exit. It is database
   isolation, not an operating-system sandbox.

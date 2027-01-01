@@ -150,9 +150,6 @@ def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
 # silently dropped or rewritten by the storage layer (integrity hash chain,
 # quarantine metadata), so they are rejected up front instead.
 _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset({"integrity_hash", "_meta"})
-# The only server-injected _meta shape that reaches save_event validation:
-# events.py injects ``_meta.quarantined = True`` before validation.
-_QUARANTINE_META_KEYS: frozenset[str] = frozenset({"quarantined"})
 
 # Task kinds honoured by create_task (docstring + peer scoring table).
 TASK_KINDS: frozenset[str] = frozenset(
@@ -285,8 +282,9 @@ class SaveEventInput(BaseInputModel):
 
         ``integrity_hash`` is dropped by the integrity hash chain and ``_meta``
         is rewritten by it, so a client-supplied value can never be stored
-        faithfully. Nesting beyond the sanitize depth limit is silently masked,
-        so it is rejected instead of stored under false pretences.
+        faithfully. The server adds quarantine metadata after validation.
+        Nesting beyond the sanitize depth limit is silently masked, so it is
+        rejected instead of stored under false pretences.
         """
         if not isinstance(data, dict):
             return data
@@ -299,13 +297,10 @@ class SaveEventInput(BaseInputModel):
                 "deeper values would be silently masked"
             )
         for key in _RESERVED_PAYLOAD_KEYS:
-            if key not in payload:
-                continue
-            if key == "_meta":
-                meta = payload["_meta"]
-                if isinstance(meta, dict) and set(meta) <= _QUARANTINE_META_KEYS:
-                    continue  # server-injected quarantine mark only
-            raise ValueError(f"reserved top-level payload key {key!r} is managed by the server and cannot be supplied")
+            if key in payload:
+                raise ValueError(
+                    f"reserved top-level payload key {key!r} is managed by the server and cannot be supplied"
+                )
         return data
 
     @field_validator("payload")

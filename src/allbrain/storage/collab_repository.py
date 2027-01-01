@@ -26,13 +26,13 @@ from allbrain.models.entities import (
     utc_now,
 )
 from allbrain.models.schemas import EventRead, UserInputError
-from allbrain.security.input_guard import validate_relative_project_path
-from allbrain.security.quarantine import filter_quarantined
+from allbrain.security.input_guard import sanitize_input_value, sanitize_user_text, validate_relative_project_path
+from allbrain.security.quarantine import filter_quarantined, is_flagged_text
 from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.event_read import event_to_read
+from allbrain.storage.event_read import event_to_read, redact_event_answer
 from allbrain.storage.event_repository import EventRepository, _active_clause, _canonical_event_type
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
@@ -41,6 +41,11 @@ _GLOB_CHARS = re.compile(r"[*?\[]")
 
 VALID_APPROVAL_DECISIONS: frozenset[str] = frozenset({"approved", "rejected"})
 VALID_APPROVAL_STATUSES: frozenset[str] = frozenset({"pending", "approved", "rejected"})
+_FLAG_NOTE = "Prompt-injection text was replaced with [REDACTED]; the rest of the text is still delivered."
+APPROVAL_ADVISORY_NOTE = (
+    "Advisory only: any agent other than the requester can resolve this approval, "
+    "so it does not prove a human approved and is not enforced."
+)
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -126,13 +131,21 @@ def _lock_to_dict(lock: PathLockRecord) -> dict[str, Any]:
     }
 
 
+def _answer_text(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    return sanitize_text(sanitize_user_text(value))
+
+
 def _message_to_dict(
     msg: AgentMessageRecord,
     receipt: AgentMessageReceiptRecord | None = None,
 ) -> dict[str, Any]:
     read_at = receipt.read_at if msg.to_agent == "*" and receipt is not None else msg.read_at
     acked_at = receipt.acked_at if msg.to_agent == "*" and receipt is not None else msg.acked_at
-    return {
+    subject = _answer_text(msg.subject)
+    body = _answer_text(msg.body)
+    result = {
         "id": msg.id,
         "project_id": msg.project_id,
         "from_agent": msg.from_agent,
@@ -140,13 +153,17 @@ def _message_to_dict(
         "channel": msg.channel,
         "thread_id": msg.thread_id,
         "task_id": msg.task_id,
-        "subject": msg.subject,
-        "body": msg.body,
+        "subject": subject,
+        "body": body,
         "requires_ack": bool(msg.requires_ack),
         "read_at": _iso_or_none(read_at),
         "acked_at": _iso_or_none(acked_at),
         "created_at": _iso_or_none(msg.created_at),
     }
+    if is_flagged_text({"subject": subject, "body": body}):
+        result["flagged"] = True
+        result["note"] = _FLAG_NOTE
+    return result
 
 
 def _clean_message_agent_id(agent_id: str) -> str:
@@ -244,20 +261,34 @@ def _approval_to_dict(record: ApprovalCheckpointRecord) -> dict[str, Any]:
         details = _loads_json(record.details_json) if record.details_json else {}
     except Exception:
         details = {}
-    return {
+    details = details if isinstance(details, dict) else {"value": details}
+    action = _answer_text(record.action)
+    summary = _answer_text(record.summary)
+    comment = _answer_text(record.comment)
+    details = sanitize_payload(sanitize_input_value(details))
+    note = APPROVAL_ADVISORY_NOTE
+    flagged = is_flagged_text({"action": action, "summary": summary, "comment": comment, "details": details})
+    if flagged:
+        note = f"{note} {_FLAG_NOTE}"
+    result = {
         "id": record.id,
         "project_id": record.project_id,
         "task_id": record.task_id,
         "requested_by": record.requested_by,
-        "action": record.action,
-        "summary": record.summary,
-        "details": details if isinstance(details, dict) else {"value": details},
+        "action": action,
+        "summary": summary,
+        "details": details,
         "status": record.status,
         "decided_by": record.decided_by,
         "decided_at": _iso_or_none(record.decided_at),
-        "comment": record.comment,
+        "comment": comment,
         "created_at": _iso_or_none(record.created_at),
+        "enforced": False,
+        "note": note,
     }
+    if flagged:
+        result["flagged"] = True
+    return result
 
 
 def _event_matches_task(event: EventRead, task_id: str) -> bool:
@@ -924,7 +955,7 @@ class CollabRepository:
                 positions = [evt.stream_position for evt in visible if evt.stream_position is not None]
                 last_pos = max(positions) if positions else cursor_pos
                 return {
-                    "events": [evt.model_dump(mode="json") for evt in visible],
+                    "events": [redact_event_answer(evt).model_dump(mode="json") for evt in visible],
                     "last_position": last_pos,
                     "timed_out": False,
                 }

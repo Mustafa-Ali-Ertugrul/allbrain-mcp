@@ -17,7 +17,7 @@ class RateLimitError(ValueError):
 class SlidingWindowCounter:
     """Per-key sliding-window rate limiter.
 
-    Tracks events in a fixed number of buckets over a rolling window.
+    Tracks exact event timestamps in a rolling window.
     If the total count in the window exceeds *max_events*, the key is
     temporarily denied until the window slides past the oldest events.
 
@@ -37,13 +37,17 @@ class SlidingWindowCounter:
             raise ValueError("max_events must be >= 1")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be > 0")
+        if buckets < 1:
+            raise ValueError("buckets must be >= 1")
+        # ``buckets`` is accepted for backward compatibility and is not used:
+        # the counter keeps exact timestamps instead of bucketed counts.
 
         self._lock = threading.Lock()
         self._window = window_seconds
         self._max = max_events
-        self._bucket_span = window_seconds / buckets
         self._clock = clock
         self._buckets: dict[str, deque[float]] = {}  # key → deque of timestamps
+        self._last_sweep: float | None = None
 
     def _prune(self, key: str, now: float) -> None:
         ts_list = self._buckets.get(key)
@@ -56,32 +60,45 @@ class SlidingWindowCounter:
         if not ts_list:
             self._buckets.pop(key, None)
 
+    def _sweep(self, now: float) -> None:
+        """Drop idle keys once per window, so one-off keys cannot accumulate forever."""
+        if self._last_sweep is not None and now - self._last_sweep < self._window:
+            return
+        self._last_sweep = now
+        for key in list(self._buckets):
+            self._prune(key, now)
+
     def check(self, key: str) -> tuple[bool, int]:
         """Return ``(allowed, current_count)`` without recording the call."""
         with self._lock:
             now = self._clock()
+            self._sweep(now)
             self._prune(key, now)
-            cur = len(self._buckets.get(key, deque()))
+            ts_list = self._buckets.get(key)
+            cur = len(ts_list) if ts_list else 0
             return cur < self._max, cur
 
     def record(self, key: str) -> None:
         """Record one call for *key*."""
         with self._lock:
             now = self._clock()
+            self._sweep(now)
             self._prune(key, now)
-            self._buckets.setdefault(key, deque()).append(now)
+            ts_list = self._buckets.setdefault(key, deque())
+            if len(ts_list) < self._max:
+                ts_list.append(now)
 
     def check_and_record(self, key: str) -> tuple[bool, int]:
         """Atomic check-and-record.  Returns ``(allowed, current_count)``."""
         with self._lock:
             now = self._clock()
+            self._sweep(now)
             self._prune(key, now)
-            ts_list = self._buckets.get(key, deque())
+            ts_list = self._buckets.setdefault(key, deque())
             cur = len(ts_list)
             if cur >= self._max:
                 return False, cur
             ts_list.append(now)
-            self._buckets[key] = ts_list
             return True, cur + 1
 
     def reset(self, key: str | None = None) -> None:

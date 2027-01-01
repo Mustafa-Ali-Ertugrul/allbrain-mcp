@@ -591,12 +591,10 @@ class GitBrain:
                 raw = self._safe_git(*options, "HEAD", *tail)  # staged and unstaged together
             except GitCommandError:  # no commit yet
                 raw = self._safe_git(*options, *tail)
-            truncated = len(raw) > self._MAX_DIFF_CHARS
-            if truncated:
-                raw = raw[: self._MAX_DIFF_CHARS]
-            sanitized = sanitize_text(raw)
-            if truncated:
-                return f"{sanitized}{self._DIFF_TRUNCATED_MARKER}"
+            # Mask first: a cut through a secret would hide it from the patterns. Text far behind the cut is not shown.
+            sanitized = sanitize_text(raw[: 4 * self._MAX_DIFF_CHARS])
+            if len(sanitized) > self._MAX_DIFF_CHARS:
+                return f"{sanitized[: self._MAX_DIFF_CHARS]}{self._DIFF_TRUNCATED_MARKER}"
             return sanitized
         except GitCommandError:
             return ""

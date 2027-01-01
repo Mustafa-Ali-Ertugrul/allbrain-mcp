@@ -46,6 +46,16 @@ _SELF_RATE_LIMITED_TOOLS = frozenset(
         "renew_task_lease",
         "complete_task",
         "fail_task",
+        "claim_paths",
+        "release_paths",
+        "list_locks",
+        "send_message",
+        "read_inbox",
+        "ack_message",
+        "wait_for_events",
+        "request_approval",
+        "resolve_approval",
+        "list_approvals",
     }
 )
 

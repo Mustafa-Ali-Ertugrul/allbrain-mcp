@@ -28,17 +28,20 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # Characters a reader does not see, and foreign letters that look like Latin ones.
 _INVISIBLE_CATEGORIES = {"Cf", "Mn", "Me"}  # format characters and marks drawn over a letter
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _INVISIBLE_LETTERS = "\u115f\u1160"
 _LOOKALIKES = str.maketrans(
     "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u04bb\u0501\u051b\u051d\u0131\u0261"
     "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0406\u0405\u0408"
-    "\u03b1\u03b9\u03bd\u03bf\u03c1\u03c5\u0391\u0392\u0395\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5",
-    "aeopcyxijshdqwigABEKMHOPCTXISJaivopuABEIKMNOPTY",
+    "\u03b1\u03b9\u03bd\u03bf\u03c1\u03c5\u0391\u0392\u0395\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5"
+    "\u04cf\u04c0",
+    "aeopcyxijshdqwigABEKMHOPCTXISJaivopuABEIKMNOPTYll",
 )
 
 
 def visible_text(text: str) -> str:
     """Return *text* the way a reader sees it: no hidden characters, plain Latin letters."""
+    text = _CONTROL_RE.sub("", text)
     if text.isascii():
         return text
     shown = (
@@ -95,25 +98,52 @@ def sanitize_user_text(text: str) -> str:
     if not isinstance(text, str):
         return text
     cleaned = _mask_injection(text)
-    visible = visible_text(cleaned)
-    if any(pattern.search(visible) and not pattern.search(cleaned) for pattern in PROMPT_INJECTION_PATTERNS):
-        return _mask_injection(visible)  # a directive was hidden with invisible or look-alike letters
-    return cleaned
+    segments = _split_backtick_spans(cleaned)
+    hidden = False
+    for is_code, segment in segments:
+        visible = segment if is_code else visible_text(segment)
+        if visible != segment and any(
+            pattern.search(visible) and not pattern.search(segment) for pattern in PROMPT_INJECTION_PATTERNS
+        ):
+            hidden = True
+            break
+    if not hidden:
+        return cleaned
+    # A directive was hidden with invisible or look-alike letters outside code spans.
+    return "".join(part if is_code else _mask_injection(visible_text(part)) for is_code, part in segments)
+
+
+def _split_backtick_spans(text: str) -> list[tuple[bool, str]]:
+    parts: list[tuple[bool, str]] = []
+    last = 0
+    for match in _BACKTICK_SPAN_RE.finditer(text):
+        if match.start() > last:
+            parts.append((False, text[last : match.start()]))
+        parts.append((True, match.group(0)))
+        last = match.end()
+    if last < len(text):
+        parts.append((False, text[last:]))
+    return parts or [(False, text)]
 
 
 def _mask_injection(text: str) -> str:
     if _has_directive_injection(text) or "`" not in text:
         return _apply_patterns(text, PROMPT_INJECTION_PATTERNS)
-    parts: list[str] = []
-    last = 0
-    for match in _BACKTICK_SPAN_RE.finditer(text):
-        if match.start() > last:
-            parts.append(_apply_patterns(text[last : match.start()], PROMPT_INJECTION_PATTERNS))
-        parts.append(match.group(0))
-        last = match.end()
-    if last < len(text):
-        parts.append(_apply_patterns(text[last:], PROMPT_INJECTION_PATTERNS))
-    return "".join(parts)
+    return "".join(
+        part if is_code else _apply_patterns(part, PROMPT_INJECTION_PATTERNS)
+        for is_code, part in _split_backtick_spans(text)
+    )
+
+
+def _sanitize_dict_keys(value: dict[Any, Any]) -> dict[Any, Any]:
+    sanitized: dict[Any, Any] = {}
+    for key, item in value.items():
+        clean_key = sanitize_user_text(key) if isinstance(key, str) else key
+        masked, number = clean_key, len(sanitized)
+        while clean_key in sanitized:
+            clean_key, number = f"{masked}#{number}", number + 1
+        sanitized[clean_key] = item
+    return sanitized
 
 
 def _sanitize_guard_value(value: Any, *, depth: int, max_depth: int) -> Any:
@@ -122,7 +152,8 @@ def _sanitize_guard_value(value: Any, *, depth: int, max_depth: int) -> Any:
     if isinstance(value, str):
         return sanitize_user_text(value)
     if isinstance(value, dict):
-        return {key: _sanitize_guard_value(item, depth=depth + 1, max_depth=max_depth) for key, item in value.items()}
+        cleaned = _sanitize_dict_keys(value)
+        return {key: _sanitize_guard_value(item, depth=depth + 1, max_depth=max_depth) for key, item in cleaned.items()}
     if isinstance(value, list):
         return [_sanitize_guard_value(item, depth=depth + 1, max_depth=max_depth) for item in value]
     return value
@@ -142,7 +173,7 @@ def sanitize_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
     values are replaced with ``[REDACTED_DEPTH_LIMIT]``.
     """
     max_depth = _get_max_input_guard_depth()
-    return {key: _sanitize_guard_value(value, depth=1, max_depth=max_depth) for key, value in payload.items()}
+    return _sanitize_guard_value(payload, depth=0, max_depth=max_depth)
 
 
 def _sanitize_payload_fields_impl(payload: dict[str, Any], *, depth: int, max_depth: int | None = None) -> Any:
