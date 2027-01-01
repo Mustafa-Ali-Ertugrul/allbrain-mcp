@@ -96,6 +96,10 @@ Three more helpers for work that spans sessions:
 - After `claim_task`, `complete_task(task_id="task_csv", output="...")` is
   enough; the queue item and lease ids are only needed when the session holds
   several leases for the task.
+- After `fail_task(requeue=true)` the task waits for its owner. Other agents can
+  take a task with `rescue_expired=true` only when its lease ran out.
+- A finished task that gets new work can be claimed again with
+  `claim_task(task_id="task_csv")` after `update_task`; the attempts start at 0.
 
 Answers repeat long texts only in part (`payload_shortened: true`);
 `get_event(event_id)` and `list_events` return stored events as a whole.

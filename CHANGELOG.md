@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.0] - Unreleased
 
-No database migration. The next automatic snapshot (at the latest after about ten writes of one agent or at the end of its session) replaces the one of the older version; until then calls replay the whole history. Agents that share a database should be upgraded together, because 1.2 ignores `next_step`.
+No database migration. The next automatic snapshot (at the latest after about ten writes of one agent or at the end of its session) replaces the one of the older version; until then calls replay the whole history. Agents that share a database should be upgraded together, because 1.2 ignores `next_step`. If you use the Claude Code hooks, install them again in every project (`allbrain install --claude --hooks`); see *Fixed*.
 
 ### Added
 - **Where to continue, in one call:** `get_context_pack` and `resume_project` return `resume_point`: the task, its next step, the last progress note with its author, why it is blocked and the reason of the last handoff. A small `max_tokens` shortens it but never removes it.
@@ -18,6 +18,10 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Finish a task by its id:** `complete_task`, `fail_task` and `renew_task_lease` accept `task_id` alone when this session holds exactly one lease for the task.
 - **Notes tied to a task:** `remember` takes `task_id`; `get_context_pack` shows these notes first when the task is continued.
 - **Task kind `bugfix`**, and the allowed kinds of `create_task`, `update_task` and `remember` are part of the tool schema.
+- **Edited events are noticed:** every new event carries a digest of its own fields. `allbrain doctor --verify-integrity` lists events whose stored fields no longer match (`row_mismatches`). This finds careless edits, not someone who recomputes the hashes. `allbrain doctor` also warns about rows that point to missing rows.
+- **Why a memory ranks where it does:** `retrieve_memory` returns `relevance`, the number that decides the order.
+- **Formula or history:** the simulation, scenario, planning and ranking tools return `basis`; `default_formula` means that the numbers come from fixed rules and not from your event log.
+- **Installer switches on Windows:** `install-mcp.ps1` accepts `-Hooks`, `-Portable` and `-ToolProfile`.
 
 ### Changed
 - The Claude Code session-start hook shows up to 200 characters of the next step of the recommended task on a line of its own instead of cutting it off with the goal, and removes control characters from stored text.
@@ -26,12 +30,33 @@ No database migration. The next automatic snapshot (at the latest after about te
   - `assign_task` and `handoff_task` describe the assignment once, in `assignment`, and no longer repeat it in the returned events.
   - `retrieve_memory` names the 3 newest source events of a hit; `source_event_count` has the total when there are more.
   - `get_context_pack` leaves queue, lease and selection bookkeeping out of `recent_events` (`exclude_audit=false` shows it), shows payload previews for the 10 newest events, 3 events per file and the 5 newest completed tasks, cuts long memory texts, and omits fields without a value in its event lists.
+- **Finished queue tasks can be reopened:** `update_task` and `assign_task` on a finished task put its queue row back, and `claim_task` with a `task_id` takes a task that another event reopened. Before, the answer was `not_queued` and nobody could claim it.
+- **A returned task stays with its owner:** after `fail_task(requeue=true)` only the owner (or the shared pool) can take the task; `rescue_expired` is for leases that ran out.
+- **`claim_task` names the reason** also when called without a `task_id`, for example `waiting_for_dependencies`, if there are tasks for the agent but none can be claimed.
+- **Conflicts only when they are recent:** a conflict takes over the next step only when it is at most 24 hours older than the newest event, and `resume_point` is always there. `resume_project` looks for conflicts in the newest 1,000 relevant events; `detail="full"` still reads the whole history.
+- **Token budgets count bytes:** `max_tokens` is measured by the size of the text in UTF-8, which is closer to the truth for Turkish and other non-English text. Packs become a little smaller.
+- **Approvals say that they are advisory:** approval answers carry `enforced: false` and a note, because AllBrain does not enforce the decision.
+- **Suspicious messages are marked:** messages and approvals whose text looks like a prompt injection come with `flagged: true`. `create_task` stores such a task as quarantined and does not queue it.
+- `save_event` and `save_events` refuse a `_meta` key in the payload; only the server sets it.
 
 ### Fixed
 - **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
 - **Suspicious text in handoffs and updates:** `handoff_task` and `update_task` now quarantine text that looks like a prompt injection, as `save_event` does. The task is still handed over; only the note is hidden. A later handoff no longer shows the note of an earlier one.
 - **Suspicious text in labels:** `remember` and `supersede_memory` also check tags, files and `task_id`, and `handoff_task` refuses agent names that look like an instruction.
 - **A finished step came back:** reopening a completed task showed the next step from before it was finished.
+- **Claude Code hooks ran in the wrong mode:** `allbrain install --hooks` left out `--claude`. So no open tasks were shown at session start, all sessions shared one row, and every turn closed it. Installing again replaces the old entries and keeps your own hooks.
+- **Finished work that memory did not find:** `retrieve_memory` and `get_context_pack` looked at the newest 500 events of any kind, so tool calls and file changes pushed finished tasks out. They now read the events that memories are made of, and the knowledge graph of a pack uses the whole history.
+- **Secrets in plain text:** `password=...`, `token: ...` and `Authorization: Basic ...` inside notes, commands and diffs are masked, also in events stored by older versions when they are read. Ordinary code such as `password = get_password()` stays as it is. Short passwords made only of letters are not recognised.
+- **Secrets at the edge of a diff:** diffs are masked before they are shortened. Instructions hidden in code marks or with look-alike letters are found.
+- **Stored text in the server log:** a failed database write no longer prints the values it tried to write.
+- **Queue and tasks disagreed:** a lease that ran out left the task "failed" or "in progress", deleted tasks kept their queue rows, leases and path locks, and a deleted task blocked the tasks that waited for it. `create_task` with `enqueue=true` now stores the task and its queue row together or not at all.
+- **Path locks ran out during long work:** `renew_task_lease` also extends the agent's locks for that task.
+- **Snapshots with outdated content:** a snapshot is rebuilt when an event before it was withdrawn or released from quarantine.
+- **Different status in different places:** memories, the task list and history replay now take the status of a task from the same code.
+- **Imports and merges** keep the time zone of events and the row digest.
+
+### Removed
+- Internal modules that only tests used: `allbrain.reducers`, `allbrain.utils`, `allbrain.core.reducer`, `allbrain.models.constants`, and the snapshot helpers for compression, conflicts, diffs, merging and triggers. Five unused scripts are gone too. [ARCHITECTURE.md](docs/ARCHITECTURE.md) lists what 2.0 will remove.
 
 ## [1.2.1] - 2027-01-01
 
