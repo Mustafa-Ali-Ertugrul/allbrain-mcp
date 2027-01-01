@@ -14,11 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from git import InvalidGitRepositoryError, NoSuchPathError, Repo
-from git.exc import GitCommandError
-
 from allbrain.config import canonicalize_project_path
 from allbrain.security.redaction import sanitize_text
+
+os.environ.setdefault("GIT_PYTHON_REFRESH", "quiet")  # GitPython must import without a git program
+from git import InvalidGitRepositoryError, NoSuchPathError, Repo  # noqa: E402
+from git.exc import GitCommandError  # noqa: E402
 
 GIT_COMMAND_TIMEOUT_SECONDS = 10
 _GIT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("allbrain_git_deadline", default=None)
@@ -607,17 +608,19 @@ class GitBrain:
             committed_paths: set[str] = set()
             before_head = before.get("head")
             after_head = after.get("head")
-            if self.repo is not None and before_head and after_head and before_head != after_head:
-                try:
-                    committed = self._safe_git(
+            if self.repo is not None:
+                if before_head and after_head and before_head != after_head:
+                    read = self._read_path_list(
                         "diff", "--no-ext-diff", "--no-textconv", "--name-only", before_head, after_head
-                    ).splitlines()
-                    committed_paths = {path.strip().replace("\\", "/") for path in committed if path.strip()}
-                    paths.update(committed_paths)
-                except GitCommandTimeoutError:
+                    )
+                elif before.get("is_repo") is True and before_head is None and after_head:
+                    read = self._read_path_list("ls-tree", "-r", "--name-only", after_head)
+                else:
+                    read = set()
+                if read is None:
                     return None
-                except GitCommandError:
-                    pass
+                committed_paths = read
+            paths.update(committed_paths)
             tracked_paths = self._tracked_paths()
             if tracked_paths is None:
                 return None
@@ -635,13 +638,16 @@ class GitBrain:
     def _tracked_paths(self) -> set[str] | None:
         if self.repo is None:
             return set()
+        return self._read_path_list("ls-files")
+
+    def _read_path_list(self, *args: str) -> set[str] | None:
         try:
-            tracked = self._safe_git("ls-files").splitlines()
+            lines = self._safe_git(*args).splitlines()
         except GitCommandTimeoutError:
             return None
         except GitCommandError:
             return set()
-        return {path.strip().replace("\\", "/") for path in tracked if path.strip()}
+        return {path.strip().replace("\\", "/") for path in lines if path.strip()}
 
     # ---- env sandbox ------------------------------------------------------
 
@@ -835,6 +841,18 @@ class GitBrain:
         if include_head:
             commands.append(
                 ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", "HEAD", *tail)
+            )
+        else:
+            commands.append(
+                (
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    self._IGNORE_SUBMODULE_CHANGES,
+                    "--cached",
+                    "--name-only",
+                    *tail,
+                )
             )
         commands.append(("ls-files", "--others", "--exclude-standard", *tail))
 

@@ -43,6 +43,8 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
+- Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
+- The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.
 - When git fails or runs out of time while changes are recorded, no false "deleted" or "added" events are written; the last complete state is kept and the next complete read records the real changes.
 - Session start, work summaries and other reads that need several git commands share one 10-second limit.
 - Claude session-start hook: a failed read is no longer reported as "no open tasks", stored text and tracebacks stay out of stderr, and the hook no longer runs git.

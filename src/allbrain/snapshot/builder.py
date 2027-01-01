@@ -142,10 +142,12 @@ class SnapshotBuilder:
 
 def _latest_git_fingerprint(events: list[EventRead]) -> dict[str, Any]:
     """Return the newest content-free Git fingerprint recorded by lifecycle events."""
+    from allbrain.domains.memory.gitbrain.parser import fingerprint_is_complete
+
     for event in reversed(events):
         if event.type not in {"session_started", "session_summary"}:
             continue
         git = event.payload.get("git")
-        if isinstance(git, dict) and git:
+        if isinstance(git, dict) and git and fingerprint_is_complete(git):
             return dict(git)
     return {}

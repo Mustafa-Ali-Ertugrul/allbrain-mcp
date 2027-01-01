@@ -517,6 +517,8 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
     git_slim: dict[str, Any] | None = None
     if isinstance(git, dict):
         git_slim = {key: git[key] for key in ("branch", "head", "is_repo") if key in git}
+        if git.get("complete") is False:
+            git_slim["complete"] = False
     decision = data.get("decision_view") if isinstance(data.get("decision_view"), dict) else {}
     conflict = data.get("conflict_view") if isinstance(data.get("conflict_view"), dict) else {}
     conflict_slim = _cap_conflict_view(conflict)

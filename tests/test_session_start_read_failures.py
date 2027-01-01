@@ -216,15 +216,13 @@ def test_session_start_hook_does_not_wait_for_hanging_git(tmp_path: Path) -> Non
     script = tmp_path / "slow_git_hook.py"
     script.write_text(
         "import sys, time\n"
-        "from allbrain.domains.analysis.context import builder as analysis_context\n"
-        "from allbrain.domains.memory.resume import context_builder\n"
+        "import allbrain.domains.memory.gitbrain as gitbrain\n"
         "class SlowGit:\n"
         "    def __init__(self, *a, **k): pass\n"
         "    def build_git_context(self, *a, **k):\n"
         "        time.sleep(60)\n"
         "        return {}\n"
-        "analysis_context.GitBrain = SlowGit\n"
-        "context_builder.GitBrain = SlowGit\n"
+        "gitbrain.GitBrain = SlowGit\n"
         "sys.argv = ['allbrain'] + sys.argv[1:]\n"
         "from allbrain.cli import main\n"
         "main.app()\n",
@@ -254,8 +252,6 @@ def test_session_start_does_not_read_git_context(tmp_path: Path, monkeypatch: py
     project = _project(tmp_path)
     db_path = tmp_path / "git.db"
     _seed(db_path, project)
-    from allbrain.domains.analysis.context import builder as analysis_context
-    from allbrain.domains.memory.resume import context_builder
 
     calls: list[str] = []
 
@@ -267,8 +263,7 @@ def test_session_start_does_not_read_git_context(tmp_path: Path, monkeypatch: py
             calls.append(str(self.project_path))
             return {}
 
-    monkeypatch.setattr(analysis_context, "GitBrain", _RecordingGit)
-    monkeypatch.setattr(context_builder, "GitBrain", _RecordingGit)
+    monkeypatch.setattr("allbrain.domains.memory.gitbrain.GitBrain", _RecordingGit)
     engine = create_engine_for_path(db_path)
     repo = BrainRepository(engine)
     try:

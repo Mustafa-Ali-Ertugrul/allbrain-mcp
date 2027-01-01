@@ -9,9 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from git.exc import GitCommandError
-
-from allbrain.domains.memory.gitbrain.parser import GitBrain, git_time_budget
+from allbrain.domains.memory.gitbrain.parser import GitBrain, GitCommandError, git_time_budget
 from allbrain.models.schemas import (
     GitContextInput,
     RecentChangesInput,
@@ -345,7 +343,7 @@ def _git_info_all(
     limit: int,
     include_diff: bool,
 ) -> ToolResult:
-    with _git_info_batch_scope() as scope:
+    with git_time_budget(), _git_info_batch_scope() as scope:
         ctx_result = get_git_context_impl(context, **extra_kwargs) if extra_kwargs else get_git_context_impl(context)
         if not ctx_result.ok:
             return ctx_result

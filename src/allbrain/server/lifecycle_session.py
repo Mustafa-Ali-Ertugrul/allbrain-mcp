@@ -4,7 +4,6 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from allbrain.domains.memory.gitbrain.parser import GitBrain, fingerprint_is_complete, git_time_budget
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
@@ -29,6 +28,8 @@ def _active_git_state(context: BrainContext) -> tuple[Session | None, Any, bool]
 
 
 def _write_session_started(context: BrainContext, session: Session, state: Any) -> bool:
+    from allbrain.domains.memory.gitbrain.parser import GitBrain, fingerprint_is_complete, git_time_budget
+
     with git_time_budget():
         git_baseline = GitBrain(context.project_path).build_fingerprint()
     complete = fingerprint_is_complete(git_baseline)
@@ -373,6 +374,8 @@ def record_git_changes(
     confidence: str = "low",
 ) -> dict[str, Any]:
     """Persist Git deltas observed since the previous session checkpoint."""
+    from allbrain.domains.memory.gitbrain.parser import GitBrain, fingerprint_is_complete, git_time_budget
+
     with context._git_record_lock, git_time_budget():
         session_id = session.id
         if session_id is None:
@@ -394,7 +397,7 @@ def record_git_changes(
             return final_fingerprint if _store_git_baseline(context, state, final_fingerprint) else {}
         changes = git.changed_paths_between(baseline, final_fingerprint)
         if changes is None:
-            return _git_record_failed(context, final_fingerprint)
+            return _git_record_failed(context, {**final_fingerprint, "complete": False})
         real_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
         branch = str(real_branch) if real_branch else None
         fingerprints = dict(final_fingerprint.get("files") or {})

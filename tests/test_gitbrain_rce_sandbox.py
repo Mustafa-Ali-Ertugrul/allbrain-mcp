@@ -359,6 +359,8 @@ def test_safe_git_uses_argv_no_shell_and_time_limit(tmp_path: Path) -> None:
     )
     keywords = {kw.arg: kw.value for kw in first_call.keywords if kw.arg}
     assert not (isinstance(keywords.get("shell"), ast.Constant) and keywords["shell"].value is True)
-    assert any(any(kw.arg == "timeout" for kw in call.keywords if kw.arg) for call in communicate_calls), (
-        "communicate() must have an explicit timeout"
-    )
+    assert communicate_calls, "_run_git_process must call communicate(...)"
+    for call in communicate_calls:
+        assert any(kw.arg == "timeout" for kw in call.keywords if kw.arg), (
+            "every communicate() call must have an explicit timeout"
+        )
