@@ -1294,11 +1294,18 @@ def uninstall(
     project_root = find_project_root(project).resolve()
 
     console.print("Uninstalling AllBrain from MCP clients:")
+    failed: list[str] = []
     for name in selected:
         print(f"  [{name}]")
         from allbrain.install import uninstall_client
 
-        uninstall_client(name, project_root, dry_run)
+        try:
+            uninstall_client(name, project_root, dry_run)
+        except (Exception, SystemExit) as exc:
+            detail = exc.code if isinstance(exc, SystemExit) and exc.code else exc
+            reason = " ".join(str(detail).split()) or type(exc).__name__
+            typer.echo(f"  Failed {name}: {reason}", err=True)
+            failed.append(name)
 
     if os.path.normcase(os.path.realpath(raw_project)) != os.path.normcase(os.path.realpath(project_root)):
         _warn_legacy_subfolder_configs(selected, raw_project, project_root)
@@ -1306,6 +1313,9 @@ def uninstall(
     if delete_data:
         _delete_database_files(db_path, dry_run)
 
+    if failed:
+        console.print(f"[red]Uninstall failed for: {', '.join(failed)}[/red]")
+        raise typer.Exit(code=1)
     if not dry_run:
         console.print("Done. Restart affected clients to complete removal.")
 
@@ -1469,69 +1479,72 @@ def hook(
         typer.echo(json.dumps({"ok": False, "error": f"unknown hook event: {event}"}))
         raise typer.Exit(code=2)
 
-    payload = hooks.parse_hook_payload(json_input)
-    if project is None:
-        cwd = payload.get("cwd") if claude else None
-        project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
-    hook_cwd = project
-    hook_base_dir: Path | None = None
-    with suppress(OSError):
-        resolved_cwd = hook_cwd.expanduser().resolve(strict=False)
-        project = find_project_root(hook_cwd)
-        if resolved_cwd != project:
-            hook_base_dir = hook_cwd
-    target_file = hooks.extract_hook_file(file, payload)
-    deadline = time.monotonic() + hooks.HOOK_DATABASE_WAIT_SECONDS
+    with hooks.quiet_library_logging():
+        payload = hooks.parse_hook_payload(json_input)
+        if project is None:
+            cwd = payload.get("cwd") if claude else None
+            project = Path(cwd) if isinstance(cwd, str) and cwd.strip() else Path(".")
+        hook_cwd = project
+        hook_base_dir: Path | None = None
+        with suppress(OSError):
+            resolved_cwd = hook_cwd.expanduser().resolve(strict=False)
+            project = find_project_root(hook_cwd)
+            if resolved_cwd != project:
+                hook_base_dir = hook_cwd
+        target_file = hooks.extract_hook_file(file, payload)
+        deadline = time.monotonic() + hooks.HOOK_DATABASE_WAIT_SECONDS
 
-    def remaining_wait() -> float:
-        return max(0.0, deadline - time.monotonic())
+        def remaining_wait() -> float:
+            return max(0.0, deadline - time.monotonic())
 
-    if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
+        if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
 
-        def open_engine(may_create: bool) -> Any:
+            def open_engine(may_create: bool) -> Any:
+                check = diagnostics.check_database(
+                    db_path, _effective_database_url(database_url), may_create=may_create, wait_seconds=remaining_wait()
+                )
+                if check.refusal is not None:
+                    return None
+                return _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
+
+            hooks.run_claude_hook(normalized, project, agent, payload, open_engine, target_file, hook_cwd)
+            return
+
+        neutral_project: str | Path = project
+        try:
+            project_path = canonicalize_project_path(project)
+            neutral_project = project_path
             check = diagnostics.check_database(
-                db_path, _effective_database_url(database_url), may_create=may_create, wait_seconds=remaining_wait()
+                db_path, _effective_database_url(database_url), may_create=True, wait_seconds=remaining_wait()
             )
             if check.refusal is not None:
-                return None
-            return _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
-
-        hooks.run_claude_hook(normalized, project, agent, payload, open_engine, target_file, hook_cwd)
-        return
-
-    neutral_project: str | Path = project
-    try:
-        project_path = canonicalize_project_path(project)
-        neutral_project = project_path
-        check = diagnostics.check_database(
-            db_path, _effective_database_url(database_url), may_create=True, wait_seconds=remaining_wait()
-        )
-        if check.refusal is not None:
-            reason = check.refusal.hint or f"database unavailable ({check.refusal.state})"
-            hooks.emit_hook_warning(normalized, f"database unavailable ({check.refusal.state})")
+                reason = check.refusal.hint or f"database unavailable ({check.refusal.state})"
+                hooks.emit_hook_warning(normalized, f"database unavailable ({check.refusal.state})")
+                body = hooks.neutral_answer(
+                    normalized, reason, project=neutral_project, agent=agent, target_file=target_file
+                )
+                typer.echo(json.dumps(body, default=str))
+                return
+            engine = _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
+            try:
+                repo = BrainRepository(engine, owns_engine=False)
+                result, exit_code = _plain_hook_result(
+                    normalized, repo, project_path, agent, target_file, payload, hook_cwd, hook_base_dir
+                )
+            finally:
+                engine.dispose()
+        except Exception as exc:
+            reason = hooks.failure_reason(exc)
+            hooks.emit_hook_warning(normalized, reason)
             body = hooks.neutral_answer(
                 normalized, reason, project=neutral_project, agent=agent, target_file=target_file
             )
             typer.echo(json.dumps(body, default=str))
             return
-        engine = _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
-        try:
-            repo = BrainRepository(engine, owns_engine=False)
-            result, exit_code = _plain_hook_result(
-                normalized, repo, project_path, agent, target_file, payload, hook_cwd, hook_base_dir
-            )
-        finally:
-            engine.dispose()
-    except Exception as exc:
-        reason = hooks.failure_reason(exc)
-        hooks.emit_hook_warning(normalized, reason)
-        body = hooks.neutral_answer(normalized, reason, project=neutral_project, agent=agent, target_file=target_file)
-        typer.echo(json.dumps(body, default=str))
-        return
 
-    typer.echo(json.dumps(result, default=str))
-    if exit_code:
-        raise typer.Exit(code=exit_code)
+        typer.echo(json.dumps(result, default=str))
+        if exit_code:
+            raise typer.Exit(code=exit_code)
 
 
 if __name__ == "__main__":

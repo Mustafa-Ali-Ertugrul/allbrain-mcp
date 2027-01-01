@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,17 @@ OpenEngine = Callable[[bool], Any]
 
 HOOK_DATABASE_WAIT_SECONDS = 3.5
 """Whole-run database wait budget of one hook invocation, shared by the schema check and the engine."""
+
+
+@contextmanager
+def quiet_library_logging() -> Iterator[None]:
+    """Keep library log records (and the tracebacks they carry) off stderr during one hook run."""
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(previous)
 
 
 def failure_reason(exc: BaseException) -> str:
@@ -536,8 +548,10 @@ def _scope_stop_reason(scan: _TurnScan) -> str | None:
 def _resume_data(context: BrainContext) -> dict[str, Any]:
     from allbrain.server.tools.snapshots import resume_project_impl
 
-    data = resume_project_impl(context, detail="full").data
-    return data if isinstance(data, dict) else {}
+    result = resume_project_impl(context, detail="full", include_git=False)
+    if not result.ok or not isinstance(result.data, dict):
+        raise RuntimeError("open tasks could not be read")
+    return result.data
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -630,15 +644,10 @@ def _claude_session_start(
     session = _get_or_create_claude_hook_session(repo, project_path, agent, claude_sid)
     _reconcile_project_sessions(repo, project_path, agent)
     context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
-    try:
-        data = _resume_data(context)
-        lines, total, without_goal = _open_task_lines(context, data)
-        next_line, stale_line = _next_step_line(data), _stale_task_line(data)
-    except Exception:  # a memory read problem must not break the session
-        lines, total, without_goal, next_line, stale_line = [], -1, [], None, None
-    if total < 0:
-        status = "AllBrain: could not read open tasks for this project."
-    elif total == 0 and not without_goal:
+    data = _resume_data(context)
+    lines, total, without_goal = _open_task_lines(context, data)
+    next_line, stale_line = _next_step_line(data), _stale_task_line(data)
+    if total == 0 and not without_goal:
         status = "AllBrain: no open tasks for this project."
     else:
         status = "\n".join([f"AllBrain: {total} open task(s) for {Path(str(project_path)).name}:", *lines])
@@ -932,6 +941,33 @@ def _stop_reasons(
     return reasons
 
 
+def _run_claude_event(
+    repo: BrainRepository,
+    event: str,
+    project_path: str,
+    agent: str,
+    claude_sid: str | None,
+    payload: dict[str, Any],
+    target_file: str | None,
+    base_dir: Path | None,
+    failures: list[str],
+) -> dict[str, Any]:
+    if event == "pre-edit":
+        response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
+        try:
+            _touch_claude_hook_session(repo, project_path, agent, claude_sid)
+        except Exception as exc:  # best effort after the decision; never changes it
+            failures.append(failure_reason(exc))
+        return response
+    if event != "session-end":
+        _touch_claude_hook_session(repo, project_path, agent, claude_sid)
+    if event == "session-start":
+        return _claude_session_start(repo, project_path, agent, claude_sid)
+    if event == "post-tool":
+        return _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file), base_dir)
+    return _claude_session_end(repo, project_path, agent, claude_sid)
+
+
 def run_claude_hook(
     event: str,
     project: Path,
@@ -968,16 +1004,9 @@ def run_claude_hook(
             failures.append("database unavailable")
         else:
             repo = BrainRepository(engine, owns_engine=False)
-            if event != "session-end":
-                _touch_claude_hook_session(repo, project_path, agent, claude_sid)
-            if event == "session-start":
-                response = _claude_session_start(repo, project_path, agent, claude_sid)
-            elif event == "pre-edit":
-                response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
-            elif event == "post-tool":
-                response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file), base_dir)
-            else:
-                response = _claude_session_end(repo, project_path, agent, claude_sid)
+            response = _run_claude_event(
+                repo, event, project_path, agent, claude_sid, payload, target_file, base_dir, failures
+            )
     except Exception as exc:  # hooks must never crash the user's session
         failures.append(failure_reason(exc))
         response = {}

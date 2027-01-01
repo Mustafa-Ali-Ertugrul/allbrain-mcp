@@ -14,9 +14,11 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +181,19 @@ def write_mcp_json_hash(project: Path, config: dict[str, Any], dry_run: bool) ->
     return hash_path
 
 
+def _remove_temporary(path: Path) -> None:
+    """Remove a staging file even when it inherited a read-only mode from its target."""
+    try:
+        path.unlink(missing_ok=True)
+        return
+    except OSError:
+        pass
+    with suppress(OSError):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
 def write_config_text(path: Path, text: str) -> None:
     """Replace a client config in one step, keeping its BOM, line endings and permissions.
 
@@ -200,15 +215,14 @@ def write_config_text(path: Path, text: str) -> None:
         except PermissionError:  # Windows: a client holds the file open and forbids renaming over it
             target.write_bytes(data)
     finally:
-        temporary.unlink(missing_ok=True)
+        _remove_temporary(temporary)
 
 
 def write_json(path: Path, value: dict[str, Any], dry_run: bool) -> None:
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_config_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
     print(f"  {'Would update' if dry_run else 'Updated'} {path}")
-    if dry_run:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_config_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
 def merge_server(
@@ -441,10 +455,10 @@ def install_codex(
     if existed:
         backup_config_file(path, dry_run)
 
-    print(f"  {'Would update' if dry_run else 'Updated'} {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_config_text(path, updated)
+    print(f"  {'Would update' if dry_run else 'Updated'} {path}")
 
 
 def client_agent(name: str) -> str:
@@ -848,12 +862,12 @@ def _uninstall_claude_hooks(project_dir: Path, *, dry_run: bool) -> bool:
         print(f"  Skipped claude hooks: no AllBrain hooks ({path})")
         return False
     backup_config_file(path, dry_run)
-    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hooks ({', '.join(removed_events)}) from {path}")
     if updated:
         config["hooks"] = updated
     else:
         config.pop("hooks", None)
     write_json(path, config, dry_run)
+    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hooks ({', '.join(removed_events)}) from {path}")
     return True
 
 
@@ -866,9 +880,9 @@ def _uninstall_template_hooks(client: str, project_dir: Path, *, dry_run: bool) 
         print(f"  Kept {path}: not an AllBrain hook template")
         return False
     backup_config_file(path, dry_run)
-    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hook template {path}")
     if not dry_run:
         path.unlink()
+    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hook template {path}")
     return True
 
 
@@ -1061,15 +1075,18 @@ def uninstall_codex(project: Path, dry_run: bool, *, force: bool = True) -> bool
         print(f"  Skipped codex: config not found ({path})")
         return False
     old = path.read_text(encoding="utf-8-sig")
-    cleaned = _strip_codex_allbrain(old)
+    try:
+        cleaned = _strip_codex_allbrain(old)
+    except SystemExit as exc:
+        raise SystemExit(f"Cannot safely update TOML at {path}: {exc.code}") from exc
     if cleaned.strip() == old.strip():
         print(f"  Skipped codex: no allbrain entry ({path})")
         return False
     backup_config_file(path, dry_run)
-    print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_config_text(path, cleaned)
+    print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
     return True
 
 

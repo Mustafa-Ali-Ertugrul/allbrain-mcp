@@ -5,7 +5,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import quote
@@ -39,6 +39,55 @@ _POSTGRES_WRITE_LOCK = threading.RLock()
 _POSTGRES_WRITE_LOCK_KEY = int.from_bytes(b"allbrain", "big")
 
 
+def _lock_with_deadline(attempt: Callable[[], None], deadline: float) -> None:
+    while True:
+        try:
+            attempt()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _acquire_init_lock(fd: int, wait_seconds: float | None) -> Callable[[], None]:
+    deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
+    if os.name == "nt":
+        import msvcrt
+
+        if deadline is None:
+            # LK_LOCK retries for ~10 s per call; keep its 60 s fallback when no deadline was given.
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+        else:
+            _lock_with_deadline(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1), deadline)
+
+        def _unlock() -> None:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+        return _unlock
+
+    import fcntl
+
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        _lock_with_deadline(lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB), deadline)
+
+    def _unlock() -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    return _unlock
+
+
 @contextmanager
 def _serialize_db_init(db_path: str | Path | None = None, *, wait_seconds: float | None = None) -> Iterator[None]:
     """Cross-process file lock serializing schema init on fresh SQLite DBs.
@@ -67,45 +116,11 @@ def _serialize_db_init(db_path: str | Path | None = None, *, wait_seconds: float
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
-        if os.name == "nt":
-            import msvcrt
-
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    if deadline is None:
-                        deadline = time.monotonic() + 60
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-
-            def _unlock() -> None:
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            if wait_seconds is None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            else:
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.05)
-
-            def _unlock() -> None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-
+        unlock = _acquire_init_lock(fd, wait_seconds)
         try:
             yield
         finally:
-            _unlock()
+            unlock()
     finally:
         with suppress(OSError):
             os.close(fd)

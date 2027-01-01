@@ -14,7 +14,9 @@ from typing import Any
 import pytest
 
 import allbrain
+from allbrain.cli._hooks import HOOK_DATABASE_WAIT_SECONDS
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
+from tests.test_init_lock_deadline import _lock_holder
 
 CLAUDE_CASES = (
     ("session-start", {"session_id": "s1", "cwd": "", "hook_event_name": "SessionStart", "source": "startup"}),
@@ -109,6 +111,12 @@ def _run_hook(
     return proc, time.monotonic() - started
 
 
+def _hook_time_limit(project: Path, env: dict[str, str]) -> float:
+    proc, startup = _run_hook(["hook", "not-an-event"], {}, project, env, timeout=30.0)
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    return max(7.5, 3.0 * startup + HOOK_DATABASE_WAIT_SECONDS + 1.0)
+
+
 def _seed(db_path: Path, project: Path, canary: str) -> None:
     engine = create_engine_for_path(db_path)
     init_db(engine)
@@ -182,16 +190,21 @@ def test_locked_hooks_finish_briefly_with_valid_json(family: str, tmp_path: Path
     canary = "stored-text-canary-4f1c"
     _seed(db_path, project, canary)
     cases = [case for case in _cases() if case[0].startswith(f"{family}:")]
+    limit = _hook_time_limit(project, env)
 
     for label, args, payload in cases:
         with _WriteLock(db_path):
             proc, elapsed = _run_hook(
-                [*args, "--db-path", str(db_path)], _payload(label.split(":", 1)[1], payload, project), project, env
+                [*args, "--db-path", str(db_path)],
+                _payload(label.split(":", 1)[1], payload, project),
+                project,
+                env,
+                timeout=limit + 10.0,
             )
         assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
         data = json.loads(proc.stdout)
         assert isinstance(data, dict), (label, proc.stdout)
-        assert elapsed < 7.5, (label, elapsed)
+        assert elapsed < limit, (label, elapsed, limit)
         if proc.stderr.strip():
             _assert_one_short_error_line(proc, canary)
         if family == "generic" and ("skipped" in data):
@@ -210,15 +223,20 @@ def test_hooks_are_neutral_on_a_broken_database_file(family: str, tmp_path: Path
     broken = tmp_path / "broken.db"
     broken.write_bytes(b"this is not a sqlite database" * 200)
     cases = [case for case in _cases() if case[0].startswith(f"{family}:")]
+    limit = _hook_time_limit(project, env)
 
     for label, args, payload in cases:
         proc, elapsed = _run_hook(
-            [*args, "--db-path", str(broken)], _payload(label.split(":", 1)[1], payload, project), project, env
+            [*args, "--db-path", str(broken)],
+            _payload(label.split(":", 1)[1], payload, project),
+            project,
+            env,
+            timeout=limit + 10.0,
         )
         assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
         data = json.loads(proc.stdout)
         assert isinstance(data, dict), (label, proc.stdout)
-        assert elapsed < 7.5, (label, elapsed)
+        assert elapsed < limit, (label, elapsed, limit)
         _assert_one_short_error_line(proc, "unused-canary")
         if family == "claude":
             assert data == {}, (label, data)
@@ -234,6 +252,45 @@ def test_hooks_are_neutral_on_a_broken_database_file(family: str, tmp_path: Path
                 assert data["recorded"] is False
             if label == "generic:stop":
                 assert data["closed_sessions"] == []
+
+
+@pytest.mark.parametrize("family", ["claude", "generic"])
+def test_hooks_finish_briefly_on_a_missing_database(family: str, tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    project = _project(tmp_path)
+    db_path = tmp_path / "missing.db"
+    cases = [case for case in _cases() if case[0].startswith(f"{family}:")]
+    limit = _hook_time_limit(project, env)
+
+    for label, args, payload in cases:
+        proc, elapsed = _run_hook(
+            [*args, "--db-path", str(db_path)],
+            _payload(label.split(":", 1)[1], payload, project),
+            project,
+            env,
+            timeout=limit + 10.0,
+        )
+        assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
+        assert isinstance(json.loads(proc.stdout), dict), (label, proc.stdout)
+        assert elapsed < limit, (label, elapsed, limit)
+
+
+@pytest.mark.parametrize("family", ["claude", "generic"])
+def test_hooks_finish_briefly_while_another_process_holds_the_init_lock(family: str, tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    project = _project(tmp_path)
+    db_path = tmp_path / "fresh.db"
+    event = "post-tool" if family == "claude" else "session-start"
+    args = ["hook", event, "--claude"] if family == "claude" else ["hook", event]
+    payload = _payload(event, dict(CLAUDE_CASES if family == "claude" else GENERIC_CASES)[event], project)
+    limit = _hook_time_limit(project, env)
+
+    with _lock_holder(Path(f"{db_path}.init-lock")):
+        proc, elapsed = _run_hook([*args, "--db-path", str(db_path)], payload, project, env, timeout=limit + 10.0)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert isinstance(json.loads(proc.stdout), dict), proc.stdout
+    assert elapsed < limit, (elapsed, limit)
+    assert "Traceback" not in proc.stderr
 
 
 def test_unknown_hook_event_keeps_usage_exit_code(tmp_path: Path) -> None:
