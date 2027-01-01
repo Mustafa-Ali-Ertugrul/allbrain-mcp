@@ -113,7 +113,7 @@ class TestGitBrainNonRepo:
     def test_fingerprint_empty_when_no_repo(self, tmp_path):
         gb = GitBrain(tmp_path / "nope")
         fp = gb.build_fingerprint()
-        assert fp == {"is_repo": False, "head": None, "branch": None, "files": {}}
+        assert fp == {"is_repo": False, "head": None, "branch": None, "files": {}, "complete": True}
 
     def test_changed_paths_between_empty_when_no_repo(self, tmp_path):
         gb = GitBrain(tmp_path / "nope")

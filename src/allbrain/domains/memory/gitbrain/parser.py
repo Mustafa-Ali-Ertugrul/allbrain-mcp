@@ -24,14 +24,31 @@ GIT_COMMAND_TIMEOUT_SECONDS = 10
 _GIT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("allbrain_git_deadline", default=None)
 
 
+class GitCommandTimeoutError(GitCommandError):
+    """A git command exceeded its limit or the shared time budget was spent."""
+
+
 @contextlib.contextmanager
 def git_time_budget(seconds: float | None = None) -> Iterator[None]:
     total = GIT_COMMAND_TIMEOUT_SECONDS if seconds is None else seconds
-    token = _GIT_DEADLINE.set(time.monotonic() + total)
+    deadline = time.monotonic() + total
+    current = _GIT_DEADLINE.get()
+    if current is not None:
+        deadline = min(current, deadline)
+    token = _GIT_DEADLINE.set(deadline)
     try:
         yield
     finally:
         _GIT_DEADLINE.reset(token)
+
+
+def fingerprint_is_complete(fingerprint: Any) -> bool:
+    """Old fingerprints without the mark count as complete."""
+    return not isinstance(fingerprint, dict) or fingerprint.get("complete", True) is not False
+
+
+def _git_failed_with_status(exc: GitCommandError, status: int) -> bool:
+    return isinstance(exc.status, int) and exc.status == status
 
 
 def _windows_job(process: subprocess.Popen[bytes]) -> tuple[Any, Any] | None:
@@ -93,7 +110,7 @@ def _run_git_process(
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", None)
+            raise GitCommandTimeoutError(argv, f"timeout after {effective_timeout:g} seconds", None)
         effective_timeout = min(effective_timeout, remaining)
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -121,7 +138,7 @@ def _run_git_process(
             _end_process_tree(process, job)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 stdout, stderr = process.communicate(timeout=1)
-            raise GitCommandError(argv, f"timeout after {effective_timeout:g} seconds", stderr) from exc
+            raise GitCommandTimeoutError(argv, f"timeout after {effective_timeout:g} seconds", stderr) from exc
         except BaseException:
             _end_process_tree(process, job)
             raise
@@ -263,6 +280,10 @@ class GitBrain:
         only compact file lists plus ``dirty_count``. ``paths`` restricts status,
         file lists, and the diff to the given repo-relative pathspecs.
         """
+        with git_time_budget():
+            return self._build_git_context(include_diff=include_diff, paths=paths)
+
+    def _build_git_context(self, include_diff: bool, paths: list[str] | None) -> dict[str, Any]:
         if self.repo is None:
             empty = {**self._empty_context(), "head": None, "dirty_count": 0}
             if not include_diff:
@@ -304,16 +325,17 @@ class GitBrain:
 
     def get_diff(self, paths: list[str] | None = None) -> dict[str, Any]:
         """Return the sanitized staged and unstaged diff, capped at ``_MAX_DIFF_CHARS``."""
-        specs = self._pathspecs(paths)
-        if self.repo is None:
-            return {"is_repo": False, "diff": "", "diff_truncated": False, "files": []}
-        diff = self._sanitized_diff(specs)
-        return {
-            "is_repo": True,
-            "diff": diff,
-            "diff_truncated": diff.endswith(self._DIFF_TRUNCATED_MARKER),
-            "files": self._changed_files(specs),
-        }
+        with git_time_budget():
+            specs = self._pathspecs(paths)
+            if self.repo is None:
+                return {"is_repo": False, "diff": "", "diff_truncated": False, "files": []}
+            diff = self._sanitized_diff(specs)
+            return {
+                "is_repo": True,
+                "diff": diff,
+                "diff_truncated": diff.endswith(self._DIFF_TRUNCATED_MARKER),
+                "files": self._changed_files(specs),
+            }
 
     @staticmethod
     def _pathspecs(paths: list[str] | None) -> list[str]:
@@ -332,37 +354,38 @@ class GitBrain:
             return None
 
     def get_recent_changes(self, limit: int = 10) -> list[dict[str, str]]:
-        if self.repo is None:
-            return []
-        # Multi-arg eval is what powers `git log -c … --format`. Use a NUL
-        # (%x00) separator so summaries containing tabs/newlines survive.
-        # Fields: sha, summary, author name, committer date (strict ISO-8601,
-        # matching GitPython's committed_datetime.isoformat()).
-        # Going through _safe_git guarantees the config-override sandbox
-        # (core.fsmonitor, filter.*, protocol.*) is applied; iter_commits()
-        # would bypass it entirely.
-        try:
-            raw = self._safe_git("log", "--format=%H%x00%s%x00%an%x00%cI", "-n", str(limit))
-        except (ValueError, GitCommandError):
-            return []
-        sep = "\x00"
-        changes: list[dict[str, str]] = []
-        for line in raw.splitlines():
-            if not line:
-                continue
-            parts = line.split(sep)
-            if len(parts) < 4:
-                continue
-            sha, summary, author, committed_at = parts[0], parts[1], parts[2], parts[3]
-            changes.append(
-                {
-                    "sha": sha,
-                    "summary": sanitize_text(summary),
-                    "author": sanitize_text(author),
-                    "committed_at": committed_at,
-                }
-            )
-        return changes
+        with git_time_budget():
+            if self.repo is None:
+                return []
+            # Multi-arg eval is what powers `git log -c … --format`. Use a NUL
+            # (%x00) separator so summaries containing tabs/newlines survive.
+            # Fields: sha, summary, author name, committer date (strict ISO-8601,
+            # matching GitPython's committed_datetime.isoformat()).
+            # Going through _safe_git guarantees the config-override sandbox
+            # (core.fsmonitor, filter.*, protocol.*) is applied; iter_commits()
+            # would bypass it entirely.
+            try:
+                raw = self._safe_git("log", "--format=%H%x00%s%x00%an%x00%cI", "-n", str(limit))
+            except (ValueError, GitCommandError):
+                return []
+            sep = "\x00"
+            changes: list[dict[str, str]] = []
+            for line in raw.splitlines():
+                if not line:
+                    continue
+                parts = line.split(sep)
+                if len(parts) < 4:
+                    continue
+                sha, summary, author, committed_at = parts[0], parts[1], parts[2], parts[3]
+                changes.append(
+                    {
+                        "sha": sha,
+                        "summary": sanitize_text(summary),
+                        "author": sanitize_text(author),
+                        "committed_at": committed_at,
+                    }
+                )
+            return changes
 
     def get_work_summary(
         self,
@@ -377,6 +400,16 @@ class GitBrain:
         Commit objects are naturally de-duplicated even when reachable from more
         than one branch.
         """
+        with git_time_budget():
+            return self._get_work_summary(since=since, until=until, limit=limit)
+
+    def _get_work_summary(
+        self,
+        *,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+    ) -> dict[str, Any]:
         empty = {
             "since": since.isoformat() if since else None,
             "until": until.isoformat() if until else None,
@@ -499,75 +532,116 @@ class GitBrain:
 
     def build_fingerprint(self) -> dict[str, Any]:
         """Return a content-free Git fingerprint suitable for session attribution."""
+        with git_time_budget():
+            return self._build_fingerprint()
+
+    def _build_fingerprint(self) -> dict[str, Any]:
         if self.repo is None:
-            return {"is_repo": False, "head": None, "branch": None, "files": {}}
+            return {"is_repo": False, "head": None, "branch": None, "files": {}, "complete": True}
+        complete = True
+        head_known = False
+        head: str | None = None
         try:
-            head = self._safe_git("rev-parse", "--verify", "HEAD").strip() or None
-        except (GitCommandError, TypeError, ValueError):
-            head = None
-        fingerprints: dict[str, str] = {}
-        for relative in self._changed_files():
-            path = Path(self.project_path, relative)
-            marker = "missing"
-            if path.is_symlink():  # like Git, look at the link itself: it may point at a private file elsewhere
-                marker = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
-            elif path.is_file():
-                digest = hashlib.sha256()
-                try:
-                    with path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                    marker = digest.hexdigest()
-                except OSError:
-                    marker = "unreadable"
-            fingerprints[relative.replace("\\", "/")] = marker
-        return {
-            "is_repo": True,
-            "head": head,
-            "branch": self._sanitized_branch(),
-            "files": dict(sorted(fingerprints.items())),
-        }
+            head = self._safe_git("rev-parse", "--verify", "--quiet", "HEAD").strip() or None
+            head_known = True
+        except GitCommandError as exc:
+            if _git_failed_with_status(exc, 1):
+                head_known = True
+            else:
+                complete = False
+        except (TypeError, ValueError):
+            complete = False
+        branch, branch_complete = self._read_branch()
+        if not branch_complete:
+            complete = False
+        fingerprints: dict[str, str] | None = None
+        if head_known:
+            relative_paths, files_complete = self._collect_changed_files(None, include_head=head is not None)
+            if files_complete:
+                fingerprints = dict(
+                    sorted(
+                        (relative.replace("\\", "/"), self._fingerprint_marker(relative)) for relative in relative_paths
+                    )
+                )
+            else:
+                complete = False
+        fingerprint: dict[str, Any] = {"is_repo": True}
+        if head_known:
+            fingerprint["head"] = head
+        if branch_complete:
+            fingerprint["branch"] = branch
+        if fingerprints is not None:
+            fingerprint["files"] = fingerprints
+        fingerprint["complete"] = complete
+        return fingerprint
+
+    def _fingerprint_marker(self, relative: str) -> str:
+        path = Path(self.project_path, relative)
+        if path.is_symlink():  # like Git, look at the link itself: it may point at a private file elsewhere
+            return hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        if not path.is_file():
+            return "missing"
+        digest = hashlib.sha256()
+        try:
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return "unreadable"
 
     def changed_paths_between(
         self,
         baseline: dict[str, Any] | None,
         current: dict[str, Any] | None = None,
-    ) -> list[dict[str, str]]:
-        """Compare two fingerprints without storing file contents."""
-        before = baseline or {"files": {}, "head": None}
-        after = current or self.build_fingerprint()
-        before_files = dict(before.get("files") or {})
-        after_files = dict(after.get("files") or {})
-        paths = set(before_files) | set(after_files)
-        committed_paths: set[str] = set()
-        before_head = before.get("head")
-        after_head = after.get("head")
-        if self.repo is not None and before_head and after_head and before_head != after_head:
-            try:
-                committed = self._safe_git(
-                    "diff", "--no-ext-diff", "--no-textconv", "--name-only", before_head, after_head
-                ).splitlines()
-                committed_paths = {path.strip().replace("\\", "/") for path in committed if path.strip()}
-                paths.update(committed_paths)
-            except GitCommandError:
-                pass
-        tracked_paths: set[str] = set()
-        if self.repo is not None:
-            try:
-                tracked = self._safe_git("ls-files").splitlines()
-                tracked_paths = {path.strip().replace("\\", "/") for path in tracked if path.strip()}
-            except GitCommandError:
-                pass
-        changes: list[dict[str, str]] = []
-        for path in sorted(paths):
-            old = before_files.get(path)
-            new = after_files.get(path)
-            if old == new and path not in committed_paths:
-                continue
-            kind = _classify_path_change(path, before_files, after_files, committed_paths, tracked_paths)
-            if old != new or before_head != after_head:
-                changes.append({"path": path, "change_kind": kind})
-        return changes
+    ) -> list[dict[str, str]] | None:
+        """Compare two fingerprints without storing file contents; None means the comparison was incomplete."""
+        with git_time_budget():
+            before = baseline or {"files": {}, "head": None}
+            after = current or self.build_fingerprint()
+            if not fingerprint_is_complete(before) or not fingerprint_is_complete(after):
+                return None
+            before_files = dict(before.get("files") or {})
+            after_files = dict(after.get("files") or {})
+            paths = set(before_files) | set(after_files)
+            committed_paths: set[str] = set()
+            before_head = before.get("head")
+            after_head = after.get("head")
+            if self.repo is not None and before_head and after_head and before_head != after_head:
+                try:
+                    committed = self._safe_git(
+                        "diff", "--no-ext-diff", "--no-textconv", "--name-only", before_head, after_head
+                    ).splitlines()
+                    committed_paths = {path.strip().replace("\\", "/") for path in committed if path.strip()}
+                    paths.update(committed_paths)
+                except GitCommandTimeoutError:
+                    return None
+                except GitCommandError:
+                    pass
+            tracked_paths = self._tracked_paths()
+            if tracked_paths is None:
+                return None
+            changes: list[dict[str, str]] = []
+            for path in sorted(paths):
+                old = before_files.get(path)
+                new = after_files.get(path)
+                if old == new and path not in committed_paths:
+                    continue
+                kind = _classify_path_change(path, before_files, after_files, committed_paths, tracked_paths)
+                if old != new or before_head != after_head:
+                    changes.append({"path": path, "change_kind": kind})
+            return changes
+
+    def _tracked_paths(self) -> set[str] | None:
+        if self.repo is None:
+            return set()
+        try:
+            tracked = self._safe_git("ls-files").splitlines()
+        except GitCommandTimeoutError:
+            return None
+        except GitCommandError:
+            return set()
+        return {path.strip().replace("\\", "/") for path in tracked if path.strip()}
 
     # ---- env sandbox ------------------------------------------------------
 
@@ -691,14 +765,20 @@ class GitBrain:
             "normalized": {"intent": "unknown", "risk": "low", "files": []},
         }
 
-    def _sanitized_branch(self) -> str | None:
+    def _read_branch(self) -> tuple[str | None, bool]:
         if self.repo is None:
-            return None
+            return None, True
         try:
             branch = self._safe_git("symbolic-ref", "--quiet", "--short", "HEAD").strip()
-            return sanitize_text(branch) if branch else None
-        except (GitCommandError, TypeError, ValueError):
-            return None
+            return (sanitize_text(branch) if branch else None), True
+        except GitCommandError as exc:
+            return None, _git_failed_with_status(exc, 1)
+        except (TypeError, ValueError):
+            return None, False
+
+    def _sanitized_branch(self) -> str | None:
+        branch, _complete = self._read_branch()
+        return branch
 
     def _sanitized_status(self, specs: list[str] | None = None) -> str:
         if self.repo is None:
@@ -734,33 +814,47 @@ class GitBrain:
             return ""
 
     def _changed_files(self, specs: list[str] | None = None) -> list[str]:
+        files, _complete = self._collect_changed_files(specs)
+        return files
+
+    def _collect_changed_files(
+        self,
+        specs: list[str] | None = None,
+        *,
+        include_head: bool = True,
+    ) -> tuple[list[str], bool]:
         if self.repo is None:
-            return []
+            return [], True
         files: set[str] = set()
         tail = ("--", *specs) if specs else ()
-        # Run each query in its own try/except so an unborn HEAD (`git diff HEAD`
-        # in a fresh 0-commit repo) does not prevent `git ls-files --others`
-        # from returning untracked files.
-        commands: tuple[tuple[str, ...], ...] = (
+        commands: list[tuple[str, ...]] = [
             ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", *tail),
-            ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", "HEAD", *tail),
-            ("ls-files", "--others", "--exclude-standard", *tail),
-        )
+        ]
+        # An unborn HEAD has no commit to diff against; skip that query instead of
+        # treating its expected failure as a broken read.
+        if include_head:
+            commands.append(
+                ("diff", "--no-ext-diff", "--no-textconv", self._IGNORE_SUBMODULE_CHANGES, "--name-only", "HEAD", *tail)
+            )
+        commands.append(("ls-files", "--others", "--exclude-standard", *tail))
 
-        def read(cmd: tuple[str, ...]) -> list[str]:
+        def read(cmd: tuple[str, ...]) -> tuple[list[str], bool]:
             try:
-                return self._safe_git(*cmd).splitlines()
+                return self._safe_git(*cmd).splitlines(), True
             except GitCommandError:
-                return []
+                return [], False
 
         with contextlib.suppress(GitCommandError):
             self._load_command_overrides()  # once, before the threads need it
+        complete = True
         with ThreadPoolExecutor(max_workers=len(commands)) as pool:
             futures = [pool.submit(contextvars.copy_context().run, read, cmd) for cmd in commands]
             for future in futures:
-                files.update(line.strip().replace("\\", "/") for line in future.result())
+                lines, ok = future.result()
+                complete = complete and ok
+                files.update(line.strip().replace("\\", "/") for line in lines)
         files.discard("")
-        return sorted(files)
+        return sorted(files), complete
 
     # ---- context normalisation (no git calls) -----------------------------
 

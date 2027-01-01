@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from allbrain.domains.memory.gitbrain.parser import GitBrain, git_time_budget
+from allbrain.domains.memory.gitbrain.parser import GitBrain, fingerprint_is_complete, git_time_budget
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
@@ -29,7 +29,9 @@ def _active_git_state(context: BrainContext) -> tuple[Session | None, Any, bool]
 
 
 def _write_session_started(context: BrainContext, session: Session, state: Any) -> bool:
-    git_baseline = GitBrain(context.project_path).build_fingerprint()
+    with git_time_budget():
+        git_baseline = GitBrain(context.project_path).build_fingerprint()
+    complete = fingerprint_is_complete(git_baseline)
     real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
     effective_branch = str(real_branch) if real_branch else None
     with context._session_lock:
@@ -54,7 +56,8 @@ def _write_session_started(context: BrainContext, session: Session, state: Any) 
     with context._session_lock:
         if context._git_state is not state or context._active_session is not session:
             return False
-        state.baseline = git_baseline
+        if complete:
+            state.baseline = git_baseline
         state.started = True
         return True
 
@@ -385,9 +388,13 @@ def record_git_changes(
         # Expensive I/O outside the lock: subprocess calls (~50-200ms).
         git = GitBrain(context.project_path)
         final_fingerprint = git.build_fingerprint()
+        if not fingerprint_is_complete(final_fingerprint):
+            return _git_record_failed(context, final_fingerprint)
         if baseline is None:
             return final_fingerprint if _store_git_baseline(context, state, final_fingerprint) else {}
         changes = git.changed_paths_between(baseline, final_fingerprint)
+        if changes is None:
+            return _git_record_failed(context, final_fingerprint)
         real_branch = final_fingerprint.get("branch") if isinstance(final_fingerprint, dict) else None
         branch = str(real_branch) if real_branch else None
         fingerprints = dict(final_fingerprint.get("files") or {})
@@ -397,6 +404,13 @@ def record_git_changes(
         if not _store_git_baseline(context, state, final_fingerprint):
             return {}
         return final_fingerprint
+
+
+def _git_record_failed(context: BrainContext, fingerprint: dict[str, Any]) -> dict[str, Any]:
+    count, should_log = context.note_failure("record_git_changes")
+    if should_log:
+        logger.warning("git changes not recorded: git did not answer completely, failures=%d", count)
+    return fingerprint
 
 
 def _project_path_for_session(context: BrainContext, session: Session) -> str:

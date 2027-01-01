@@ -11,7 +11,7 @@ from typing import Any
 
 from git.exc import GitCommandError
 
-from allbrain.domains.memory.gitbrain.parser import GitBrain
+from allbrain.domains.memory.gitbrain.parser import GitBrain, git_time_budget
 from allbrain.models.schemas import (
     GitContextInput,
     RecentChangesInput,
@@ -292,7 +292,7 @@ def _work_summary_log(
 def get_work_summary_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = WorkSummaryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    with GitBrain(context.project_path) as brain:
+    with git_time_budget(), GitBrain(context.project_path) as brain:
         stash_shas = _stash_commit_shas(brain)
         summary = None
         stash_exclusion_applied = True
