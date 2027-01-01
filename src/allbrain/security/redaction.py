@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote_plus
 
@@ -255,7 +256,9 @@ _ASSIGNMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _PLACEHOLDER_VALUE_RE = re.compile(
-    r"(?i)(?:your|example|dummy|change|replace|insert|todo|xxx+|test|sample|placeholder|redacted|set)(?:[ _-]?[a-z]+)*"
+    # One way to match each letter only: two would make a long value take exponential time.
+    r"(?i)(?:your|example|dummy|change|replace|insert|todo|xxx|test|sample|placeholder|redacted|set)"
+    r"[a-z]*(?:[ _-][a-z]+)*"
     r"|[$<%{*\[].*|\.{3}.*"
 )
 _WORD_VALUE_RE = re.compile(
@@ -385,6 +388,22 @@ def _mask_secrets_patterns(text: str, found_types: dict[str, int]) -> str:
     return text
 
 
+def unique_keys(taken: dict[Any, Any]) -> Callable[[Any], Any]:
+    """Return a function that numbers a key already in *taken*, so a masked key overwrites no other entry."""
+    numbers: dict[Any, int] = {}
+
+    def free(key: Any) -> Any:
+        if key not in taken:
+            return key
+        number = max(numbers.get(key, 0), len(taken))
+        while f"{key}#{number}" in taken:
+            number += 1
+        numbers[key] = number + 1  # go on from here: many equal keys must not search the same numbers again
+        return f"{key}#{number}"
+
+    return free
+
+
 def _sanitize_payload_impl(
     obj: Any, found_types: dict[str, int], *, depth: int = 0, max_depth: int | None = None
 ) -> Any:
@@ -404,11 +423,9 @@ def _sanitize_payload_impl(
         return MASK
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
+        free_key = unique_keys(out)
         for k, v in obj.items():
-            key = _mask_url_or_text(k, found_types) if isinstance(k, str) else k
-            masked, number = key, len(out)
-            while key in out:  # a masked key must not overwrite another entry
-                key, number = f"{masked}#{number}", number + 1
+            key = free_key(_mask_url_or_text(k, found_types) if isinstance(k, str) else k)
             if isinstance(k, str) and _is_sensitive_key(k, value=v):
                 found_types["field_name"] = found_types.get("field_name", 0) + 1
                 out[key] = MASK

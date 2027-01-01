@@ -11,13 +11,14 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from allbrain.security._prompt_rules import (
     DIRECTIVE_INJECTION_PATTERNS,
     PROMPT_INJECTION_PATTERNS,
 )
+from allbrain.security.redaction import unique_keys
 
 _MASK = "[REDACTED]"
 _DEPTH_LIMIT_MASK = "[REDACTED_DEPTH_LIMIT]"
@@ -98,19 +99,21 @@ def sanitize_user_text(text: str) -> str:
     if not isinstance(text, str):
         return text
     cleaned = _mask_injection(text)
-    segments = _split_backtick_spans(cleaned)
-    hidden = False
-    for is_code, segment in segments:
-        visible = segment if is_code else visible_text(segment)
-        if visible != segment and any(
-            pattern.search(visible) and not pattern.search(segment) for pattern in PROMPT_INJECTION_PATTERNS
-        ):
-            hidden = True
-            break
-    if not hidden:
+    if visible_text(cleaned) == cleaned:
         return cleaned
-    # A directive was hidden with invisible or look-alike letters outside code spans.
-    return "".join(part if is_code else _mask_injection(visible_text(part)) for is_code, part in segments)
+    # Something may be hidden with invisible or look-alike letters. Change only the parts that hide it.
+    cleaned = "".join(
+        _mask_hidden(part, DIRECTIVE_INJECTION_PATTERNS if is_code else PROMPT_INJECTION_PATTERNS)
+        for is_code, part in _split_backtick_spans(cleaned)
+    )
+    return _mask_hidden(cleaned, DIRECTIVE_INJECTION_PATTERNS)  # one that runs across several parts
+
+
+def _mask_hidden(text: str, patterns: Iterable[re.Pattern[str]]) -> str:
+    visible = visible_text(text)
+    if visible != text and any(pattern.search(visible) and not pattern.search(text) for pattern in patterns):
+        return _mask_injection(visible)
+    return text
 
 
 def _split_backtick_spans(text: str) -> list[tuple[bool, str]]:
@@ -137,12 +140,9 @@ def _mask_injection(text: str) -> str:
 
 def _sanitize_dict_keys(value: dict[Any, Any]) -> dict[Any, Any]:
     sanitized: dict[Any, Any] = {}
+    free_key = unique_keys(sanitized)
     for key, item in value.items():
-        clean_key = sanitize_user_text(key) if isinstance(key, str) else key
-        masked, number = clean_key, len(sanitized)
-        while clean_key in sanitized:
-            clean_key, number = f"{masked}#{number}", number + 1
-        sanitized[clean_key] = item
+        sanitized[free_key(sanitize_user_text(key) if isinstance(key, str) else key)] = item
     return sanitized
 
 

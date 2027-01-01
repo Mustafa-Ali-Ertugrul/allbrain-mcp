@@ -592,8 +592,11 @@ class GitBrain:
             except GitCommandError:  # no commit yet
                 raw = self._safe_git(*options, *tail)
             # Mask first: a cut through a secret would hide it from the patterns. Text far behind the cut is not shown.
-            sanitized = sanitize_text(raw[: 4 * self._MAX_DIFF_CHARS])
-            if len(sanitized) > self._MAX_DIFF_CHARS:
+            read = 4 * self._MAX_DIFF_CHARS
+            sanitized = sanitize_text(raw[:read])
+            if len(raw) > read:
+                sanitized = sanitized[: -self._MAX_DIFF_CHARS]  # its end may hold a secret that was cut in two
+            if len(raw) > read or len(sanitized) > self._MAX_DIFF_CHARS:
                 return f"{sanitized[: self._MAX_DIFF_CHARS]}{self._DIFF_TRUNCATED_MARKER}"
             return sanitized
         except GitCommandError:
