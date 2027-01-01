@@ -816,7 +816,7 @@ def backup(
 def _doctor_clients(*, project: Path, json_output: bool, db_path: Path | None = None) -> None:
     from allbrain.ops import build_clients_report, format_clients_report
 
-    report = build_clients_report(project, db_path=db_path)
+    report = sanitize_payload(build_clients_report(project, db_path=db_path))
     if json_output:
         console.print_json(data=report)
         return
@@ -1095,7 +1095,7 @@ def restart(
     project_path = find_project_root(project).resolve()
     shared_db = resolve_shared_database(project_path, db_path) if reinstall or verify_after else None
     if shared_db is not None:
-        console.print(f"Shared DB: {shared_db}")
+        console.print(f"Shared DB: {sanitize_text(str(shared_db))}")
 
     procs = list_allbrain_processes()
     console.print(f"Found {len(procs)} AllBrain MCP process(es)")
@@ -1114,7 +1114,7 @@ def restart(
         from allbrain.install import CLIENTS, install_client, package_repo_root
 
         repo = package_repo_root()
-        console.print(f"Refreshing client configs under {escape(str(project_path))}")
+        console.print(f"Refreshing client configs under {escape(sanitize_text(str(project_path)))}")
         for name in CLIENTS:
             console.print(f"[{name}]")
             install_client(
@@ -1382,13 +1382,13 @@ def import_cmd(
     from allbrain.storage.jsonl_controls import load_validated_jsonl_records
 
     if not input_path.exists():
-        console.print(f"[red]Input file not found: {escape(str(input_path))}[/red]")
+        console.print(f"[red]Input file not found: {escape(sanitize_text(str(input_path)))}[/red]")
         raise typer.Exit(code=1)
 
     try:
         records = load_validated_jsonl_records(input_path)
     except UserInputError as exc:
-        console.print(f"[red]Cannot import {escape(str(input_path))}: {escape(str(exc))}[/red]")
+        console.print(f"[red]Cannot import {escape(sanitize_text(f'{input_path}: {exc}'))}[/red]")
         raise typer.Exit(code=1) from exc
 
     if dry_run:
@@ -1406,7 +1406,7 @@ def import_cmd(
         console.print_json(
             data={
                 "mode": "dry-run",
-                "input": str(input_path),
+                "input": sanitize_text(str(input_path)),
                 "target_project_path": sanitize_text(canonicalize_project_path(find_project_root(project))),
                 "would_import_sessions": counts["sessions"],
                 "would_import_events": counts["events"],

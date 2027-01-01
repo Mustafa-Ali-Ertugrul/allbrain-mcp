@@ -297,3 +297,30 @@ def test_cli_status_refusal_masks_project_path(tmp_path: Path) -> None:
     assert result.exit_code == 1, result.output
     text = result.output + (result.stderr or "")
     assert MARKER not in text, text
+
+
+def test_cli_import_doctor_and_restart_mask_paths_inside_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, db_file, marker = _secret_project_db(tmp_path)
+    export_file = project / "export.jsonl"
+    args = ["--project", str(project), "--db-path", str(db_file)]
+    assert runner.invoke(cli_main.app, ["export", "--output", str(export_file), *args]).exit_code == 0
+    broken = project / "broken.jsonl"
+    broken.write_text("not json\n", encoding="utf-8")
+    monkeypatch.setattr("allbrain.ops.list_allbrain_processes", lambda: [])
+    monkeypatch.setattr("allbrain.ops.clients.list_allbrain_processes", lambda: [])
+    secret_db = ["--project", str(project), "--db-path", str(project / "allbrain.db")]
+    for command, exit_code in (
+        (["import", str(export_file), "--dry-run", *args], 0),
+        (["import", str(project / "missing.jsonl"), *args], 1),
+        (["import", str(broken), *args], 1),
+        (["doctor", "--clients", *args], 0),
+        (["doctor", "--clients", "--json", *args], 0),
+        (["restart", "--all", "--dry-run", *secret_db], 0),
+    ):
+        result = runner.invoke(cli_main.app, command)
+        text = result.output + (result.stderr or "")
+        assert result.exit_code == exit_code, (command, text)
+        assert marker not in text, (command, text)
+        assert "proj_db_password" in text, (command, text)
