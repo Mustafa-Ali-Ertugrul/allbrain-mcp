@@ -3,10 +3,18 @@ from __future__ import annotations
 from collections import defaultdict
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
-from allbrain.domains.memory.memory.memory_helpers import _agent, build_session_items
+from allbrain.domains.memory.memory.memory_helpers import _agent, _display_text, build_session_items
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
+
+_RUNTIME_CORE_TYPES = frozenset(
+    {
+        EventType.FINAL_DECISION_RECORDED.value,
+        EventType.RUNTIME_FEEDBACK_RECORDED.value,
+        EventType.PREDICTION_ERROR_DETECTED.value,
+    }
+)
 
 
 def _session_items(events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
@@ -25,7 +33,7 @@ def _goal_items(events: list[EventRead], semantic: SemanticMemory) -> list[Memor
             semantic.make_item(
                 id=f"goal:{event.id}",
                 content=f"goal: {goal}; agent={event.agent_id or 'unknown'}",
-                tags={"kind": "goal", "status": str(event.payload.get("status") or "active")},
+                tags={"kind": "goal", "status": _display_text(event.payload.get("status") or "active")},
                 timestamp=event.created_at,
                 importance_score=0.7,
                 source_event_ids=[event.id],
@@ -44,9 +52,9 @@ def _file_modification_items(events: list[EventRead], semantic: SemanticMemory) 
             grouped[path].append(event)
     items: list[MemoryItem] = []
     for path, file_events in sorted(grouped.items()):
-        change_kinds = sorted({str(event.payload.get("change_kind") or "unknown") for event in file_events})
+        change_kinds = sorted({_display_text(event.payload.get("change_kind") or "unknown") for event in file_events})
         agents = sorted({agent for event in file_events if (agent := _agent(event))})
-        confidences = sorted({str(event.payload.get("confidence") or "unknown") for event in file_events})
+        confidences = sorted({_display_text(event.payload.get("confidence") or "unknown") for event in file_events})
         content = (
             f"file {path}: changes={','.join(change_kinds)}; "
             f"agents={','.join(agents) or 'unknown'}; "
@@ -86,9 +94,11 @@ def _collaboration_items(events: list[EventRead], semantic: SemanticMemory) -> l
             else "active"
         )
         agents = sorted({agent for event in collab_events if (agent := _agent(event))})
-        objective = next(
-            (event.payload.get("objective") for event in collab_events if event.payload.get("objective")),
-            collaboration_id,
+        objective = _display_text(
+            next(
+                (event.payload.get("objective") for event in collab_events if event.payload.get("objective")),
+                collaboration_id,
+            )
         )
         agents_str = ",".join(agents) or "unknown"
         content = f"collaboration {collaboration_id}: {objective}; status={status}; agents={agents_str}"
@@ -110,11 +120,11 @@ def _organizational_items(events: list[EventRead], semantic: SemanticMemory) -> 
     for event in canonical_event_sort(events):
         if event.type == EventType.ORGANIZATIONAL_PATTERN_DISCOVERED.value:
             pattern_id = event.payload.get("pattern_id")
-            kind = str(event.payload.get("kind") or "organizational_pattern")
             if isinstance(pattern_id, str):
-                summary = event.payload.get("summary") or pattern_id
+                kind = _display_text(event.payload.get("kind") or "organizational_pattern")
+                summary = _display_text(event.payload.get("summary") or pattern_id)
                 confidence = event.payload.get("confidence", 0.0)
-                content = f"organizational pattern {kind}: {summary}; confidence={confidence}"
+                content = f"organizational pattern {kind}: {summary}; confidence={_display_text(confidence)}"
                 items.append(
                     semantic.make_item(
                         id=f"organizational_pattern:{pattern_id}",
@@ -127,14 +137,14 @@ def _organizational_items(events: list[EventRead], semantic: SemanticMemory) -> 
                 )
         elif event.type == EventType.RECOMMENDATION_GENERATED.value:
             recommendation_id = event.payload.get("recommendation_id")
-            kind = str(event.payload.get("kind") or "recommendation")
             if isinstance(recommendation_id, str):
+                kind = _display_text(event.payload.get("kind") or "recommendation")
                 items.append(
                     semantic.make_item(
                         id=f"recommendation:{recommendation_id}",
                         content=(
-                            f"recommendation {kind}: {event.payload.get('subject')}; "
-                            f"confidence={event.payload.get('confidence', 0.0)}"
+                            f"recommendation {kind}: {_display_text(event.payload.get('subject'))}; "
+                            f"confidence={_display_text(event.payload.get('confidence', 0.0))}"
                         ),
                         tags={
                             "kind": "recommendation",
@@ -160,8 +170,8 @@ def _governance_items(events: list[EventRead], semantic: SemanticMemory) -> list
                 alignment = event.payload.get("alignment_score")
                 trajectory = event.payload.get("trajectory_score")
                 content = (
-                    f"governance decision {decision}: review={review_id}; "
-                    f"alignment={alignment}; trajectory={trajectory}"
+                    f"governance decision {_display_text(decision)}: review={_display_text(review_id)}; "
+                    f"alignment={_display_text(alignment)}; trajectory={_display_text(trajectory)}"
                 )
                 items.append(
                     semantic.make_item(
@@ -170,8 +180,8 @@ def _governance_items(events: list[EventRead], semantic: SemanticMemory) -> list
                         tags={
                             "kind": "governance_decision",
                             "decision_id": decision_id,
-                            "review_id": str(review_id or ""),
-                            "decision": str(decision or "unknown"),
+                            "review_id": _display_text(review_id or ""),
+                            "decision": _display_text(decision or "unknown"),
                         },
                         timestamp=event.created_at,
                         importance_score=float(event.payload.get("confidence", 0.7) or 0.7),
@@ -185,14 +195,14 @@ def _governance_items(events: list[EventRead], semantic: SemanticMemory) -> list
                     semantic.make_item(
                         id=f"alignment_report:{report_id}",
                         content=(
-                            f"alignment report score={event.payload.get('alignment_score')}; "
-                            f"drift={event.payload.get('long_term_drift_score')}; "
-                            f"safety={event.payload.get('safety_alignment_score')}"
+                            f"alignment report score={_display_text(event.payload.get('alignment_score'))}; "
+                            f"drift={_display_text(event.payload.get('long_term_drift_score'))}; "
+                            f"safety={_display_text(event.payload.get('safety_alignment_score'))}"
                         ),
                         tags={
                             "kind": "alignment_report",
                             "report_id": report_id,
-                            "review_id": str(event.payload.get("review_id") or ""),
+                            "review_id": _display_text(event.payload.get("review_id") or ""),
                         },
                         timestamp=event.created_at,
                         importance_score=1.0 - float(event.payload.get("alignment_score", 0.7) or 0.7),
@@ -205,6 +215,8 @@ def _governance_items(events: list[EventRead], semantic: SemanticMemory) -> list
 def _runtime_core_items(events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
     items: list[MemoryItem] = []
     for event in canonical_event_sort(events):
+        if event.type not in _RUNTIME_CORE_TYPES:
+            continue
         run_id = event.payload.get("run_id")
         if not isinstance(run_id, str):
             continue
@@ -213,13 +225,14 @@ def _runtime_core_items(events: list[EventRead], semantic: SemanticMemory) -> li
                 semantic.make_item(
                     id=f"runtime_final_decision:{run_id}",
                     content=(
-                        f"runtime final decision action={event.payload.get('action')}; "
-                        f"reason={event.payload.get('reason')}; confidence={event.payload.get('confidence')}"
+                        f"runtime final decision action={_display_text(event.payload.get('action'))}; "
+                        f"reason={_display_text(event.payload.get('reason'))}; "
+                        f"confidence={_display_text(event.payload.get('confidence'))}"
                     ),
                     tags={
                         "kind": "runtime_final_decision",
                         "run_id": run_id,
-                        "action": str(event.payload.get("action") or "unknown"),
+                        "action": _display_text(event.payload.get("action") or "unknown"),
                     },
                     timestamp=event.created_at,
                     importance_score=float(event.payload.get("confidence", 0.7) or 0.7),
@@ -231,13 +244,13 @@ def _runtime_core_items(events: list[EventRead], semantic: SemanticMemory) -> li
                 semantic.make_item(
                     id=f"runtime_feedback:{run_id}",
                     content=(
-                        f"runtime feedback status={event.payload.get('status')}; "
-                        f"mode={event.payload.get('execute_mode')}"
+                        f"runtime feedback status={_display_text(event.payload.get('status'))}; "
+                        f"mode={_display_text(event.payload.get('execute_mode'))}"
                     ),
                     tags={
                         "kind": "runtime_feedback",
                         "run_id": run_id,
-                        "status": str(event.payload.get("status") or "unknown"),
+                        "status": _display_text(event.payload.get("status") or "unknown"),
                     },
                     timestamp=event.created_at,
                     importance_score=0.7,
@@ -248,7 +261,7 @@ def _runtime_core_items(events: list[EventRead], semantic: SemanticMemory) -> li
             items.append(
                 semantic.make_item(
                     id=f"prediction_error:{event.id}",
-                    content=f"prediction error delta={event.payload.get('error_delta')}; run={run_id}",
+                    content=(f"prediction error delta={_display_text(event.payload.get('error_delta'))}; run={run_id}"),
                     tags={"kind": "prediction_error", "run_id": run_id},
                     timestamp=event.created_at,
                     importance_score=0.9,

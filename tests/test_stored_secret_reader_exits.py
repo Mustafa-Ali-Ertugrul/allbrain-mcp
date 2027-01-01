@@ -24,10 +24,11 @@ from allbrain.models.entities import (
     MemoryRecord,
     PathLockRecord,
 )
+from allbrain.server.context import BrainContext
 from allbrain.server.prompts import register_prompts
-from allbrain.server.resources import _event_by_id, _git_fingerprint, _session_summary, _tasks_graph
+from allbrain.server.resources import _event_by_id, _git_fingerprint, _project_resume, _session_summary, _tasks_graph
 from allbrain.server.tools.git import _commit_detail
-from allbrain.storage import BrainRepository, create_engine_for_path
+from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 from allbrain.storage._json import dumps as json_dumps
 from allbrain.storage.database import open_session, open_write_session
 from tests._helpers import make_context
@@ -388,6 +389,42 @@ def test_wait_for_events_direct_reader_masks_legacy_secret(tmp_path: Path) -> No
         assert SECRET not in json.dumps(result)
     finally:
         context.repository.close()
+
+
+def test_project_resume_resource_masks_legacy_secret_in_project_path(tmp_path: Path) -> None:
+    db_file = tmp_path / "allbrain.db"
+    project = tmp_path / f"proj_dbPassword={SECRET}"
+    project.mkdir()
+    engine = create_engine_for_path(db_file)
+    init_db(engine)
+    repo = BrainRepository(engine)
+    try:
+        sess = repo.create_session(project, "agent-a")
+        context = BrainContext(repository=repo, project_path=str(project), active_session=sess, agent_name="agent-a")
+        result = _project_resume(context)
+        assert result["ok"] is True
+        assert SECRET not in json.dumps(result, default=str)
+        assert "proj_dbPassword" in result["project_path"]
+    finally:
+        repo.close()
+
+
+def test_plain_hook_neutral_answer_masks_legacy_secret_in_project_path(tmp_path: Path) -> None:
+    secret_project = tmp_path / f"proj_dbPassword={SECRET}"
+    secret_project.mkdir()
+    bad_db = tmp_path / "bad.db"
+    bad_db.write_bytes(b"not a sqlite database")
+    result = runner.invoke(
+        cli_main.app,
+        ["hook", "session-start", "--project", str(secret_project), "--db-path", str(bad_db)],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["skipped"] is True
+    assert payload["event"] == "session-start"
+    assert SECRET not in result.stdout
+    assert SECRET not in result.stderr
 
 
 def test_message_and_approval_readers_mask_legacy_secret(tmp_path: Path) -> None:

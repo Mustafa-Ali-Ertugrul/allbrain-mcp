@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from allbrain.orchestrator.task_state import split_goal, task_last_activity, task_priority
+from allbrain.security.redaction import mask_before_cut
 
 _SLIM_LIST_CAP = 20
 _SLIM_FILES_CAP = 30
@@ -75,7 +76,9 @@ def _without_next(label: Any) -> Any:
 
 def shorten(text: Any, limit: int) -> Any:
     """Cut a text to ``limit`` characters, ending in ``…``; other values stay as they are."""
-    return f"{text[: limit - 1]}…" if isinstance(text, str) and len(text) > limit else text
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    return f"{mask_before_cut(text, limit - 1)}…"
 
 
 def _task_by_id(tasks: dict[str, Any], task_id: Any) -> Any:

@@ -51,25 +51,25 @@ def _get_max_sanitize_depth() -> int:
 # reads the env var lazily so operator changes take effect without reload.
 _MAX_SANITIZE_DEPTH = _get_max_sanitize_depth()
 
-_BUILTIN_SECRET_RULES: list[tuple[re.Pattern, str, str | None]] = [
-    (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "anthropic", r"sk-ant-"),
-    (re.compile(r"sk-(?!ant-)[a-zA-Z0-9]{40,}", re.IGNORECASE), "openai", r"sk-"),
-    (re.compile(r"sk-(?:proj|svcacct|admin|or)-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "openai_project", r"sk-"),
-    (re.compile(r"ghp_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_pat", r"ghp_"),
-    (re.compile(r"gho_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_oauth", r"gho_"),
-    (re.compile(r"ghu_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_user", r"ghu_"),
-    (re.compile(r"ghr_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_refresh", r"ghr_"),
-    (re.compile(r"ghs_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_server_to_server", r"ghs_"),
+_BUILTIN_SECRET_RULES: list[tuple[re.Pattern, str, tuple[str, ...] | None]] = [
+    (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "anthropic", ("sk-ant-",)),
+    (re.compile(r"sk-(?!ant-)[a-zA-Z0-9]{40,}", re.IGNORECASE), "openai", ("sk-",)),
+    (re.compile(r"sk-(?:proj|svcacct|admin|or)-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "openai_project", ("sk-",)),
+    (re.compile(r"ghp_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_pat", ("ghp_",)),
+    (re.compile(r"gho_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_oauth", ("gho_",)),
+    (re.compile(r"ghu_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_user", ("ghu_",)),
+    (re.compile(r"ghr_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_refresh", ("ghr_",)),
+    (re.compile(r"ghs_[a-zA-Z0-9]{36}", re.IGNORECASE), "github_server_to_server", ("ghs_",)),
     (
         re.compile(r"github_pat_[a-zA-Z0-9_-]{20,}", re.IGNORECASE),
         "github_pat_fine_grained",
-        r"github_pat_",
+        ("github_pat_",),
     ),
-    (re.compile(r"glpat-[a-zA-Z0-9]{20,}", re.IGNORECASE), "gitlab_pat", r"glpat-"),
-    (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key", r"akia|asia"),
-    (re.compile(r"xox[baprs]-[a-zA-Z0-9-]+", re.IGNORECASE), "slack_token", r"xox"),
+    (re.compile(r"glpat-[a-zA-Z0-9]{20,}", re.IGNORECASE), "gitlab_pat", ("glpat-",)),
+    (re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}", re.IGNORECASE), "aws_access_key", ("akia", "asia")),
+    (re.compile(r"xox[baprs]-[a-zA-Z0-9-]+", re.IGNORECASE), "slack_token", ("xox",)),
     # Extended patterns
-    (re.compile(r"\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "jwt", r"eyj"),
+    (re.compile(r"\beyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b"), "jwt", ("eyj",)),
     (
         re.compile(
             r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
@@ -78,12 +78,16 @@ _BUILTIN_SECRET_RULES: list[tuple[re.Pattern, str, str | None]] = [
             re.IGNORECASE,
         ),
         "ssh_private_key",
-        r"-----begin",
+        ("-----begin",),
     ),
-    (re.compile(r"(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{20,}"), "stripe", r"sk_(?:live|test)_|rk_(?:live|test)_"),
-    (re.compile(r"\bwhsec_[a-zA-Z0-9+/=]{20,}"), "stripe_webhook", r"whsec_"),
-    (re.compile(r"\bAC[a-fA-F0-9]{32}\b", re.IGNORECASE), "twilio", r"ac[0-9a-f]{32}"),
-    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "google_api_key", r"aiza"),
+    (
+        re.compile(r"(?:sk|rk)_(?:live|test)_[a-zA-Z0-9]{20,}"),
+        "stripe",
+        ("sk_live_", "sk_test_", "rk_live_", "rk_test_"),
+    ),
+    (re.compile(r"\bwhsec_[a-zA-Z0-9+/=]{20,}"), "stripe_webhook", ("whsec_",)),
+    (re.compile(r"\bAC[a-fA-F0-9]{32}\b", re.IGNORECASE), "twilio", ("ac",)),
+    (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "google_api_key", ("aiza",)),
     (
         # In prose ("bearer authentication") the next word is no token: without the header name it needs a digit
         # or a length no word has.
@@ -93,26 +97,35 @@ _BUILTIN_SECRET_RULES: list[tuple[re.Pattern, str, str | None]] = [
             re.IGNORECASE,
         ),
         "bearer_token",
-        r"bearer",
+        ("bearer",),
     ),
     (
-        re.compile(r"\bauthorization\s*:\s*(?:basic|token|api-?key)\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE),
+        re.compile(
+            r"(?i:\bauthorization)\s*:\s*(?:"
+            r"(?i:basic)\s+(?=[A-Za-z0-9._\-+/=]{6,})(?=[A-Za-z0-9._\-+/=]*[A-Z0-9._\-+/=])"
+            r"|(?i:token|api-?key)\s+"
+            r")[A-Za-z0-9._\-+/=]{6,}"
+        ),
         "authorization_header",
-        r"authorization",
+        ("authorization",),
     ),
 ]
 _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (pattern, secret_type) for pattern, secret_type, _ in _BUILTIN_SECRET_RULES
 ]
-_BUILTIN_SECRET_HINTS: dict[re.Pattern, re.Pattern] = {
-    pattern: re.compile(hint, re.IGNORECASE) for pattern, _, hint in _BUILTIN_SECRET_RULES if hint is not None
+_BUILTIN_SECRET_HINT_LITERALS: dict[re.Pattern, tuple[str, ...]] = {
+    pattern: literals for pattern, _, literals in _BUILTIN_SECRET_RULES if literals is not None
 }
+_BUILTIN_SECRET_HINTS: dict[re.Pattern, re.Pattern] = {
+    pattern: re.compile("|".join(re.escape(literal) for literal in literals), re.IGNORECASE)
+    for pattern, literals in _BUILTIN_SECRET_HINT_LITERALS.items()
+}
+_HINT_LITERALS_ALL = tuple(
+    sorted({literal for literals in _BUILTIN_SECRET_HINT_LITERALS.values() for literal in literals})
+)
 _BUILTIN_HINT_UNION: re.Pattern | None = (
-    re.compile(
-        "|".join(f"(?:{hint})" for hint in sorted({hint for _, _, hint in _BUILTIN_SECRET_RULES if hint is not None})),
-        re.IGNORECASE,
-    )
-    if all(hint is not None for _, _, hint in _BUILTIN_SECRET_RULES)
+    re.compile("|".join(re.escape(literal) for literal in _HINT_LITERALS_ALL), re.IGNORECASE)
+    if all(literals is not None for _, _, literals in _BUILTIN_SECRET_RULES)
     else None
 )
 
@@ -307,14 +320,33 @@ def _matches_any_secret_pattern(value: Any) -> bool:
     return any(pattern.search(value) for pattern, _ in SECRET_PATTERNS)
 
 
+def _sensitive_name_pattern(name: str) -> str:
+    return r"[_-]?".join(re.escape(part) for part in name.split("_"))
+
+
+_ASSIGNMENT_NAME_SUFFIXES = "|".join(
+    sorted(
+        {
+            *(_sensitive_name_pattern(name) for name in _SENSITIVE_FIELD_NAMES),
+            "token",
+            r"access[_-]?key(?:[_-]id)?",
+            r"auth[_-]?key",
+        },
+        key=len,
+        reverse=True,
+    )
+)
 _ASSIGNMENT_NAME = (
-    r"-*_{0,2}(?:[A-Za-z][A-Za-z0-9]{0,31}+[_-]){0,64}[A-Za-z0-9]{0,32}?"
-    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key(?:[_-]id)?"
-    r"|private[_-]?key|secret[_-]?key|auth[_-]?key)"
+    r"(?P<dashes>-+)?_{0,2}(?:[A-Za-z0-9][A-Za-z0-9]{0,31}+[_-]+){0,64}[A-Za-z0-9]{0,32}?"
+    rf"(?:{_ASSIGNMENT_NAME_SUFFIXES})"
 )
 _ASSIGNMENT_RE = re.compile(
-    rf"""(?<![A-Za-z0-9_-])(["']?)({_ASSIGNMENT_NAME})\1([ \t]*[=:](?!=)[ \t]*)"""
-    r"""(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|([^\s,;"'`]+))""",
+    rf"""(?<![A-Za-z0-9_-])"""
+    rf"""(?P<keyq>(?<!\\)\\*+["'])?(?P<name>{_ASSIGNMENT_NAME})(?(keyq)(?P=keyq))"""
+    rf"""(?P<sep>(?:[ \t]*[=:](?!=)[ \t]*)|(?(dashes)(?:[ \t]+(?=[^\s,;"'`]*=))|(?!)))"""
+    r"""(?:(?P<dq>(?<!\\)\\*+")(?P<double>(?:\\.|[^"\\\n])*?)(?P=dq)"""
+    r"""|(?P<sq>(?<!\\)\\*+')(?P<single>(?:\\.|[^'\\\n])*?)(?P=sq)"""
+    r"""|(?P<unquoted>[^\s,;"'`]+))""",
     re.IGNORECASE,
 )
 _ASSIGNMENT_FOLLOW_RE = re.compile(r"[ \t]*[=:]")
@@ -367,8 +399,15 @@ def _is_word_only_secret(name: str, value: str, key: str, *, quoted: bool) -> bo
 
 
 def _is_secret_name(name: str) -> bool:
-    """True when any reading of *name* ends like a credential field."""
-    return any(_SECRET_NAME_RE.search(form) and form not in _SAFE_KEY_DENYLIST for form in _key_variants(name))
+    """True when any reading of *name* names a credential field."""
+    for form in _key_variants(name):
+        if form in _SAFE_KEY_DENYLIST:
+            continue
+        if form in _SENSITIVE_FIELD_NAMES or (form.startswith("x_") and form[2:] in _SENSITIVE_FIELD_NAMES):
+            return True
+        if _SECRET_NAME_RE.search(form):
+            return True
+    return False
 
 
 def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
@@ -387,15 +426,15 @@ def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
     return _is_word_only_secret(name, value, key, quoted=quoted)
 
 
-def _assignment_hides_nested_match(text: str, match: re.Match[str], group: int) -> bool:
-    start, raw_end = match.start(group), match.end(group)
-    end = start + len(match.group(group).rstrip(")]}>.:")) if group == 6 else raw_end
+def _assignment_hides_nested_match(
+    text: str, match: re.Match[str], *, start: int, end: int, raw_end: int, quoted: bool
+) -> bool:
     while end > start and text[end - 1] in ")]}>.:=":
         end -= 1
     if start >= end:
         return False
     part_start = start
-    if group == 6:
+    if not quoted:
         part_start = max(start, text.rfind("=", start, end) + 1, text.rfind(":", start, end) + 1)
     if part_start >= end:
         return False
@@ -412,18 +451,24 @@ def mask_assignments(text: str) -> str:
     rejected_end = -1
     rejected = 0
     while (match := _ASSIGNMENT_RE.search(text, search_from)) is not None:
-        group = next(number for number in (4, 5, 6) if match.group(number) is not None)
-        name = match.group(2)
-        value = match.group(group)
-        if group == 6:
-            value = value.rstrip(")]}>.:")
+        name = match.group("name")
+        if match.group("double") is not None:
+            quoted, value = True, match.group("double")
+            start, raw_end = match.start("double"), match.end("double")
+        elif match.group("single") is not None:
+            quoted, value = True, match.group("single")
+            start, raw_end = match.start("single"), match.end("single")
+        else:
+            quoted, value = False, match.group("unquoted").rstrip(")]}>.:")
+            start, raw_end = match.start("unquoted"), match.end("unquoted")
+        end = start + len(value)
         if (
             _is_secret_name(name)
-            and is_secret_value(name, value, quoted=group != 6)
-            and not _assignment_hides_nested_match(text, match, group)
+            and is_secret_value(name, value, quoted=quoted)
+            and not _assignment_hides_nested_match(text, match, start=start, end=end, raw_end=raw_end, quoted=quoted)
         ):
-            pieces.extend((text[last : match.start(group)], MASK))
-            last = match.start(group) + len(value)
+            pieces.extend((text[last:start], MASK))
+            last = end
             search_from = match.end()
             rejected_end, rejected = -1, 0
             continue
@@ -432,7 +477,7 @@ def mask_assignments(text: str) -> str:
         else:
             rejected_end, rejected = match.end(), 1
         if rejected >= _ASSIGNMENT_REJECT_LIMIT:
-            pieces.extend((text[last : match.start(group)], MASK))
+            pieces.extend((text[last:start], MASK))
             last = match.end()
             search_from = last
             rejected_end, rejected = -1, 0
@@ -504,7 +549,7 @@ def _key_rule_masks_value(key: str, value: Any, rule: int, *, for_query: bool) -
     if rule == 3:
         return True
     if rule == 4:
-        return _credential_suffix_value_is_sensitive(value)
+        return for_query or _credential_suffix_value_is_sensitive(value)
     return for_query or _token_suffix_value_is_sensitive(key, value)
 
 
@@ -554,10 +599,18 @@ def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
 
 def _mask_secrets_patterns(text: str, found_types: dict[str, int]) -> str:
     union, items = _secret_pattern_plan()
-    if union is not None and union.search(text) is None:
-        return text
+    lowered = text.lower() if text.isascii() else None
+    if union is not None:
+        if lowered is not None and not any(literal in lowered for literal in _HINT_LITERALS_ALL):
+            return text
+        if union.search(text) is None:
+            return text
     for pattern, secret_type, hint in items:
-        if hint is not None and hint.search(text) is None:
+        literals = _BUILTIN_SECRET_HINT_LITERALS.get(pattern)
+        if literals is not None and lowered is not None:
+            if not any(literal in lowered for literal in literals):
+                continue
+        elif hint is not None and hint.search(text) is None:
             continue
         match = pattern.search(text)
         if match:
@@ -639,6 +692,13 @@ def sanitize_text(text: str) -> str:
     result = _mask_secrets(text, found_types)
     _log_redaction(found_types)
     return result
+
+
+def mask_before_cut(text: str, limit: int) -> str:
+    """Mask a text that is longer than ``limit`` before cutting it to ``limit`` characters."""
+    if len(text) <= limit:
+        return text
+    return sanitize_text(text)[:limit]
 
 
 # Pattern to strip ``input=...`` from Pydantic ValidationError detail lines

@@ -1,10 +1,21 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, SemanticMemory
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
+from allbrain.security.redaction import sanitize_payload
+
+
+def _display_text(value: Any) -> str:
+    """Stringify a value, masking dicts and lists first so their fields stay hidden."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict | list | tuple):
+        value = sanitize_payload(value)
+    return str(value)
 
 
 def _agent(event: EventRead) -> str | None:
@@ -46,7 +57,7 @@ def _as_utc(value: datetime) -> datetime:
 def build_session_items(events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
     items: list[MemoryItem] = []
     for event in _latest_session_summary_events(events):
-        payload = event.payload
+        payload = sanitize_payload(event.payload)
         session_id = str(payload.get("session_id") or event.session_id)
         goals = "; ".join(str(value) for value in payload.get("goals", []) if value)
         files = ", ".join(str(value) for value in payload.get("files", []) if value)

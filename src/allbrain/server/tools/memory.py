@@ -29,6 +29,7 @@ from allbrain.models.schemas import (
 )
 from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.security.quarantine import classify_memory_payload
+from allbrain.security.redaction import sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -631,7 +632,9 @@ def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
     tags = item.get("tags")
     tag_map = tags if isinstance(tags, dict) else {}
     content = item.get("content")
-    title = content.split(";", 1)[0].strip() if isinstance(content, str) else ""
+    title = ""
+    if isinstance(content, str):
+        title = (sanitize_text(content) if ";" in content else content).split(";", 1)[0].strip()
     score = item.get("importance_score")
     importance = int(round(float(score) * 5)) if isinstance(score, (int, float)) else 3
     entry["kind"] = str(tag_map.get("kind") or "workflow")

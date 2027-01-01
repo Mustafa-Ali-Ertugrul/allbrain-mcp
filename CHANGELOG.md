@@ -43,7 +43,10 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
-- Secrets that are already stored are masked in every answer: tools, resources, prompts, dashboard, hooks and the command line. Numbers, lists and objects under names like `db_password` are masked too; counters like `max_token` stay readable.
+- Secrets that are already stored are masked in every answer: tools, resources, prompts, dashboard, hooks and the command line. Numbers, lists and objects stored under names like `db_password` are masked too; counters like `max_token` stay readable. The file that `allbrain export` writes is a backup and keeps the stored text as it is.
+- Long texts are masked before they are shortened, so that no part of a secret is left at the cut, and previews mask the stored fields before they become one line.
+- Text masking knows the same names as field masking (also `credential`), names after a hyphen (`agent-dbPassword=...`, `--db-password=...`) and quotes that are escaped with backslashes.
+- `allbrain status`, the result line of `allbrain export` and the start message of the server mask secrets in the project path.
 - Masking finds an assignment inside another one (`note=password=...`), stays fast on very long texts, and hidden instructions are masked in place without changing the rest of the text.
 - Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
 - The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.

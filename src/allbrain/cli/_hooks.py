@@ -16,6 +16,7 @@ from typing import Any
 import typer
 
 from allbrain.config import canonicalize_project_path
+from allbrain.security.redaction import mask_before_cut, sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository
 
@@ -78,7 +79,7 @@ def neutral_answer(
                 "summaries_written": [],
             }
         )
-    return body
+    return sanitize_payload(body)
 
 
 def parse_hook_payload(json_input: str | None) -> dict[str, Any]:
@@ -274,7 +275,9 @@ def hook_post_tool(
     if stored_file:
         event_payload["file_path"] = stored_file
     if payload.get("summary"):
-        event_payload["summary"] = str(payload["summary"])[:200]
+        summary = payload["summary"]
+        rendered = summary if isinstance(summary, str) else str(sanitize_payload(summary))
+        event_payload["summary"] = mask_before_cut(rendered, 200)
     recorded = repo.append_event(
         project_path=project_path,
         session_id=session.id or 0,
@@ -537,7 +540,7 @@ def _scope_stop_reason(scan: _TurnScan) -> str | None:
     named = scan.prompt.lower()
     if all(task_id.lower() in named for task_id in scan.completed):
         return None  # the user explicitly asked for every one of these tasks
-    prompt = " ".join(scan.prompt.split())[:_CLAUDE_SCOPE_PROMPT_CHARS] or "(no text)"
+    prompt = mask_before_cut(" ".join(scan.prompt.split()), _CLAUDE_SCOPE_PROMPT_CHARS) or "(no text)"
     return (
         f"You completed {', '.join(scan.completed)} in this turn. The user asked: '{prompt}'. "
         "If the user did not ask for all of these, reopen the extra ones with task_updated "
@@ -556,7 +559,8 @@ def _resume_data(context: BrainContext) -> dict[str, Any]:
 
 def _one_line(text: str, limit: int) -> str:
     """Keep stored text on one visible line: line breaks and control characters could forge a rule below."""
-    return " ".join("".join(char if char.isprintable() else " " for char in text).split())[:limit]
+    line = " ".join("".join(char if char.isprintable() else " " for char in text).split())
+    return mask_before_cut(line, limit)
 
 
 def _next_step_line(data: dict[str, Any]) -> str | None:
@@ -748,8 +752,6 @@ def _safe_warning_path(path: str) -> str | None:
         return None  # absolute or drive-letter paths
     if ".." in path.replace("\\", "/").split("/"):
         return None
-    from allbrain.security.redaction import sanitize_text
-
     return sanitize_text(path)[:200]
 
 

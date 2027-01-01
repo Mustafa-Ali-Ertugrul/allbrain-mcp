@@ -204,13 +204,15 @@ def print_status_report(
     console: Console, report: DatabaseReport, *, project: str, backups: list[Path], json_output: bool
 ) -> None:
     """Print ``status`` for a database that is not ready; counts are omitted because they were not read."""
+    from allbrain.security.redaction import sanitize_payload, sanitize_text
+
     if json_output:
         data = {"project": project, "database": report.db_path, **report.to_dict()}
         data["backups"] = [item.name for item in backups[-5:]]
-        console.print_json(data=data)
+        console.print_json(data=sanitize_payload(data))
         return
-    _print_line(console, f"Project:  {project}")
-    _print_line(console, f"Database: {report.db_path}")
+    _print_line(console, f"Project:  {sanitize_text(project)}")
+    _print_line(console, f"Database: {sanitize_text(str(report.db_path))}")
     _print_line(console, f"Exists:   {report.exists}")
     print_report(console, report)
 

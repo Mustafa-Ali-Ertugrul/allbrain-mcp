@@ -11,6 +11,7 @@ from pydantic import Field
 
 from allbrain.core.tokens import estimate_tokens
 from allbrain.models.schemas import ContextPackInput, ToolResult
+from allbrain.security.redaction import mask_before_cut, sanitize_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
 from allbrain.server.tools.decorators import cache_project_lookups, handle_tool_errors
@@ -79,6 +80,7 @@ def _event_records(data: Any) -> list[Any]:
 def _payload_preview(payload: Any, *, max_chars: int = _PREVIEW_MAX_CHARS) -> str | None:
     if not isinstance(payload, dict) or not payload:
         return None
+    payload = sanitize_payload(payload)
     parts: list[str] = []
     running = 0
     # Stored payloads have sorted keys, so a long nested value could hide the short facts after it.
@@ -95,7 +97,7 @@ def _payload_preview(payload: Any, *, max_chars: int = _PREVIEW_MAX_CHARS) -> st
         return None
     joined = "; ".join(parts)
     if len(joined) > max_chars:
-        return f"{joined[: max_chars - 1]}…"
+        return f"{mask_before_cut(joined, max_chars - 1)}…"
     return joined
 
 
@@ -568,7 +570,7 @@ def _shorten_entries(items: list[Any], *, max_items: int, max_chars: int) -> lis
             for key in ("content", "rationale"):
                 value = entry.get(key)
                 if isinstance(value, str) and len(value) > max_chars:
-                    entry[key] = f"{value[: max_chars - 1]}…"
+                    entry[key] = shorten(value, max_chars)
         shortened.append(entry)
     return shortened
 

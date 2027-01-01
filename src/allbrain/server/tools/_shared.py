@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from allbrain.models.schemas import UserInputError
+from allbrain.security.redaction import mask_before_cut
 from allbrain.server.context import BrainContext
 
 _BRIEF_TEXT_LIMIT = 300
@@ -134,7 +135,7 @@ def atomic_write(context: BrainContext):
 
 def _brief_value(value: Any) -> Any:
     if isinstance(value, str) and len(value) > _BRIEF_TEXT_LIMIT:
-        return f"{value[:_BRIEF_TEXT_KEEP]}… [{len(value)} characters stored]"
+        return f"{mask_before_cut(value, _BRIEF_TEXT_KEEP)}… [{len(value)} characters stored]"
     if isinstance(value, list):
         return [_brief_value(item) for item in value[:_BRIEF_LIST_LIMIT]]
     if isinstance(value, dict):

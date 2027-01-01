@@ -18,6 +18,7 @@ from allbrain import __version__
 from allbrain.cli import _diagnostics as diagnostics
 from allbrain.cli import _hooks as hooks
 from allbrain.config import canonicalize_project_path, default_db_path, find_project_root
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 from allbrain.storage.database import open_session, resolve_engine
@@ -439,7 +440,7 @@ def run_mcp_server(
                 reconciled = reconcile_stale_sessions(context)
                 if reconciled:
                     console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-                console.log(f"AllBrain MCP started (sandbox) for {project_path}")
+                console.log(f"AllBrain MCP started (sandbox) for {sanitize_text(str(project_path))}")
                 server = create_mcp_server(context, tool_profile=tool_profile)
                 patch_stdio_newlines_for_windows()
             server.run(transport="stdio", show_banner=False)
@@ -462,7 +463,7 @@ def run_mcp_server(
             reconciled = reconcile_stale_sessions(context)
             if reconciled:
                 console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-            console.log(f"AllBrain MCP started for {project_path}")
+            console.log(f"AllBrain MCP started for {sanitize_text(str(project_path))}")
             server = create_mcp_server(context, tool_profile=tool_profile)
             patch_stdio_newlines_for_windows()
         except Exception:
@@ -656,23 +657,29 @@ def status(
     if check.missing:
         if json_output:
             console.print_json(
-                data={
-                    "project": str(project_path),
-                    "database": str(check.target),
-                    "exists": False,
-                    "events": 0,
-                    "sessions": 0,
-                    "backups": [],
-                }
+                data=sanitize_payload(
+                    {
+                        "project": str(project_path),
+                        "database": str(check.target),
+                        "exists": False,
+                        "events": 0,
+                        "sessions": 0,
+                        "backups": [],
+                    }
+                )
             )
             return
-        console.print(f"Project:  {escape(str(project_path))}")
-        console.print(f"Database: {check.target}")
+        console.print(f"Project:  {escape(sanitize_text(str(project_path)))}")
+        console.print(f"Database: {escape(sanitize_text(str(check.target)))}")
         console.print("Exists:   False")
         return
     if check.refusal is not None:
         diagnostics.print_status_report(
-            console, check.refusal, project=str(project_path), backups=backups, json_output=json_output
+            console,
+            check.refusal,
+            project=sanitize_text(str(project_path)),
+            backups=backups,
+            json_output=json_output,
         )
         raise typer.Exit(code=1)
 
@@ -686,21 +693,23 @@ def status(
 
     if json_output:
         console.print_json(
-            data={
-                "project": str(project_path),
-                "database": db_label,
-                "exists": True,
-                "events": project_events,
-                "sessions": project_sessions,
-                "total_events": db_events,
-                "total_sessions": db_sessions,
-                "backups": [b.name for b in backups[-5:]],
-            }
+            data=sanitize_payload(
+                {
+                    "project": str(project_path),
+                    "database": db_label,
+                    "exists": True,
+                    "events": project_events,
+                    "sessions": project_sessions,
+                    "total_events": db_events,
+                    "total_sessions": db_sessions,
+                    "backups": [b.name for b in backups[-5:]],
+                }
+            )
         )
         return
 
-    console.print(f"Project:  {escape(str(project_path))}")
-    console.print(f"Database: {db_label}")
+    console.print(f"Project:  {escape(sanitize_text(str(project_path)))}")
+    console.print(f"Database: {escape(sanitize_text(db_label))}")
     console.print("Exists:   True")
     _print_status_summary(
         project_events=project_events,
@@ -1348,11 +1357,12 @@ def export_cmd(
         with diagnostics.safe_read(console, sqlite=check.target is not None):
             result = export_project_jsonl(engine, project_path, output, include_memories=not no_memories)
     except UserInputError as exc:
-        console.print(f"[red]{escape(str(exc))}. Run export in the project folder or pass --project.[/red]")
+        message = f"{escape(sanitize_text(str(exc)))}. Run export in the project folder or pass --project."
+        console.print(f"[red]{message}[/red]")
         raise typer.Exit(code=1) from exc
     finally:
         engine.dispose()
-    console.print_json(data=result)
+    console.print_json(data=sanitize_payload(result))
 
 
 @app.command("import")
@@ -1545,8 +1555,6 @@ def hook(
             )
             typer.echo(json.dumps(body, default=str))
             return
-
-        from allbrain.security.redaction import sanitize_payload
 
         typer.echo(json.dumps(sanitize_payload(result), default=str))
         if exit_code:

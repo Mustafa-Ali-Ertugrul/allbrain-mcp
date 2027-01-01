@@ -8,6 +8,7 @@ from uuid6 import uuid7
 from allbrain.events import EventType
 from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
+from allbrain.security.redaction import mask_before_cut
 
 TASK_EVENT_TYPES = {
     EventType.TASK_CREATED.value,
@@ -114,7 +115,9 @@ def with_next_step(goal: Any, step: Any, task_id: str) -> Any:
 
 
 def _short_text(value: Any, limit: int) -> str | None:
-    return value.strip()[:limit] or None if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return None
+    return mask_before_cut(value.strip(), limit) or None
 
 
 def _short_list(value: Any) -> list[str] | None:
