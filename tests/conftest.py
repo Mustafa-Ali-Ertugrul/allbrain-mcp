@@ -99,11 +99,11 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
             _fail_if_protected(engine.url.database, "init_db")
         return real_init_db(engine)
 
-    def create_engine_for_path_guarded(db_path):
+    def create_engine_for_path_guarded(db_path, **kwargs):
         _fail_if_protected(db_path, "create_engine_for_path")
-        return real_create_engine_for_path(db_path)
+        return real_create_engine_for_path(db_path, **kwargs)
 
-    def resolve_engine_guarded(db_path=None, database_url=None):
+    def resolve_engine_guarded(db_path=None, database_url=None, **kwargs):
         _fail_if_protected(db_path, "resolve_engine")
         url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
         if url:
@@ -116,7 +116,7 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
                 parsed = None
             if parsed is not None and parsed.get_backend_name() == "sqlite":
                 _fail_if_protected(parsed.database, "resolve_engine (ALLBRAIN_DATABASE_URL)")
-        return real_resolve_engine(db_path=db_path, database_url=database_url)
+        return real_resolve_engine(db_path=db_path, database_url=database_url, **kwargs)
 
     mp.setattr(db_module, "init_db", init_db_guarded)
     mp.setattr(db_module, "create_engine_for_path", create_engine_for_path_guarded)

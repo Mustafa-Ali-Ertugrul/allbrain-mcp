@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any
@@ -49,9 +50,18 @@ def _effective_database_url(database_url: str | None) -> str | None:
     return raw or None
 
 
-def _open_checked_engine(check: diagnostics.DatabaseCheck, db_path: Path | None, database_url: str | None) -> Any:
+def _open_checked_engine(
+    check: diagnostics.DatabaseCheck,
+    db_path: Path | None,
+    database_url: str | None,
+    *,
+    wait_seconds: float | None = None,
+) -> Any:
     """Open a database that passed ``check_database``, initialising it only when it is not at head yet."""
-    engine = resolve_engine(db_path=db_path, database_url=database_url)
+    if wait_seconds is None:
+        engine = resolve_engine(db_path=db_path, database_url=database_url)
+    else:
+        engine = resolve_engine(db_path=db_path, database_url=database_url, wait_seconds=wait_seconds)
     try:
         if check.needs_init:
             init_db(engine)
@@ -1410,6 +1420,25 @@ def import_cmd(
     console.print_json(data=result)
 
 
+def _plain_hook_result(
+    event: str,
+    repo: Any,
+    project_path: str,
+    agent: str,
+    target_file: str | None,
+    payload: dict[str, Any],
+    base_dir: Path,
+    hook_base_dir: Path | None,
+) -> tuple[dict[str, Any], int]:
+    if event == "session-start":
+        return hooks.hook_session_start(repo, project_path, agent), 0
+    if event == "pre-edit":
+        return hooks.hook_pre_edit(repo, project_path, agent, target_file, hook_base_dir)
+    if event == "post-tool":
+        return hooks.hook_post_tool(repo, project_path, agent, target_file, payload, base_dir=base_dir), 0
+    return hooks.hook_stop(repo, project_path, agent), 0
+
+
 @app.command("hook")
 def hook(
     event: Annotated[
@@ -1452,35 +1481,53 @@ def hook(
         if resolved_cwd != project:
             hook_base_dir = hook_cwd
     target_file = hooks.extract_hook_file(file, payload)
+    deadline = time.monotonic() + hooks.HOOK_DATABASE_WAIT_SECONDS
+
+    def remaining_wait() -> float:
+        return max(0.0, deadline - time.monotonic())
+
     if claude and normalized in {"session-start", "pre-edit", "post-tool", "stop", "session-end"}:
 
         def open_engine(may_create: bool) -> Any:
-            check = diagnostics.check_database(db_path, _effective_database_url(database_url), may_create=may_create)
-            return None if check.refusal is not None else _open_checked_engine(check, db_path, database_url)
+            check = diagnostics.check_database(
+                db_path, _effective_database_url(database_url), may_create=may_create, wait_seconds=remaining_wait()
+            )
+            if check.refusal is not None:
+                return None
+            return _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
 
         hooks.run_claude_hook(normalized, project, agent, payload, open_engine, target_file, hook_cwd)
         return
-    project_path = canonicalize_project_path(project)
 
-    check = diagnostics.check_database(db_path, _effective_database_url(database_url), may_create=True)
-    if check.refusal is not None:
-        body, exit_code = diagnostics.hook_refusal(normalized, check.refusal)
-        typer.echo(json.dumps(body))
-        raise typer.Exit(code=exit_code)
-    engine = _open_checked_engine(check, db_path, database_url)
-    exit_code = 0
+    neutral_project: str | Path = project
     try:
-        repo = BrainRepository(engine, owns_engine=False)
-        if normalized == "session-start":
-            result = hooks.hook_session_start(repo, project_path, agent)
-        elif normalized == "pre-edit":
-            result, exit_code = hooks.hook_pre_edit(repo, project_path, agent, target_file, hook_base_dir)
-        elif normalized == "post-tool":
-            result = hooks.hook_post_tool(repo, project_path, agent, target_file, payload, base_dir=hook_cwd)
-        else:
-            result = hooks.hook_stop(repo, project_path, agent)
-    finally:
-        engine.dispose()
+        project_path = canonicalize_project_path(project)
+        neutral_project = project_path
+        check = diagnostics.check_database(
+            db_path, _effective_database_url(database_url), may_create=True, wait_seconds=remaining_wait()
+        )
+        if check.refusal is not None:
+            reason = check.refusal.hint or f"database unavailable ({check.refusal.state})"
+            hooks.emit_hook_warning(normalized, f"database unavailable ({check.refusal.state})")
+            body = hooks.neutral_answer(
+                normalized, reason, project=neutral_project, agent=agent, target_file=target_file
+            )
+            typer.echo(json.dumps(body, default=str))
+            return
+        engine = _open_checked_engine(check, db_path, database_url, wait_seconds=remaining_wait())
+        try:
+            repo = BrainRepository(engine, owns_engine=False)
+            result, exit_code = _plain_hook_result(
+                normalized, repo, project_path, agent, target_file, payload, hook_cwd, hook_base_dir
+            )
+        finally:
+            engine.dispose()
+    except Exception as exc:
+        reason = hooks.failure_reason(exc)
+        hooks.emit_hook_warning(normalized, reason)
+        body = hooks.neutral_answer(normalized, reason, project=neutral_project, agent=agent, target_file=target_file)
+        typer.echo(json.dumps(body, default=str))
+        return
 
     typer.echo(json.dumps(result, default=str))
     if exit_code:

@@ -21,6 +21,53 @@ from allbrain.storage import BrainRepository
 OpenEngine = Callable[[bool], Any]
 """Open the database the command was called with; True also allows creating it. None means it may not be opened."""
 
+HOOK_DATABASE_WAIT_SECONDS = 3.5
+"""Whole-run database wait budget of one hook invocation, shared by the schema check and the engine."""
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Short safe reason for stderr: no stored text, SQL or traceback."""
+    orig = getattr(exc, "orig", exc)
+    code = getattr(orig, "sqlite_errorname", None)
+    if code in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
+        return "database is locked"
+    if isinstance(code, str) and code:
+        return f"database error ({code})"
+    return f"hook failed ({type(exc).__name__})"
+
+
+def emit_hook_warning(event: str, reason: str) -> None:
+    clean = " ".join(str(reason).split())[:200] or "database unavailable"
+    typer.echo(f"allbrain hook {event}: {clean}", err=True)
+
+
+def neutral_answer(
+    event: str,
+    reason: str,
+    *,
+    project: str | Path | None = None,
+    agent: str | None = None,
+    target_file: str | None = None,
+) -> dict[str, Any]:
+    clean = " ".join(str(reason).split())[:200] or "database unavailable"
+    body: dict[str, Any] = {"event": event, "ok": True, "skipped": True, "reason": clean}
+    if event == "pre-edit":
+        body.update({"allowed": True, "conflict": False, "file": target_file, "agent": agent, "conflicts": []})
+    elif event == "post-tool":
+        body.update({"recorded": False, "file": target_file})
+    elif event == "session-start":
+        body.update({"project": str(project) if project is not None else None, "agent": agent})
+    elif event == "stop":
+        body.update(
+            {
+                "project": str(project) if project is not None else None,
+                "agent": agent,
+                "closed_sessions": [],
+                "summaries_written": [],
+            }
+        )
+    return body
+
 
 def parse_hook_payload(json_input: str | None) -> dict[str, Any]:
     raw = ""
@@ -552,17 +599,26 @@ def _reconcile_project_sessions(repo: BrainRepository, project_path: Path, agent
         _reconcile_project(BrainContext(repository=repo, project_path=str(project_path), agent_name=agent))
 
 
-def _heartbeat_claude_hook(project: Path, agent: str, claude_sid: str | None, open_engine: OpenEngine) -> None:
+def _heartbeat_claude_hook(
+    project: Path,
+    agent: str,
+    claude_sid: str | None,
+    open_engine: OpenEngine,
+    failures: list[str] | None = None,
+) -> None:
     """Stop-hook heartbeat: open the DB, refresh the row, close the connection; errors are ignored."""
     engine = None
     try:
         engine = open_engine(False)
         if engine is None:
+            if failures is not None:
+                failures.append("database unavailable")
             return
         repo = BrainRepository(engine, owns_engine=False)
         _touch_claude_hook_session(repo, canonicalize_project_path(project), agent, claude_sid)
-    except Exception:  # a heartbeat failure must not affect the Stop decision
-        pass
+    except Exception as exc:  # a heartbeat failure must not affect the Stop decision
+        if failures is not None:
+            failures.append(failure_reason(exc))
     finally:
         if engine is not None:
             engine.dispose()
@@ -606,9 +662,10 @@ def _claude_stop(
     project: Path,
     open_engine: OpenEngine,
     base_dir: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> dict[str, Any]:
     """Stop hook: decision only. It never closes sessions; Stop fires after every turn, not at session end."""
-    reasons = _stop_reasons(payload, project, open_engine, base_dir)
+    reasons = _stop_reasons(payload, project, open_engine, base_dir, failures)
     if reasons:
         return {"decision": "block", "reason": _join_stop_reasons(reasons)}
     return {}
@@ -699,7 +756,7 @@ def _claude_pre_edit(
     try:
         conflicts = _lock_conflicts(repo, project_path, agent, target_file, base_dir)
     except Exception as exc:  # fail open: a lock-check crash must not block all editing
-        typer.echo(f"allbrain hook: lock check failed: {exc!r}", err=True)
+        emit_hook_warning("pre-edit", f"lock check failed: {failure_reason(exc)}")
         return {}
     if conflicts:
         lock = conflicts[0]
@@ -824,6 +881,7 @@ def _stale_read_stop_reason(
     project: Path,
     open_engine: OpenEngine,
     base_dir: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> str | None:
     """Stop check: block once when a file read this turn changed in another session after the read. Never raises."""
     if not scan.reads:  # no DB access unless the turn read a file
@@ -833,10 +891,14 @@ def _stale_read_stop_reason(
     try:
         engine = open_engine(False)
         if engine is None:
+            if failures is not None:
+                failures.append("database unavailable")
             return None
         repo = BrainRepository(engine, owns_engine=False)
         files = _stale_read_files(repo, canonicalize_project_path(project), claude_sid, scan, base_dir)
-    except Exception:  # a DB problem must not suppress the other Stop checks
+    except Exception as exc:  # a DB problem must not suppress the other Stop checks
+        if failures is not None:
+            failures.append(failure_reason(exc))
         return None
     finally:
         if engine is not None:
@@ -851,6 +913,7 @@ def _stop_reasons(
     project: Path,
     open_engine: OpenEngine,
     base_dir: str | Path | None = None,
+    failures: list[str] | None = None,
 ) -> list[str]:
     """Every Stop reason that applies to this turn, in order: edit/no-edit/scope, then stale read. Never raises."""
     if payload.get("stop_hook_active") is True:
@@ -863,7 +926,7 @@ def _stop_reasons(
     except (OSError, ValueError):
         return []
     reasons = _turn_block_reasons(scan)
-    stale = _stale_read_stop_reason(scan, payload, project, open_engine, base_dir)
+    stale = _stale_read_stop_reason(scan, payload, project, open_engine, base_dir, failures)
     if stale is not None:
         reasons.append(stale)
     return reasons
@@ -882,37 +945,45 @@ def run_claude_hook(
     response: dict[str, Any] = {}
     claude_sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
     if event == "stop":  # decision first; the heartbeat refresh after it is best-effort and cannot change it
+        failures: list[str] = []
         try:
-            response = _claude_stop(payload, project, open_engine, base_dir)
-        except Exception:  # hooks must never crash the user's session
+            response = _claude_stop(payload, project, open_engine, base_dir, failures)
+        except Exception as exc:  # hooks must never crash the user's session
+            failures.append(failure_reason(exc))
             response = {}
-        _heartbeat_claude_hook(project, agent, claude_sid, open_engine)
+        _heartbeat_claude_hook(project, agent, claude_sid, open_engine, failures)
+        if failures:
+            emit_hook_warning("stop", failures[0])
         typer.echo(json.dumps(response))
         return
     if event in {"pre-edit", "post-tool"} and (payload.get("tool_name") not in _CLAUDE_FILE_TOOLS or not target_file):
         typer.echo("{}")  # only edit tools on a file are coordinated; no database access
         return
     engine = None
+    failures = []
     try:
         project_path = canonicalize_project_path(project)
         engine = open_engine(True)
         if engine is None:  # fail open; only the server or an explicit command migrates an existing database
-            typer.echo("{}")
-            return
-        repo = BrainRepository(engine, owns_engine=False)
-        if event != "session-end":
-            _touch_claude_hook_session(repo, project_path, agent, claude_sid)
-        if event == "session-start":
-            response = _claude_session_start(repo, project_path, agent, claude_sid)
-        elif event == "pre-edit":
-            response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
-        elif event == "post-tool":
-            response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file), base_dir)
+            failures.append("database unavailable")
         else:
-            response = _claude_session_end(repo, project_path, agent, claude_sid)
-    except Exception:  # hooks must never crash the user's session
+            repo = BrainRepository(engine, owns_engine=False)
+            if event != "session-end":
+                _touch_claude_hook_session(repo, project_path, agent, claude_sid)
+            if event == "session-start":
+                response = _claude_session_start(repo, project_path, agent, claude_sid)
+            elif event == "pre-edit":
+                response = _claude_pre_edit(repo, project_path, agent, claude_sid, str(target_file), base_dir)
+            elif event == "post-tool":
+                response = _claude_post_tool(repo, project_path, agent, claude_sid, payload, str(target_file), base_dir)
+            else:
+                response = _claude_session_end(repo, project_path, agent, claude_sid)
+    except Exception as exc:  # hooks must never crash the user's session
+        failures.append(failure_reason(exc))
         response = {}
     finally:
         if engine is not None:
             engine.dispose()
+    if failures:
+        emit_hook_warning(event, failures[0])
     typer.echo(json.dumps(response))

@@ -805,6 +805,84 @@ def install_hooks(
     }
 
 
+def _is_allbrain_template(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    note = data.get("note")
+    hooks_map = data.get("hooks")
+    if not isinstance(note, str) or not note.startswith("AllBrain lifecycle hook template for "):
+        return False
+    if not isinstance(hooks_map, dict) or not hooks_map:
+        return False
+    return all(
+        isinstance(command, str) and command.strip().startswith("allbrain hook ") for command in hooks_map.values()
+    )
+
+
+def _uninstall_claude_hooks(project_dir: Path, *, dry_run: bool) -> bool:
+    path = project_dir / ".claude" / "settings.json"
+    if not path.exists():
+        print(f"  Skipped claude hooks: settings not found ({path})")
+        return False
+    config = load_json(path)
+    hooks_section = config.get("hooks")
+    if not isinstance(hooks_section, dict):
+        print(f"  Skipped claude hooks: no AllBrain hooks ({path})")
+        return False
+    updated: dict[str, Any] = {}
+    removed_events: list[str] = []
+    for event_name, entries in hooks_section.items():
+        if isinstance(entries, list):
+            cleaned = _without_allbrain_hooks(entries)
+            if cleaned != entries:
+                removed_events.append(event_name)
+                if not cleaned:
+                    continue
+                entries = cleaned
+        updated[event_name] = entries
+    if not removed_events:
+        print(f"  Skipped claude hooks: no AllBrain hooks ({path})")
+        return False
+    backup_config_file(path, dry_run)
+    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hooks ({', '.join(removed_events)}) from {path}")
+    if updated:
+        config["hooks"] = updated
+    else:
+        config.pop("hooks", None)
+    write_json(path, config, dry_run)
+    return True
+
+
+def _uninstall_template_hooks(client: str, project_dir: Path, *, dry_run: bool) -> bool:
+    path = project_dir / ".allbrain" / "hooks" / f"{client}-hooks.json"
+    if not path.exists():
+        print(f"  Skipped {client} hooks: template not found ({path})")
+        return False
+    if not _is_allbrain_template(path):
+        print(f"  Kept {path}: not an AllBrain hook template")
+        return False
+    backup_config_file(path, dry_run)
+    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hook template {path}")
+    if not dry_run:
+        path.unlink()
+    return True
+
+
+def uninstall_hooks(client: str, project_dir: Path, *, dry_run: bool = False) -> bool:
+    """Remove only the AllBrain hook entries and templates of one client; other files stay."""
+    normalized = client.strip().lower()
+    if normalized in {"claude", "claude-code"}:
+        return _uninstall_claude_hooks(project_dir, dry_run=dry_run)
+    if normalized in {"cursor", "codex"}:
+        return _uninstall_template_hooks(normalized, project_dir, dry_run=dry_run)
+    print(f"  Skipped {client} hooks: hooks are not supported for client '{client}'")
+    return False
+
+
 def _probe_python(repo: Path) -> list[str]:
     if importlib.util.find_spec("fastmcp") is not None:
         return [sys.executable]
@@ -1017,11 +1095,23 @@ def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = Tr
     return True
 
 
-def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = True) -> bool:
+def _uninstall_local_client(name: str, project: Path, dry_run: bool, *, force: bool) -> bool | None:
     if name == "codex":
-        return uninstall_codex(project, dry_run, force=force)
-    if name == "claude":
-        return remove_server(project / ".mcp.json", "mcpServers", dry_run, force=force)
+        removed = uninstall_codex(project, dry_run, force=force)
+    elif name == "claude":
+        removed = remove_server(project / ".mcp.json", "mcpServers", dry_run, force=force)
+    elif name == "cursor":
+        removed = remove_server(project / ".cursor" / "mcp.json", "mcpServers", dry_run, force=force)
+    else:
+        return None
+    removed_hooks = uninstall_hooks(name, project, dry_run=dry_run)
+    return bool(removed or removed_hooks)
+
+
+def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = True) -> bool:
+    local_removed = _uninstall_local_client(name, project, dry_run, force=force)
+    if local_removed is not None:
+        return local_removed
     if name == "claude-desktop":
         base = Path(os.environ.get("APPDATA", home_config("Library", "Application Support")))
         return remove_server(base / "Claude" / "claude_desktop_config.json", "mcpServers", dry_run, force=force)
@@ -1037,8 +1127,6 @@ def uninstall_client(name: str, project: Path, dry_run: bool, *, force: bool = T
         return bool(removed_active or removed_legacy)
     if name == "vscode":
         return remove_server(project / ".vscode" / "mcp.json", "servers", dry_run, force=force)
-    if name == "cursor":
-        return remove_server(project / ".cursor" / "mcp.json", "mcpServers", dry_run, force=force)
     if name == "windsurf":
         return remove_server(home_config(".codeium", "windsurf", "mcp_config.json"), "mcpServers", dry_run, force=force)
     if name == "zed":

@@ -160,7 +160,10 @@ open tasks are shown at session start, the edit tools `Edit`, `Write`,
 and `SessionEnd` closes the session with a summary. Cursor and Codex get only a
 template file under `.allbrain/hooks/`. If you installed hooks with an older
 version, run the hook installation again: old entries without `--claude` are
-replaced and your own hooks stay. See
+replaced and your own hooks stay. `allbrain uninstall` removes the AllBrain
+hook entries and templates of the selected clients again and keeps foreign
+hooks and the rest of `.allbrain`. When the database is locked or unusable, a
+hook waits about 5 seconds at most, answers with neutral JSON and exits 0. See
 [Lifecycle hooks](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/setup.md#lifecycle-hooks).
 
 ### Tool profiles

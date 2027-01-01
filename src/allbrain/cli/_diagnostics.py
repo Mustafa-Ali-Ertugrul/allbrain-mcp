@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -70,6 +71,7 @@ def check_database(
     *,
     may_create: bool = False,
     verify_chain: bool = False,
+    wait_seconds: float | None = None,
 ) -> DatabaseCheck:
     """Inspect the target read-only and decide whether the caller may open it.
 
@@ -83,20 +85,32 @@ def check_database(
 
     from allbrain.storage.db_inspect import inspect_database
 
+    deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
+
+    def remaining() -> float | None:
+        return None if deadline is None else max(0.0, deadline - time.monotonic())
+
     def decide() -> DatabaseCheck:
-        report = inspect_database(target, verify_chain=verify_chain)
+        report = inspect_database(target, verify_chain=verify_chain, wait_seconds=remaining())
         if report.state == "ok":
             return DatabaseCheck(target=target, report=report, refusal=None, needs_init=False)
-        creatable = may_create and (not report.exists or (report.state == "unversioned" and _has_no_app_tables(target)))
+        table_wait = remaining()
+        creatable = may_create and (
+            not report.exists
+            or (
+                report.state == "unversioned"
+                and _has_no_app_tables(target, timeout=5.0 if table_wait is None else table_wait)
+            )
+        )
         return DatabaseCheck(target=target, report=report, refusal=None if creatable else report, needs_init=True)
 
     check = decide()
-    if may_create and check.refusal is not None and _wait_for_running_init(target):
+    if may_create and check.refusal is not None and _wait_for_running_init(target, remaining()):
         check = decide()
     return check
 
 
-def _wait_for_running_init(target: Path) -> bool:
+def _wait_for_running_init(target: Path, wait_seconds: float | None = None) -> bool:
     """Wait until no ``init_db`` is running on *target*; False when none ever ran there.
 
     ``init_db`` creates its lock file before the first table and never removes
@@ -105,7 +119,7 @@ def _wait_for_running_init(target: Path) -> bool:
     if not target.with_suffix(target.suffix + ".init-lock").exists():
         return False
     try:
-        with database._serialize_db_init(target):
+        with database._serialize_db_init(target, wait_seconds=wait_seconds):
             return True
     except OSError:  # still locked after init_db's own timeout, or the lock file is not writable
         return False
@@ -118,14 +132,16 @@ def open_readonly_engine(target: Path) -> Engine:
     return _create_readonly_engine(target)
 
 
-def _has_no_app_tables(target: Path) -> bool:
+def _has_no_app_tables(target: Path, *, timeout: float = 5.0) -> bool:
     """Tell an empty database (safe to initialise) from a legacy unversioned one with data.
 
     File size cannot: a concurrent first start leaves a WAL header page before
     its first migration.
     """
     try:
-        with closing(sqlite3.connect(database._sqlite_readonly_uri(str(target)), uri=True, timeout=5)) as connection:
+        with closing(
+            sqlite3.connect(database._sqlite_readonly_uri(str(target)), uri=True, timeout=timeout)
+        ) as connection:
             row = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name <> 'alembic_version' LIMIT 1"
             ).fetchone()
@@ -200,23 +216,11 @@ def print_status_report(
 
 
 def hook_refusal(event: str, report: DatabaseReport) -> tuple[dict[str, Any], int]:
-    """Return the JSON body and exit code a plain hook ends with instead of migrating its database.
+    """Return the neutral JSON body a plain hook ends with when it leaves its database alone."""
+    from allbrain.cli import _hooks
 
-    A database that kept changing while it was read is only busy, so that call is skipped.
-    """
-    from allbrain.storage.db_inspect import CHANGING_HINT
-
-    if report.hint == CHANGING_HINT:
-        return {"event": event, "ok": True, "skipped": True, "reason": report.hint}, 0
-    body = {
-        "event": event,
-        "ok": False,
-        "error": "; ".join(report.problems) or f"database is not ready: {report.state}",
-        "state": report.state,
-        "db_path": report.db_path,
-        "hint": report.hint,
-    }
-    return body, 1
+    reason = report.hint if report.hint else f"database unavailable ({report.state})"
+    return _hooks.neutral_answer(event, reason), 0
 
 
 def run_doctor(

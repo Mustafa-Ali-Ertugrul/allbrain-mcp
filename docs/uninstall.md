@@ -52,6 +52,17 @@ Open the Gemini CLI configuration and remove the `allbrain` entry. The location 
 
 Remove the `allbrain` entry from `.kiro/settings/mcp.json` or the global equivalent.
 
+## Remove lifecycle hooks
+
+`allbrain uninstall` removes the lifecycle hooks that `allbrain install --hooks` wrote, in addition to the MCP entries:
+
+- **Claude Code**: removes only the AllBrain hook commands (recognised by the same `allbrain hook ...` rule the installer uses, including old entries without `--claude`) from `<project>/.claude/settings.json`. Foreign hooks, other settings, their order and shared matcher groups stay; empty matcher groups and event lists that only held AllBrain entries disappear. The file is backed up to `settings.json.bak` before it is changed, like install does. If there is nothing of ours in it, the file is not touched.
+- **Cursor and Codex**: removes `.allbrain/hooks/cursor-hooks.json` or `.allbrain/hooks/codex-hooks.json` only when it is an AllBrain template (recognised by its AllBrain note and commands), after the same `.bak` backup. A foreign file with that name stays.
+- Uninstalling one client touches only that client's hooks. The database, memories and every other file under `.allbrain` stay untouched; `--delete-data` still controls the database.
+- `--dry-run` prints what would be removed without writing or creating backup files.
+
+The command prints which hooks were removed, the event names and the file path. Manual alternative: delete the `allbrain hook ...` commands from `.claude/settings.json` and the AllBrain template files under `.allbrain/hooks/`.
+
 ## Delete the repository
 
 ```bash

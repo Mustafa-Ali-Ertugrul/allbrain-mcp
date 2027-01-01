@@ -134,6 +134,8 @@ New installs write `--tool-profile coding` (29 tools) into each client config. E
 
 Hooks installed by an older version used the generic command without `--claude` and had no `SessionEnd` entry, so they started no open tasks, shared one session row and closed it at every turn. Existing users must run the hook installation again, for example `allbrain install --claude --hooks` (or `.\scripts\install-mcp.ps1 -Claude -Hooks`, `./scripts/install-mcp.sh --claude --hooks`). Re-installing replaces the old AllBrain entries and keeps your own hooks.
 
+A hook never blocks the agent when the database is locked or unusable. Hook runs share one short database wait budget of about 5 seconds in total instead of the server's 30-second busy timeout; when the database still cannot be used, every hook (with and without `--claude`) prints the neutral JSON answer of its event, writes one short line to stderr without stored text, SQL or a traceback, and exits with code 0. Usage errors such as an unknown hook event still exit with code 2. A `Stop` hook never blocks because its database could not be read. `allbrain uninstall` also removes these hooks and the Cursor/Codex template files again, keeping foreign hooks and the rest of `.allbrain`; see the [uninstall guide](uninstall.md#remove-lifecycle-hooks).
+
 For another standards-compliant MCP client, use this universal stdio server entry and substitute absolute paths:
 
 ```json
