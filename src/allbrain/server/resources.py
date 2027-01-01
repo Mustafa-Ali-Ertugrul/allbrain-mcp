@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from allbrain.security.redaction import sanitize_payload
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._events import load_task_projection, visible_session_events
 from allbrain.storage.database import open_session
@@ -49,7 +49,7 @@ def _project_resume(context: BrainContext) -> dict[str, Any]:
     return {
         "ok": True,
         "project_id": project.id,
-        "project_path": context.project_path,
+        "project_path": sanitize_text(context.project_path),
         "event_count": len(events),
         # True: only the newest events were read, so these counts are lower bounds.
         "counts_truncated": len(events) >= _RESUME_EVENT_WINDOW,

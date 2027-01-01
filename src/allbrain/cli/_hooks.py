@@ -775,12 +775,15 @@ def _claude_pre_edit(
             failures.append(reason)
         return {}
     if conflicts:
+        from allbrain.security.redaction import sanitize_text
+
         lock = conflicts[0]
-        reason = (
-            f"{json.dumps(str(target_file))} is locked by {json.dumps(str(lock.get('owner_agent')))} "
-            f"({json.dumps(str(lock.get('path_pattern')))}); "
-            "coordinate or wait before editing."
+        # Mask before quoting: an escaped quote hides an assignment from the pass over the whole answer.
+        file, owner, pattern = (
+            json.dumps(sanitize_text(str(text)))
+            for text in (target_file, lock.get("owner_agent"), lock.get("path_pattern"))
         )
+        reason = f"{file} is locked by {owner} ({pattern}); coordinate or wait before editing."
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -921,7 +924,9 @@ def _stale_read_stop_reason(
             engine.dispose()
     if not files:
         return None
-    return _CLAUDE_STALE_READ_REASON.format(files=", ".join(json.dumps(path) for path in files))
+    from allbrain.security.redaction import sanitize_text
+
+    return _CLAUDE_STALE_READ_REASON.format(files=", ".join(json.dumps(sanitize_text(path)) for path in files))
 
 
 def _stop_reasons(

@@ -184,12 +184,13 @@ _PATTERN_PLAN: (
 
 def _secret_pattern_plan() -> tuple[re.Pattern | None, tuple[tuple[re.Pattern, str, re.Pattern | None], ...]]:
     global _PATTERN_PLAN
-    source = SECRET_PATTERNS
-    if _PATTERN_PLAN is not None and _PATTERN_PLAN[0] == source:
-        return _PATTERN_PLAN[1], _PATTERN_PLAN[2]
+    plan = _PATTERN_PLAN
+    if plan is not None and plan[0] == SECRET_PATTERNS:
+        return plan[1], plan[2]
+    source = list(SECRET_PATTERNS)  # one copy for the key and the plan: another thread may reload the list meanwhile
     items = tuple((pattern, secret_type, _BUILTIN_SECRET_HINTS.get(pattern)) for pattern, secret_type in source)
     union = _BUILTIN_HINT_UNION if items and all(hint is not None for _, _, hint in items) else None
-    _PATTERN_PLAN = (list(source), union, items)
+    _PATTERN_PLAN = (source, union, items)
     return union, items
 
 
@@ -326,6 +327,7 @@ _SECRET_NAME_RE = re.compile(
 _TOKEN_SUFFIX_RE = re.compile(r"(?:^|_)token$")
 _CREDENTIAL_SUFFIX_RE = re.compile(
     r"(?:password|passwd|passphrase|credential)$"
+    r"|(?:^|_)(?:auth|refresh|access|api)_token$"
     r"|(?:^|_)(?:secret|api_?key|access_?key(?:_?id)?|private_?key|secret_?key|auth_?key)$"
 )
 _PLACEHOLDER_VALUE_RE = re.compile(
@@ -471,9 +473,11 @@ def _key_rule(key: str, for_query: bool) -> int:
         # Strip common header prefixes after normalize (x-api-key → x_api_key already).
         if normalized.startswith("x_") and normalized[2:] in _SENSITIVE_FIELD_NAMES:
             return 3
-        if normalized.endswith(("_token", "_auth_token", "_refresh_token")) or _TOKEN_SUFFIX_RE.search(normalized):
+        if _CREDENTIAL_SUFFIX_RE.search(normalized):
+            matched_credential = True
+        elif _TOKEN_SUFFIX_RE.search(normalized):
             matched_token = True
-        elif normalized.endswith(_SENSITIVE_SUFFIXES) or _CREDENTIAL_SUFFIX_RE.search(normalized):
+        elif normalized.endswith(_SENSITIVE_SUFFIXES):
             matched_credential = True
     if matched_credential:
         return 4
@@ -486,7 +490,9 @@ def _credential_suffix_value_is_sensitive(value: Any) -> bool:
 
 def _token_suffix_value_is_sensitive(key: str, value: Any) -> bool:
     if isinstance(value, str):
-        return is_secret_value(key, value, quoted=True)
+        # "otp_token" always names a secret; "themeToken" and "cancelToken" are common in code, so the value decides.
+        written_out = _key_variants(key)[0].endswith("_token")
+        return bool(value) and (written_out or is_secret_value(key, value, quoted=True))
     return isinstance(value, list | dict) and bool(value)
 
 
@@ -499,7 +505,7 @@ def _key_rule_masks_value(key: str, value: Any, rule: int, *, for_query: bool) -
         return True
     if rule == 4:
         return _credential_suffix_value_is_sensitive(value)
-    return _token_suffix_value_is_sensitive(key, value)
+    return for_query or _token_suffix_value_is_sensitive(key, value)
 
 
 def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -> bool:

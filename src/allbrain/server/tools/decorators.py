@@ -101,7 +101,8 @@ def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolRes
     def wrapper(*args: Any, **kwargs: Any) -> ToolResult:
         try:
             result = func(*args, **kwargs)
-            return result.model_copy(update={"data": redact_strings(result.data)})
+            texts = {name: value for name, value in result if name not in ("ok", "error_code")}
+            return result.model_copy(update=redact_strings(texts))
         except Exception as exc:
             mapped = _client_error_result(exc)
             if mapped is not None:

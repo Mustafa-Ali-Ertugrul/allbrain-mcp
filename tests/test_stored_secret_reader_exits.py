@@ -22,6 +22,7 @@ from allbrain.models.entities import (
     ApprovalCheckpointRecord,
     Event,
     MemoryRecord,
+    PathLockRecord,
 )
 from allbrain.server.prompts import register_prompts
 from allbrain.server.resources import _event_by_id, _git_fingerprint, _session_summary, _tasks_graph
@@ -330,6 +331,39 @@ def test_claude_hook_pre_edit_warning_masks_legacy_secret(tmp_path: Path) -> Non
     text = json.dumps(result)
     assert "additionalContext" in text
     assert SECRET not in text
+
+
+def test_claude_hook_lock_denial_masks_quoted_legacy_secret(tmp_path: Path) -> None:
+    db_file = tmp_path / "coord.db"
+    project = tmp_path / "proj"
+    project.mkdir()
+    _claude_hook(
+        db_file, ["session-start"], {"session_id": "s1", "cwd": str(project), "hook_event_name": "SessionStart"}
+    )
+    engine = create_engine_for_path(db_file)
+    try:
+        repo = BrainRepository(engine, owns_engine=False)
+        repo.collab.claim_paths(project_path=project, owner_agent="other", paths=["a.py"])
+        with open_write_session(engine) as db:
+            lock = db.exec(select(PathLockRecord)).one()
+            lock.owner_agent = f'agent dbPassword="{SECRET}"'
+            db.add(lock)
+            db.commit()
+    finally:
+        engine.dispose()
+    result = _claude_hook(
+        db_file,
+        ["pre-edit"],
+        {
+            "session_id": "s1",
+            "cwd": str(project),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(project / "a.py")},
+        },
+    )
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "a.py" in json.dumps(result)
+    assert SECRET not in json.dumps(result)
 
 
 def test_commit_detail_masks_legacy_secret() -> None:

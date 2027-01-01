@@ -10,8 +10,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from allbrain.models.entities import Event
+from allbrain.models.schemas import ToolResult
+from allbrain.security import redaction
 from allbrain.security.redaction import MASK, sanitize_payload, sanitize_text
+from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.storage.database import open_session
 from tests._helpers import make_context
 
@@ -234,3 +239,49 @@ def test_suffix_containers_are_masked_when_an_event_is_written(tmp_path: Path) -
             assert "abc123" not in row.payload_json
     finally:
         context.repository.close()
+
+
+def test_every_text_field_of_a_tool_result_is_masked() -> None:
+    class _WithReason(ToolResult):
+        reason: dict[str, str]
+
+    @handle_tool_errors
+    def tool() -> ToolResult:
+        return _WithReason(
+            ok=True,
+            error="dbPassword=Zx81-fake-value",
+            error_code="busy",
+            reason={"assigned_to": "agent dbPassword=Zx81-fake-value"},
+        )
+
+    answer = tool()
+    assert "Zx81-fake-value" not in answer.model_dump_json()
+    assert (answer.ok, answer.error_code, answer.data) == (True, "busy", None)
+
+
+def test_patterns_reloaded_while_the_plan_is_built_are_not_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    custom = (re.compile(r"CUSTOMB_[0-9]{8}"), "custom_b")
+
+    class _ReloadedAfterRead(list):
+        def __iter__(self):
+            yield from super().__iter__()
+            if custom not in self:
+                self.append(custom)  # what another thread can do right after the plan has read the list
+
+    monkeypatch.setattr(redaction, "SECRET_PATTERNS", _ReloadedAfterRead(redaction._BUILTIN_SECRET_PATTERNS))
+    monkeypatch.setattr(redaction, "_PATTERN_PLAN", None)
+    sanitize_text("clean")
+    assert sanitize_text("leak CUSTOMB_12345678 here") == f"leak {MASK} here"
+
+
+def test_token_names_in_urls_and_login_token_fields_are_always_masked() -> None:
+    url = "https://api.example.com/v1?api_token={}&page=2&sort=asc"
+    assert sanitize_text(url.format("tok123456")) == url.format(MASK)
+    assert sanitize_text("https://api.example.com/v1?session_token=tokFake99").endswith(f"session_token={MASK}")
+    names = ("my_auth_token", "user_refresh_token", "githubAccessToken", "api_token")
+    assert sanitize_payload(dict.fromkeys(names, "abc12345")) == dict.fromkeys(names, MASK)
+    for value in ("7766554433221100", "mysecrettokenphrase", "x1"):
+        assert sanitize_payload({"otp_token": value}) == {"otp_token": MASK}
+    assert sanitize_payload({"themeToken": "dark", "otp_token": ""}) == {"themeToken": "dark", "otp_token": ""}
+    counters = {"max_token": 4096, "next_page_token": "abc12345", "input_token": 1200}
+    assert sanitize_payload(counters) == counters

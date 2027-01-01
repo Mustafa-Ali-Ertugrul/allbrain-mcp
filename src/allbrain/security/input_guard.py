@@ -202,8 +202,9 @@ def _hidden_match_spans(reading: str, origins: list[int]) -> list[tuple[int, int
     for start, end in _hidden_pattern_segments(reading):
         chars = list(reading[start:end])
         sources: list[int | None] = list(origins[start:end])
+        joined = reading[start:end]
         for pattern in PROMPT_INJECTION_PATTERNS:
-            matches = list(pattern.finditer("".join(chars)))
+            matches = list(pattern.finditer(joined))
             if not matches:
                 continue
             next_chars: list[str] = []
@@ -221,6 +222,7 @@ def _hidden_match_spans(reading: str, origins: list[int]) -> list[tuple[int, int
             next_chars.extend(chars[last:])
             next_sources.extend(sources[last:])
             chars, sources = next_chars, next_sources
+            joined = "".join(chars)
     return spans
 
 
