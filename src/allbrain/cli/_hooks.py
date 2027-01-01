@@ -88,7 +88,7 @@ def parse_hook_payload(json_input: str | None) -> dict[str, Any]:
     elif sys.stdin is not None and not sys.stdin.isatty():
         try:
             raw = sys.stdin.read().strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raw = ""
     if not raw:
         return {}

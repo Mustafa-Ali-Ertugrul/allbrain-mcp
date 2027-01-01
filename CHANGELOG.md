@@ -47,6 +47,9 @@ No database migration. The next automatic snapshot (at the latest after about te
 - Masking finds an assignment inside another one (`note=password=...`), stays fast on very long texts, and hidden instructions are masked in place without changing the rest of the text.
 - Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
 - The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.
+- When the project folder or its `.git` disappears during a session, no false "deleted" events are written; when it is back, the real changes are recorded.
+- A git program that never answers no longer blocks the start of the server; it then works as on a computer without git.
+- Claude Code hooks treat input that is not valid UTF-8 like other broken input instead of ending with a traceback.
 - When git fails or runs out of time while changes are recorded, no false "deleted" or "added" events are written; the last complete state is kept and the next complete read records the real changes.
 - Session start, work summaries and other reads that need several git commands share one 10-second limit.
 - Claude session-start hook: a failed read is no longer reported as "no open tasks", stored text and tracebacks stay out of stderr, and the hook no longer runs git.

@@ -17,39 +17,17 @@ from typing import Any
 from allbrain.config import canonicalize_project_path
 from allbrain.security.redaction import sanitize_text
 
-os.environ.setdefault("GIT_PYTHON_REFRESH", "quiet")  # GitPython must import without a git program
-from git import InvalidGitRepositoryError, NoSuchPathError, Repo  # noqa: E402
-from git.exc import GitCommandError  # noqa: E402
-
 GIT_COMMAND_TIMEOUT_SECONDS = 10
+GIT_PYTHON_PROBE_TIMEOUT_SECONDS = 3
 _GIT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("allbrain_git_deadline", default=None)
 
 
-class GitCommandTimeoutError(GitCommandError):
-    """A git command exceeded its limit or the shared time budget was spent."""
+class _GitImportProbeError(Exception):
+    """Raised by the git process runner while GitPython has not been imported yet."""
 
 
-@contextlib.contextmanager
-def git_time_budget(seconds: float | None = None) -> Iterator[None]:
-    total = GIT_COMMAND_TIMEOUT_SECONDS if seconds is None else seconds
-    deadline = time.monotonic() + total
-    current = _GIT_DEADLINE.get()
-    if current is not None:
-        deadline = min(current, deadline)
-    token = _GIT_DEADLINE.set(deadline)
-    try:
-        yield
-    finally:
-        _GIT_DEADLINE.reset(token)
-
-
-def fingerprint_is_complete(fingerprint: Any) -> bool:
-    """Old fingerprints without the mark count as complete."""
-    return not isinstance(fingerprint, dict) or fingerprint.get("complete", True) is not False
-
-
-def _git_failed_with_status(exc: GitCommandError, status: int) -> bool:
-    return isinstance(exc.status, int) and exc.status == status
+_GIT_PROCESS_ERROR: type[Exception] = _GitImportProbeError
+_GIT_PROCESS_TIMEOUT: type[Exception] = _GitImportProbeError
 
 
 def _windows_job(process: subprocess.Popen[bytes]) -> tuple[Any, Any] | None:
@@ -111,7 +89,7 @@ def _run_git_process(
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise GitCommandTimeoutError(argv, f"timeout after {effective_timeout:g} seconds", None)
+            raise _GIT_PROCESS_TIMEOUT(argv, f"timeout after {effective_timeout:g} seconds", None)
         effective_timeout = min(effective_timeout, remaining)
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -129,7 +107,7 @@ def _run_git_process(
             **kwargs,
         )
     except OSError as exc:
-        raise GitCommandError(argv, 127, str(exc)) from exc
+        raise _GIT_PROCESS_ERROR(argv, 127, str(exc)) from exc
     job = _windows_job(process)
     try:
         try:
@@ -139,7 +117,7 @@ def _run_git_process(
             _end_process_tree(process, job)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 stdout, stderr = process.communicate(timeout=1)
-            raise GitCommandTimeoutError(argv, f"timeout after {effective_timeout:g} seconds", stderr) from exc
+            raise _GIT_PROCESS_TIMEOUT(argv, f"timeout after {effective_timeout:g} seconds", stderr) from exc
         except BaseException:
             _end_process_tree(process, job)
             raise
@@ -147,6 +125,86 @@ def _run_git_process(
         if job is not None:
             job[0].CloseHandle(job[1])
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _git_executable_for_import() -> str:
+    return os.environ.get("GIT_PYTHON_GIT_EXECUTABLE") or "git"
+
+
+def _git_answers_for_import() -> bool:
+    try:
+        completed = _run_git_process(
+            [_git_executable_for_import(), "version"],
+            cwd=None,
+            env=dict(os.environ),
+            timeout=GIT_PYTHON_PROBE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return False
+    return completed.returncode == 0
+
+
+def _missing_git_executable() -> str:
+    candidate = Path(__file__).resolve().with_name("_allbrain_git_unavailable_")
+    while candidate.exists():
+        candidate = candidate.with_name(f"{candidate.name}_")
+    return str(candidate)
+
+
+@contextlib.contextmanager
+def _gitpython_import_environment(git_answers: bool) -> Iterator[None]:
+    """Point GitPython away from a hanging or missing git only while it is imported."""
+    saved = {key: os.environ.get(key) for key in ("GIT_PYTHON_GIT_EXECUTABLE", "GIT_PYTHON_REFRESH")}
+    try:
+        if git_answers:
+            if saved["GIT_PYTHON_REFRESH"] is None:
+                os.environ["GIT_PYTHON_REFRESH"] = "quiet"
+        else:
+            os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = _missing_git_executable()
+            os.environ["GIT_PYTHON_REFRESH"] = "quiet"
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+with _gitpython_import_environment(_git_answers_for_import()):
+    from git import InvalidGitRepositoryError, NoSuchPathError, Repo  # noqa: E402
+    from git.exc import GitCommandError  # noqa: E402
+
+
+class GitCommandTimeoutError(GitCommandError):
+    """A git command exceeded its limit or the shared time budget was spent."""
+
+
+_GIT_PROCESS_ERROR = GitCommandError
+_GIT_PROCESS_TIMEOUT = GitCommandTimeoutError
+
+
+@contextlib.contextmanager
+def git_time_budget(seconds: float | None = None) -> Iterator[None]:
+    total = GIT_COMMAND_TIMEOUT_SECONDS if seconds is None else seconds
+    deadline = time.monotonic() + total
+    current = _GIT_DEADLINE.get()
+    if current is not None:
+        deadline = min(current, deadline)
+    token = _GIT_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _GIT_DEADLINE.reset(token)
+
+
+def fingerprint_is_complete(fingerprint: Any) -> bool:
+    """Old fingerprints without the mark count as complete."""
+    return not isinstance(fingerprint, dict) or fingerprint.get("complete", True) is not False
+
+
+def _git_failed_with_status(exc: GitCommandError, status: int) -> bool:
+    return isinstance(exc.status, int) and exc.status == status
 
 
 def _git_version_tuple(env: dict[str, str]) -> tuple[int, int]:
@@ -600,7 +658,7 @@ class GitBrain:
         with git_time_budget():
             before = baseline or {"files": {}, "head": None}
             after = current or self.build_fingerprint()
-            if not fingerprint_is_complete(before) or not fingerprint_is_complete(after):
+            if not _fingerprints_comparable(before, after):
                 return None
             before_files = dict(before.get("files") or {})
             after_files = dict(after.get("files") or {})
@@ -895,6 +953,13 @@ class GitBrain:
             risk = "medium"
 
         return {"intent": intent, "risk": risk, "files": files}
+
+
+def _fingerprints_comparable(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Both fingerprints are complete and a repository baseline is not compared with a missing repository."""
+    if not fingerprint_is_complete(before) or not fingerprint_is_complete(after):
+        return False
+    return not (before.get("is_repo") is True and after.get("is_repo") is False)
 
 
 def _classify_path_change(
