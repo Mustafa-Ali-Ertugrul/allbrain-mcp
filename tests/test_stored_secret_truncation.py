@@ -40,7 +40,8 @@ _shifts = range(-40, 6)
 
 
 def _assert_clean(text: str) -> None:
-    for marker in ("Zx81", "sk-ant-", "s9k2x", "54321", "p9x", "887766"):
+    # No marker made only of digits: answers hold timestamps with microseconds.
+    for marker in ("Zx81", "sk-ant-", "s9k2x", "p9x"):
         assert marker not in text, f"{marker!r} leaked in {text[:240]!r}"
 
 
@@ -137,6 +138,7 @@ def test_payload_preview_masks_reviewer_cases() -> None:
     )
     assert short_values is not None
     _assert_clean(short_values)
+    assert "54321" not in short_values and "887766" not in short_values
     assert short_values.count("********") >= 4
 
     pad = _PREVIEW_MAX_CHARS - len("note=") - 19
