@@ -661,6 +661,7 @@ def _retrieve_event_memories(
     file_path: str | None,
     since_dt: datetime | None,
     include_embeddings: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], str, bool]:
     backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
     if backend not in {"lexical", "dense"}:
@@ -678,6 +679,7 @@ def _retrieve_event_memories(
             types=event_types,
             limit=limit,
             exclude_unsafe_summaries=True,
+            _session_safety=session_safety,
         )
         items = MemoryBuilder().build(events)
     retriever = MemoryRetriever(
@@ -847,6 +849,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     again with the question in both languages in one query. ``outcome_hints``
     covers both sources once per record.
     """
+    session_safety = kwargs.pop("_session_safety", None)
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
     durable_hits = _search_durable_memories(
@@ -872,6 +875,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         file_path=opts["file_path"],
         since_dt=opts["since_dt"],
         include_embeddings=opts["include_embeddings"],
+        session_safety=session_safety,
     )
     merged_workflows = _merge_workflow_results(durable_hits, event_workflows, opts["top_k"])
     search = _search_diagnostics(

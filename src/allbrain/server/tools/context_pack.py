@@ -13,7 +13,7 @@ from allbrain.core.tokens import estimate_tokens
 from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
-from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.decorators import cache_project_lookups, handle_tool_errors
 from allbrain.server.tools.knowledge_graph import capture_knowledge_graph
 from allbrain.server.tools.memory import retrieve_memory_impl
 from allbrain.server.tools.projections import build_resume_point, shorten
@@ -288,6 +288,7 @@ def _load_recent_events(
     cutoff: datetime,
     event_limit: int,
     exclude_audit: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> tuple[list[Any], bool]:
     exclude_types = set(_AUDIT_EVENT_TYPES | _PLUMBING_EVENT_TYPES) if exclude_audit else None
     chronological = context.repository.list_visible_events(
@@ -296,6 +297,7 @@ def _load_recent_events(
         exclude_types=exclude_types,
         limit=event_limit,
         exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     if any(getattr(event, "source", None) != "git_observer" for event in chronological):
         return list(reversed(chronological)), False
@@ -305,6 +307,7 @@ def _load_recent_events(
         exclude_types=exclude_types,
         limit=fallback_limit,
         exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     meaningful = [event for event in fallback_pool if getattr(event, "source", None) != "git_observer"]
     if meaningful:
@@ -342,6 +345,7 @@ def _load_file_events(
     event_limit: int,
     exclude_audit: bool,
     window_fallback: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> list[Any]:
     exclude_types = set(_AUDIT_EVENT_TYPES) if exclude_audit else None
     events = context.repository.list_visible_events(
@@ -350,6 +354,7 @@ def _load_file_events(
         exclude_types=exclude_types,
         limit=_file_history_scan_limit(event_limit),
         exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     return [event for event in events if getattr(event, "file_path", None)]
 
@@ -940,6 +945,7 @@ def _collect_signal_fields(
 
 
 @handle_tool_errors
+@cache_project_lookups
 def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = GraphContextPackInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -951,11 +957,13 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         full_history=True,
         exclude_audit=data.exclude_audit,
     )
+    session_safety: dict[int, bool] = {}
     events, window_fallback = _load_recent_events(
         context,
         cutoff=cutoff,
         event_limit=data.event_limit,
         exclude_audit=data.exclude_audit,
+        session_safety=session_safety,
     )
     resume = resume_project_impl(
         context, detail="slim", include_git=data.include_git, use_snapshot=True, limit=data.limit
@@ -972,6 +980,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         top_k=data.top_k,
         scope=mem_scope,
         include_embeddings=False,
+        _session_safety=session_safety,
     )
     session_pool_limit = max(data.session_limit, data.session_detail_limit)
     session_pool = build_session_report(
@@ -996,6 +1005,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         event_limit=data.event_limit,
         exclude_audit=data.exclude_audit,
         window_fallback=window_fallback,
+        session_safety=session_safety,
     )
     staleness = _build_staleness(
         source_events=events,

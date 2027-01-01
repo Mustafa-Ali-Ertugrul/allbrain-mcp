@@ -137,6 +137,17 @@ def _handoff_note(event: EventRead) -> dict[str, Any]:
     return {key: value for key, value in note.items() if value is not None}
 
 
+def _copy_task_for_write(task: dict[str, Any]) -> dict[str, Any]:
+    """Copy only the containers a handler can change; untouched tasks keep sharing their base state."""
+    copied = dict(task)
+    for key, value in task.items():
+        if isinstance(value, list):
+            copied[key] = list(value)
+        elif isinstance(value, dict):
+            copied[key] = deepcopy(value)
+    return copied
+
+
 class TaskStateReducer:
     """Reducer for building task state from event history.
 
@@ -185,12 +196,21 @@ class TaskStateReducer:
         return self._finalize(**state)
 
     def apply_events(self, base_state: dict[str, Any], events: list[EventRead]) -> dict[str, Any]:
+        tasks = dict(base_state.get("tasks", {}))
         state = {
-            "tasks": deepcopy(base_state.get("tasks", {})),
-            "dependencies": deepcopy(base_state.get("dependencies", [])),
-            "handoffs": deepcopy(base_state.get("handoffs", [])),
+            "tasks": tasks,
+            "dependencies": list(base_state.get("dependencies", [])),
+            "handoffs": list(base_state.get("handoffs", [])),
         }
+        copied: set[str] = set()
         for event in events:
+            if event.type in TASK_EVENT_TYPES:
+                task_id = event.payload.get("task_id")
+                if isinstance(task_id, str) and task_id and task_id not in copied:
+                    task = tasks.get(task_id)
+                    if isinstance(task, dict):
+                        tasks[task_id] = _copy_task_for_write(task)
+                    copied.add(task_id)
             self.apply_event(state, event)
         return self._finalize(**state)
 

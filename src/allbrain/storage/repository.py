@@ -246,6 +246,7 @@ class BrainRepository:
         limit: int = 50,
         exclude_unsafe_summaries: bool = False,
         _session: DbSession | None = None,
+        _session_safety: dict[int, bool] | None = None,
     ) -> list[EventRead]:
         return self.events.list_visible_events(
             project_path=project_path,
@@ -258,6 +259,7 @@ class BrainRepository:
             limit=limit,
             exclude_unsafe_summaries=exclude_unsafe_summaries,
             _session=_session,
+            _session_safety=_session_safety,
         )
 
     def list_events_paginated(

@@ -72,6 +72,19 @@ def _is_database_busy(exc: Exception) -> bool:
     return type(exc).__name__ == "OperationalError" and "database is locked" in str(exc)
 
 
+def cache_project_lookups(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Reuse project path and row lookups for the duration of one tool call."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from allbrain.storage.project_repository import project_lookup_cache
+
+        with project_lookup_cache():
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
 def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
     """Standardize error handling for all MCP tool implementations.
 

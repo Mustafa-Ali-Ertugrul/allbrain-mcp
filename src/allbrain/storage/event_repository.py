@@ -627,16 +627,16 @@ class EventRepository:
             )
             tainted: set[int] = set()
             if valid_sessions:
-                statement = (
-                    select(Event.id, Event.session_id, Event.payload_json)
-                    .where(
-                        Event.project_id == project_id,
-                        _active_clause(db),
-                        col(Event.session_id).in_(valid_sessions),
-                    )
-                    .execution_options(yield_per=500)
+                statement = select(Event.id, Event.session_id, Event.payload_json).where(
+                    Event.project_id == project_id,
+                    _active_clause(db),
+                    col(Event.session_id).in_(valid_sessions),
                 )
-                for event_id, session_id, payload_json in db.exec(statement):
+                if self.engine.dialect.name == "sqlite":
+                    statement = statement.where(func.instr(col(Event.payload_json), '"quarantined"') > 0)
+                else:
+                    statement = statement.where(col(Event.payload_json).like('%"quarantined"%'))
+                for event_id, session_id, payload_json in db.exec(statement.execution_options(yield_per=500)):
                     if event_id not in promoted_ids and is_quarantined(_loads_json(payload_json)):
                         tainted.add(session_id)
             session_safety.update(
@@ -660,6 +660,7 @@ class EventRepository:
         limit: int = 50,
         exclude_unsafe_summaries: bool = False,
         _session: DbSession | None = None,
+        _session_safety: dict[int, bool] | None = None,
     ) -> list[EventRead]:
         if limit < 1:
             raise UserInputError("limit must be positive")
@@ -668,7 +669,7 @@ class EventRepository:
             return []
         promoted_ids = self.get_promoted_event_ids(project_path=project_path, _session=_session)
         visible: list[EventRead] = []
-        session_safety: dict[int, bool] = {}
+        session_safety: dict[int, bool] = _session_safety if _session_safety is not None else {}
         position: int | None = None
         batch_size = max(100, min(limit, 500))
         with read_session(self.engine, _session) as db:

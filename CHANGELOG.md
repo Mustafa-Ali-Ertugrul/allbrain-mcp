@@ -19,7 +19,7 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Notes tied to a task:** `remember` takes `task_id`; `get_context_pack` shows these notes first when the task is continued.
 - **Task kind `bugfix`**, and the allowed kinds of `create_task`, `update_task` and `remember` are part of the tool schema.
 - **Edited events are noticed:** every new event carries a digest of its own fields. `allbrain doctor --verify-integrity` lists events whose stored fields no longer match (`row_mismatches`). This finds careless edits, not someone who recomputes the hashes. `allbrain doctor` also warns about rows that point to missing rows.
-- **Why a memory ranks where it does:** `retrieve_memory` returns `relevance`, the number that decides the order.
+- **Why a memory ranks where it does:** `retrieve_memory` returns `relevance` for finished work and failures, the number that decides their order. Saved notes (`memories`) are ordered by `score`.
 - **Formula or history:** the simulation, scenario, planning and ranking tools return `basis`; `default_formula` means that the numbers come from fixed rules and not from your event log.
 - **Installer switches on Windows:** `install-mcp.ps1` accepts `-Hooks`, `-Portable` and `-ToolProfile`.
 
@@ -30,7 +30,7 @@ No database migration. The next automatic snapshot (at the latest after about te
   - `assign_task` and `handoff_task` describe the assignment once, in `assignment`, and no longer repeat it in the returned events.
   - `retrieve_memory` names the 3 newest source events of a hit; `source_event_count` has the total when there are more.
   - `get_context_pack` leaves queue, lease and selection bookkeeping out of `recent_events` (`exclude_audit=false` shows it), shows payload previews for the 10 newest events, 3 events per file and the 5 newest completed tasks, cuts long memory texts, and omits fields without a value in its event lists.
-- **Finished queue tasks can be reopened:** `update_task` and `assign_task` on a finished task put its queue row back, and `claim_task` with a `task_id` takes a task that another event reopened. Before, the answer was `not_queued` and nobody could claim it.
+- **Finished queue tasks can be reopened:** `update_task` on a finished task and `assign_task` on a failed or reopened one put its queue row back, and `claim_task` with a `task_id` takes a task that another event reopened. Before, the answer was `not_queued` and nobody could claim it.
 - **A returned task stays with its owner:** after `fail_task(requeue=true)` only the owner (or the shared pool) can take the task; `rescue_expired` is for leases that ran out.
 - **`claim_task` names the reason** also when called without a `task_id`, for example `waiting_for_dependencies`, if there are tasks for the agent but none can be claimed.
 - **Conflicts only when they are recent:** a conflict takes over the next step only when it is at most 24 hours older than the newest event, and `resume_point` is always there. `resume_project` looks for conflicts in the newest 1,000 relevant events; `detail="full"` still reads the whole history.
@@ -47,6 +47,7 @@ No database migration. The next automatic snapshot (at the latest after about te
 - Masking finds an assignment inside another one (`note=password=...`), stays fast on very long texts, and hidden instructions are masked in place without changing the rest of the text.
 - Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
 - The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.
+- `resume_project` and `get_context_pack` read each row once per call and copy only the tasks that changed, so that the new fields do not make them slower than in 1.2.1.
 - When the project folder or its `.git` disappears during a session, no false "deleted" events are written; when it is back, the real changes are recorded.
 - A git program that never answers no longer blocks the start of the server; it then works as on a computer without git.
 - Claude Code hooks treat input that is not valid UTF-8 like other broken input instead of ending with a traceback.
@@ -81,7 +82,7 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **One session summary:** a session closed by several callers or a hook gets exactly one summary; a call after `close_session` starts a new session with its own session-start event and git baseline.
 - **Git commands have a time limit:** a git command that runs longer than 10 seconds is stopped with an error instead of blocking the call.
 - **Finished steps stay finished:** reopening a task does not reopen a completed step while another step of the same task is open.
-- **`handoff_task` checks every step's lease:** a handoff is refused while any step of the task has an unexpired lease.
+- **`handoff_task` checks every step's lease:** a handoff is refused while another agent holds an unexpired lease on any step of the task.
 - **Credential names in any spelling:** `dbPassword`, `PGPASSWORD`, `passPhrase` and similar names are masked, and every tool answer masks credentials stored by older versions.
 
 ### Removed

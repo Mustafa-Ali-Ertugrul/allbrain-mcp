@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlmodel import col, select
 
 from allbrain.models.entities import Event
@@ -31,7 +31,7 @@ from allbrain.server.tools._shared import (
 )
 from allbrain.server.tools._snapshot import snapshot_to_dict
 from allbrain.server.tools._tasks import semantic_event_count
-from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.decorators import cache_project_lookups, handle_tool_errors
 from allbrain.server.tools.events import _AUDIT_EVENT_TYPES
 from allbrain.server.tools.projections import (
     apply_canonical_task_view,
@@ -98,40 +98,43 @@ def _extract_valid_summary_source_id(
     return source_id
 
 
+def _has_quarantine_marker(payload: Any) -> bool:
+    """Match the old SQL check: ``_meta.quarantined`` exists and is not JSON null."""
+    if not isinstance(payload, dict):
+        return False
+    meta = payload.get("_meta")
+    return isinstance(meta, dict) and "quarantined" in meta and meta["quarantined"] is not None
+
+
 def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapshot: Any):
     from allbrain.storage._json import loads as loads_json
     from allbrain.storage.database import open_session
 
     with open_session(context.repository.engine) as db:
-        has_quarantined = (
-            db.exec(
-                select(Event.id)
-                .where(
-                    Event.project_id == project_id,
-                    Event.status == "active",
-                    func.json_extract(col(Event.payload_json), "$._meta.quarantined").is_not(None),
-                )
-                .limit(1)
-            ).first()
-            is not None
-        )
-        if has_quarantined:
-            return None
-        summary_rows = db.exec(
-            select(Event.session_id, Event.payload_json).where(
+        candidate_rows = db.exec(
+            select(Event.session_id, Event.payload_json, Event.type).where(
                 Event.project_id == project_id,
                 Event.status == "active",
-                func.lower(col(Event.type)) == "session_summary",
+                or_(
+                    func.lower(col(Event.type)) == "session_summary",
+                    func.instr(col(Event.payload_json), '"quarantined"') > 0,
+                ),
             )
         ).all()
+        summary_rows: list[tuple[Any, Any]] = []
+        for row_session_id, payload_json, event_type in candidate_rows:
+            try:
+                payload = loads_json(payload_json)
+            except Exception:
+                return None
+            if _has_quarantine_marker(payload):
+                return None
+            if str(event_type).lower() == "session_summary":
+                summary_rows.append((row_session_id, payload))
         valid_sessions: set[int | None] = set()
         if summary_rows:
             valid_sessions = set(db.exec(select(SessionRecord.id).where(SessionRecord.project_id == project_id)).all())
-            for row_session_id, payload_json in summary_rows:
-                try:
-                    payload = loads_json(payload_json)
-                except Exception:
-                    return None
+            for row_session_id, payload in summary_rows:
                 if _extract_valid_summary_source_id(payload, row_session_id, valid_sessions) is None:
                     return None
 
@@ -238,6 +241,7 @@ def _deduplicate_full_resume(resume: dict[str, Any]) -> dict[str, Any]:
 
 
 @handle_tool_errors
+@cache_project_lookups
 def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     kwargs.pop("project_path", None)  # backward compat
     data = ResumeProjectInput.model_validate(kwargs)

@@ -184,15 +184,18 @@ def _snapshot_is_stale_in_session(snapshot: Snapshot, db: DbSession) -> bool:
             return True
         cursor_position = cursor[1]
 
-    aborted_count = int(
-        db.exec(
-            select(func.count(col(Event.id))).where(
-                Event.project_id == snapshot.project_id,
-                Event.status == "aborted",
-                col(Event.stream_position) <= cursor_position,
-            )
-        ).one()
-    )
+    aborted_count = 0
+    any_aborted = db.exec(select(Event.id).where(Event.status == "aborted").limit(1)).first()
+    if any_aborted is not None:
+        aborted_count = int(
+            db.exec(
+                select(func.count(col(Event.id))).where(
+                    Event.project_id == snapshot.project_id,
+                    Event.status == "aborted",
+                    col(Event.stream_position) <= cursor_position,
+                )
+            ).one()
+        )
     if snapshot.metadata.get("aborted_count_through_cursor") != aborted_count:
         return True
 

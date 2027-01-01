@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import os
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, inspect, text
 from sqlalchemy.engine import Engine
@@ -429,6 +433,32 @@ def _create_legacy_project(db: DbSession, canonical_path: str, key: str) -> Proj
     )
 
 
+_CALL_CACHE: ContextVar[dict[tuple[int, str, str], Any] | None] = ContextVar(
+    "allbrain_project_call_cache", default=None
+)
+
+
+@contextmanager
+def project_lookup_cache() -> Iterator[None]:
+    """Share project path and row lookups inside one tool call; the cache dies with the call."""
+    if _CALL_CACHE.get() is not None:
+        yield
+        return
+    token = _CALL_CACHE.set({})
+    try:
+        yield
+    finally:
+        _CALL_CACHE.reset(token)
+
+
+def _call_cache_key(project_path: str | Path | None) -> str | None:
+    if isinstance(project_path, str):
+        return project_path
+    if isinstance(project_path, Path):
+        return os.fspath(project_path)
+    return None
+
+
 class ProjectRepository:
     """Project-scoped storage: lookup/create projects and project-wide counts."""
 
@@ -443,13 +473,20 @@ class ProjectRepository:
 
     def resolve_project_path(self, project_path: str | Path | None) -> str:
         """Canonicalize *project_path* and map linked git worktrees to their main repo."""
+        cache = _CALL_CACHE.get()
+        raw = _call_cache_key(project_path)
+        cache_key = (id(self), "path", raw) if cache is not None and raw is not None else None
+        if cache is not None and cache_key is not None and cache_key in cache:
+            return cache[cache_key]
         canonical = _normalize_project_key(canonicalize_project_path(project_path))
         resolved = _resolve_worktree_project_path(canonical)
         if resolved != canonical:
             self._worktree_roots[canonical] = resolved
         elif canonical in self._worktree_roots and not os.path.lexists(os.path.join(canonical, ".git")):
             # The worktree was removed while this server still runs; its events stay with the main repository.
-            return self._worktree_roots[canonical]
+            resolved = self._worktree_roots[canonical]
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = resolved
         return resolved
 
     def get_or_create_project(self, db: DbSession, project_path: str | Path | None) -> Project:
@@ -517,9 +554,19 @@ class ProjectRepository:
     def get_project_by_path(
         self, project_path: str | Path | None, *, _session: DbSession | None = None
     ) -> Project | None:
+        cache = _CALL_CACHE.get()
+        raw = _call_cache_key(project_path)
+        cache_key = (id(self), "project", raw) if cache is not None and raw is not None and _session is None else None
+        if cache is not None and cache_key is not None:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
         canonical_path = self.resolve_project_path(project_path)
         with read_session(self.engine, _session) as db:
-            return resolve_project_by_key(db, canonical_path)
+            project = resolve_project_by_key(db, canonical_path)
+        if cache is not None and cache_key is not None and project is not None:
+            cache[cache_key] = project
+        return project
 
     def list_project_paths(self) -> list[str]:
         with open_session(self.engine) as db:

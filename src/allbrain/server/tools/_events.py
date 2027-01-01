@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import func, or_
+from sqlalchemy import bindparam, or_, text
 from sqlmodel import col, select
 
 from allbrain.domains.collaboration.conflict.detector import DETECTOR_EVENT_TYPES, SESSION_END_EVENT_TYPES
@@ -111,14 +111,30 @@ def _stored_types(event_types: set[str]) -> set[str]:
 
 def newest_activity_at(context: BrainContext, *, project_id: int, excluded_types: set[str]) -> datetime | None:
     """Return the time of the newest active event that is not one of the excluded types."""
+    excluded = sorted(_stored_types(excluded_types))
+    if context.repository.engine.dialect.name == "sqlite":
+        sql = (
+            # The unary + keeps SQLite on the created_at order; without that index it sorts instead of failing.
+            "SELECT created_at FROM event "
+            "WHERE +project_id = :project_id AND +status = 'active' "
+            "AND type NOT IN :excluded_types ORDER BY created_at DESC LIMIT 1"
+        )
+        statement = text(sql).bindparams(bindparam("excluded_types", expanding=True)).columns(Event.created_at)
+        with open_session(context.repository.engine) as db:
+            row = db.exec(statement, params={"project_id": project_id, "excluded_types": excluded}).first()
+        return None if row is None else row[0]
+    statement = (
+        select(Event.created_at)
+        .where(
+            Event.project_id == project_id,
+            Event.status == "active",
+            col(Event.type).not_in(excluded),
+        )
+        .order_by(col(Event.created_at).desc())
+        .limit(1)
+    )
     with open_session(context.repository.engine) as db:
-        return db.exec(
-            select(func.max(Event.created_at)).where(
-                Event.project_id == project_id,
-                Event.status == "active",
-                col(Event.type).not_in(_stored_types(excluded_types)),
-            )
-        ).one()
+        return db.exec(statement).first()
 
 
 def iter_event_pages_through_cursor(
