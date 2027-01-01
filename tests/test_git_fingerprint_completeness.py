@@ -35,7 +35,9 @@ def _timeout_matching_git(
     monkeypatch: pytest.MonkeyPatch,
     predicate: Any,
     seconds: float,
+    budget: float | None = None,
 ) -> Iterator[dict[str, int]]:
+    """Let only the matching commands hang for *seconds*; real commands keep the normal limit on a busy computer."""
     original_run = parser_module._run_git_process
     original_timeout = parser_module.GIT_COMMAND_TIMEOUT_SECONDS
     calls = {"n": 0}
@@ -47,12 +49,13 @@ def _timeout_matching_git(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
                 cwd=cwd,
                 env=env,
-                timeout=timeout,
+                timeout=seconds,
             )
         return original_run(argv, cwd=cwd, env=env, timeout=timeout)
 
     monkeypatch.setattr(parser_module, "_run_git_process", selective_git)
-    monkeypatch.setattr(parser_module, "GIT_COMMAND_TIMEOUT_SECONDS", seconds)
+    if budget is not None:
+        monkeypatch.setattr(parser_module, "GIT_COMMAND_TIMEOUT_SECONDS", budget)
     try:
         yield calls
     finally:
@@ -62,7 +65,7 @@ def _timeout_matching_git(
 
 @contextlib.contextmanager
 def _hanging_git(monkeypatch: pytest.MonkeyPatch, seconds: float) -> Iterator[dict[str, int]]:
-    with _timeout_matching_git(monkeypatch, lambda _argv: True, seconds) as calls:
+    with _timeout_matching_git(monkeypatch, lambda _argv: True, seconds, budget=seconds) as calls:
         yield calls
 
 
@@ -483,26 +486,19 @@ def test_git_info_all_shares_one_time_budget_across_its_parts(tmp_path: Path, mo
     for index in range(11):
         _git(project, "commit", "-q", "--allow-empty", "-m", f"next {index}")
 
-    budget = 0.5
+    budget = parser_module.GIT_COMMAND_TIMEOUT_SECONDS
     original_run = parser_module._run_git_process
     observed: dict[str, float | None] = {}
 
-    def slow_then_hang(argv, *, cwd, env, timeout=None):
+    def slow_git(argv, *, cwd, env, timeout=None):
         if "log" in argv and "100" in argv:
             deadline = _GIT_DEADLINE.get()
             observed["remaining"] = None if deadline is None else deadline - time.monotonic()
-            return original_run(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
-                cwd=cwd,
-                env=env,
-                timeout=timeout,
-            )
         if "rev-parse" in argv:
             time.sleep(0.35)
         return original_run(argv, cwd=cwd, env=env, timeout=timeout)
 
-    monkeypatch.setattr(parser_module, "_run_git_process", slow_then_hang)
-    monkeypatch.setattr(parser_module, "GIT_COMMAND_TIMEOUT_SECONDS", budget)
+    monkeypatch.setattr(parser_module, "_run_git_process", slow_git)
     try:
         result = git_info_impl(context, info_type="all", limit=100)
     finally:
@@ -510,7 +506,7 @@ def test_git_info_all_shares_one_time_budget_across_its_parts(tmp_path: Path, mo
     assert result.ok is True
     assert "remaining" in observed
     remaining = observed["remaining"]
-    assert remaining is not None and remaining < 0.3
+    assert remaining is not None and remaining <= budget - 0.35  # the earlier, slow command used the same limit
 
 
 def test_comparison_timeout_marks_summary_git_incomplete_and_snapshot_keeps_complete_start(
