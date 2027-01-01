@@ -116,4 +116,5 @@ def test_pack_captures_relation_window_before_subtool_audits(tmp_path: Path):
     graph = pack.data["knowledge_graph"]
     assert [edge["source_event_id"] for edge in graph["relations"]] == [saved.data["id"]]
     assert graph["event_limit"] == 3
-    assert graph["window_full"] is (len(visible) == 3)
+    assert graph["scan_mode"] == "full_history"
+    assert graph["window_full"] is False

@@ -10,7 +10,52 @@ from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, Me
 from allbrain.events import EventType
 from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
-from allbrain.orchestrator.task_state import TaskStateReducer
+from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
+
+MEMORY_EVENT_TYPES: frozenset[str] = frozenset(TASK_EVENT_TYPES) | frozenset(
+    {
+        EventType.SESSION_SUMMARY.value,
+        EventType.GOAL_SET.value,
+        EventType.EVIDENCE_RECORDED.value,
+        EventType.FINAL_DECISION_RECORDED.value,
+        EventType.SEMANTIC_CONCEPT_CREATED.value,
+        EventType.RECOMMENDATION_REJECTED.value,
+        EventType.FAILURE.value,
+        EventType.RUNTIME_FEEDBACK_RECORDED.value,
+        EventType.PREDICTION_ERROR_DETECTED.value,
+    }
+)
+# Explicit memory kinds that come from event types outside the default hit set.
+EXTRA_KIND_EVENT_TYPES: dict[str, frozenset[str]] = {
+    "collaboration": frozenset(
+        {
+            EventType.TEAM_CREATED.value,
+            EventType.COLLABORATION_STARTED.value,
+            EventType.COLLABORATION_COMPLETED.value,
+            EventType.COLLABORATION_FAILED.value,
+            EventType.DELEGATION_CREATED.value,
+            EventType.DELEGATION_COMPLETED.value,
+            EventType.DELEGATION_FAILED.value,
+            EventType.NEGOTIATION_STARTED.value,
+            EventType.NEGOTIATION_COMPLETED.value,
+            EventType.NEGOTIATION_TIMEOUT.value,
+            EventType.PROPOSAL_CREATED.value,
+            EventType.PROPOSAL_ACCEPTED.value,
+            EventType.PROPOSAL_REJECTED.value,
+            EventType.VOTE_CAST.value,
+            EventType.CONSENSUS_REACHED.value,
+            EventType.CONSENSUS_FAILED.value,
+            EventType.SUPERVISOR_INTERVENTION.value,
+        }
+    ),
+    "organizational_pattern": frozenset({EventType.ORGANIZATIONAL_PATTERN_DISCOVERED.value}),
+    "recommendation": frozenset({EventType.RECOMMENDATION_GENERATED.value}),
+    "governance_decision": frozenset({EventType.GOVERNANCE_DECISION_SYNTHESIZED.value}),
+    "alignment_report": frozenset({EventType.GOVERNANCE_ALIGNMENT_EVALUATED.value}),
+    "runtime_feedback": frozenset({EventType.RUNTIME_FEEDBACK_RECORDED.value}),
+    "prediction_error": frozenset({EventType.PREDICTION_ERROR_DETECTED.value}),
+    "file_modification": frozenset({EventType.FILE_MODIFIED.value}),
+}
 
 
 def _memory_status(status: Any) -> str:
@@ -170,6 +215,9 @@ class MemoryBuilder:
                 if event.type == closing_type:
                     return event
                 continue
+            if event.type in _TASK_CLOSING_EVENTS:
+                # The task was reopened: an earlier closing event is history, not the current outcome.
+                return None
             if event.type in _OUTCOME_EVENT_TYPES:
                 return event
             if event.type in _TASK_EVENT_BOUNDARIES:
@@ -179,7 +227,7 @@ class MemoryBuilder:
     def _latest_done(self, events: list[EventRead], session_id: int | None) -> str | None:
         """Return the latest done note from the current attempt's session."""
         for event in reversed(events):
-            if event.type in _ATTEMPT_START_EVENTS:
+            if event.type in _ATTEMPT_START_EVENTS or event.type in _TASK_CLOSING_EVENTS:
                 return None
             if session_id is not None and event.session_id != session_id:
                 continue
@@ -446,6 +494,7 @@ _TASK_EVENT_BOUNDARIES = {
 }
 _GOAL_EVENTS = {EventType.TASK_CREATED.value, EventType.TASK_STARTED.value, EventType.TASK_UPDATED.value}
 _CLOSING_EVENTS = {"success": EventType.TASK_COMPLETED.value, "failed": EventType.TASK_FAILED.value}
+_TASK_CLOSING_EVENTS = frozenset(_CLOSING_EVENTS.values())
 _OUTCOME_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,
     EventType.TASK_FAILED.value,

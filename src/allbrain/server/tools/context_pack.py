@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import Field
 
+from allbrain.core.tokens import estimate_tokens
 from allbrain.models.schemas import ContextPackInput, ToolResult
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
@@ -40,6 +40,8 @@ _EVIDENCE_EVENT_TYPES: frozenset[str] = frozenset({"task_completed", "evidence_r
 _PREVIEW_MAX_CHARS = 180
 _PREVIEWS = 10  # Only the newest events show their payload; list_events and get_event have the rest.
 _RESUME_TEXTS = frozenset({"goal", "blocked_reason", "next_step", "progress"})
+_MEMORY_EVENT_LIMIT = 2000
+_DEFAULT_LIMIT = ContextPackInput.model_fields["limit"].default
 
 
 class GraphContextPackInput(ContextPackInput):
@@ -398,8 +400,12 @@ def _refresh_returned_page_freshness(pack: dict[str, Any]) -> None:
     staleness["returned_event_count"] = len(returned)
 
 
+def _pack_text(pack: dict[str, Any]) -> str:
+    return json.dumps(pack, ensure_ascii=False, default=str)
+
+
 def _pack_size(pack: dict[str, Any]) -> int:
-    return len(json.dumps(pack, ensure_ascii=False, default=str))
+    return len(_pack_text(pack))
 
 
 _FILE_HISTORY_MAX_FILES = 8
@@ -745,18 +751,12 @@ _TRIM_STAGES = (
     _trim_stage_10_drop_locks,
 )
 
-_TOKEN_CHARS = 4
-
-
-def _estimate_tokens(size_chars: int) -> int:
-    return math.ceil(size_chars / _TOKEN_CHARS)
-
 
 def _sync_token_count(pack: dict[str, Any]) -> int:
     """Set ``token_count`` from the serialized pack size, including the field itself."""
     pack["token_count"] = 0
     for _ in range(8):
-        estimated = _estimate_tokens(_pack_size(pack))
+        estimated = estimate_tokens(_pack_text(pack))
         if estimated == pack["token_count"]:
             return estimated
         pack["token_count"] = estimated
@@ -946,7 +946,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     knowledge_graph = capture_knowledge_graph(
         context,
         limit=data.limit,
-        full_history=data.full_history,
+        full_history=True,
         exclude_audit=data.exclude_audit,
     )
     events, window_fallback = _load_recent_events(
@@ -962,10 +962,11 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     task = _resolve_task_focus(context, data.task_id, data.limit)
     query = _memory_query(explicit=data.query, task=task, project=project)
     mem_scope = "all" if data.include_global_memory else "project"
+    memory_limit = _MEMORY_EVENT_LIMIT if "limit" not in data.model_fields_set else data.limit
     memory = retrieve_memory_impl(
         context,
         query=query,
-        limit=data.limit,
+        limit=memory_limit,
         top_k=data.top_k,
         scope=mem_scope,
         include_embeddings=False,
@@ -1064,20 +1065,21 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
         selection bookkeeping out of ``recent_events``; its newest 10 entries show a
         payload preview. Long memory texts are cut; ``retrieve_memory`` returns them whole.
         """
-        result = get_context_pack_impl(
-            context,
-            task_id=task_id,
-            query=query,
-            window_hours=window_hours,
-            limit=limit,
-            include_git=include_git,
-            top_k=top_k,
-            event_limit=event_limit,
-            session_limit=session_limit,
-            session_detail_limit=session_detail_limit,
-            full_history=full_history,
-            max_tokens=max_tokens,
-            exclude_audit=exclude_audit,
-            include_global_memory=include_global_memory,
-        )
+        args: dict[str, Any] = {
+            "task_id": task_id,
+            "query": query,
+            "window_hours": window_hours,
+            "include_git": include_git,
+            "top_k": top_k,
+            "event_limit": event_limit,
+            "session_limit": session_limit,
+            "session_detail_limit": session_detail_limit,
+            "full_history": full_history,
+            "max_tokens": max_tokens,
+            "exclude_audit": exclude_audit,
+            "include_global_memory": include_global_memory,
+        }
+        if limit != _DEFAULT_LIMIT:
+            args["limit"] = limit
+        result = get_context_pack_impl(context, **args)
         return result.model_dump(mode="json")

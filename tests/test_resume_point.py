@@ -175,7 +175,7 @@ def test_a_small_budget_shortens_the_point_before_locks_go(context) -> None:
     before = json.dumps(pack["resume_point"])
     original = pack["resume_point"]
     pack["active_locks"] = [{"path_pattern": f"src/{n}.py", "owner_agent": "codex"} for n in range(3)]
-    trimmed = _trim_pack_to_budget(pack, 1150)
+    trimmed = _trim_pack_to_budget(pack, 1300)
 
     point = trimmed["resume_point"]
     assert "resume_point" in trimmed["trimmed_sections"]

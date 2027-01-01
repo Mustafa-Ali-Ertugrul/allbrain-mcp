@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from allbrain.core.tokens import estimate_tokens
 from allbrain.domains.collaboration.agents.adapter import AgentAdapter, ExecutionContext
 from allbrain.domains.collaboration.agents.definition import SafetyLimits
 from allbrain.domains.collaboration.workflow.models import SubtaskResult
@@ -57,8 +58,8 @@ def sanitize_task(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def estimate_input_tokens(text: str) -> int:
-    """Rough token estimation: ~4 chars per token."""
-    return max(1, len(text) // 4)
+    """Rough token estimation from the UTF-8 size."""
+    return max(1, estimate_tokens(text))
 
 
 class SafetyWrapper:

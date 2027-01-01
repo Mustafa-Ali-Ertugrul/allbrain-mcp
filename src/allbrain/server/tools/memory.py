@@ -16,6 +16,7 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
 from allbrain.domains.memory.memory.dense import load_local_encoder
+from allbrain.domains.memory.memory.memory_builder import EXTRA_KIND_EVENT_TYPES, MEMORY_EVENT_TYPES
 from allbrain.domains.memory.memory.memory_retriever import _SIMILAR_WORKFLOW_KINDS
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, _tokens, filter_query_tokens
 from allbrain.events import EventType
@@ -43,6 +44,19 @@ logger = logging.getLogger(__name__)
 _BUILD_MEMORY_MAX_ITEMS = 1000
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+_MEMORY_EVENT_KINDS = frozenset(
+    {
+        "workflow",
+        "failure_pattern",
+        "fallback_pattern",
+        "session",
+        "goal",
+        "decision",
+        "fact",
+        "rejected_alternative",
+        "runtime_final_decision",
+    }
+)
 _WEAK_MATCH_COVERAGE = 0.2
 _FEW_MATCHES_HINT = (
     "Few query words match the stored notes. If the query is in one language and the notes may be in another, search "
@@ -241,7 +255,7 @@ def _emit_memory_side_effects(
         )
         event_id = ev.id
     except Exception:
-        logger.debug("Lightweight memory event write failed", exc_info=True)
+        logger.warning("Lightweight memory event write failed", exc_info=True)
 
     if not quarantined:
         _auto_assert_memory_relations(context, record=record, session_id=session_id, now_iso=now_iso)
@@ -287,7 +301,7 @@ def _auto_assert_memory_relations(
                 agent_id=context.agent_name,
             )
     except Exception:
-        logger.debug("Best-effort KG relation assertion for memory failed", exc_info=True)
+        logger.warning("Best-effort KG relation assertion for memory failed", exc_info=True)
 
 
 def _retract_memory_relations(context: BrainContext, memory_id: str, *, session_id: int) -> None:
@@ -595,6 +609,18 @@ def _search_durable_memories(
     )[:top_k]
 
 
+def _memory_event_types(kind: str | None) -> set[str] | None:
+    """Return the event types that can produce the requested kind; an unknown kind reads every type."""
+    if kind is None:
+        return set(MEMORY_EVENT_TYPES)
+    extra = EXTRA_KIND_EVENT_TYPES.get(kind)
+    if extra is not None:
+        return set(MEMORY_EVENT_TYPES) | set(extra)
+    if kind in _MEMORY_EVENT_KINDS:
+        return set(MEMORY_EVENT_TYPES)
+    return None
+
+
 def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
     entry = dict(item)
     tags = item.get("tags")
@@ -636,13 +662,15 @@ def _retrieve_event_memories(
         raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
     if scope == "global":
         return [], [], backend, False
+    event_types = _memory_event_types(kind)
     if all_projects:
-        items = _memory_items_across_projects(context, limit, since=since_dt, file_path=file_path)
+        items = _memory_items_across_projects(context, limit, types=event_types, since=since_dt, file_path=file_path)
     else:
         events = context.repository.list_visible_events(
             project_path=context.project_path,
             since=since_dt,
             file_path=file_path,
+            types=event_types,
             limit=limit,
             exclude_unsafe_summaries=True,
         )
@@ -937,6 +965,7 @@ def _memory_items_across_projects(
     context: BrainContext,
     limit: int,
     *,
+    types: set[str] | None = None,
     since: datetime | None = None,
     file_path: str | None = None,
 ) -> list[MemoryItem]:
@@ -946,6 +975,7 @@ def _memory_items_across_projects(
         try:
             events = context.repository.list_visible_events(
                 project_path=path,
+                types=types,
                 since=since,
                 file_path=file_path,
                 limit=limit,

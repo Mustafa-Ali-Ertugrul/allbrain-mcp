@@ -5,6 +5,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from allbrain.core.tokens import estimate_tokens
 from allbrain.domains.collaboration.agents.adapter import ExecutionContext, RetryPolicy
 from allbrain.domains.collaboration.agents.learner import CapabilityLearner
 from allbrain.domains.collaboration.agents.metrics import ExecutionMetrics, MetricsCollector
@@ -85,8 +86,8 @@ class AgentRuntime:
             started_at=start,
             completed_at=completed,
             duration_ms=duration_ms,
-            input_tokens=len(str(task.get("goal") or "")) // 4,
-            output_tokens=len(result.output or "") // 4,
+            input_tokens=estimate_tokens(str(task.get("goal") or "")),
+            output_tokens=estimate_tokens(result.output or ""),
             cost_usd=float((result.metadata or {}).get("cost_usd", 0.0)),
             success=True,
         )

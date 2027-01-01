@@ -184,10 +184,10 @@ class MemoryRetriever:
 
         Kind priority, finished before open work, similarity, importance, and
         recency break remaining ties. ``score`` remains the cosine similarity
-        for backward compatibility and ``match_coverage`` is the share of
-        matched query words remaining after function words are dropped. The
-        list is not necessarily sorted by ``score`` because lexical relevance
-        takes precedence.
+        for backward compatibility, ``relevance`` is the number that orders the
+        list, and ``match_coverage`` is the share of matched query words
+        remaining after function words are dropped. The list is not necessarily
+        sorted by ``score`` because lexical relevance takes precedence.
         """
         target_kinds = kinds if kinds is not None else set(_SIMILAR_WORKFLOW_KINDS)
         return self._rank(
@@ -397,11 +397,12 @@ class MemoryRetriever:
             self._result(
                 item,
                 similarity,
+                relevance=relevance,
                 match_coverage=coverage,
                 why_matched=why,
                 include_embeddings=include_embeddings,
             )
-            for _, _, similarity, _, _, why, item, coverage in ranked[:top_k]
+            for relevance, _, similarity, _, _, why, item, coverage in ranked[:top_k]
         ]
 
     def _rank_dense(
@@ -475,6 +476,7 @@ class MemoryRetriever:
         item: MemoryItem,
         score: float,
         *,
+        relevance: float | None = None,
         match_coverage: float | None = None,
         why_matched: list[str] | None = None,
         include_embeddings: bool | None = None,
@@ -482,6 +484,7 @@ class MemoryRetriever:
         emit_embedding = self.include_embeddings if include_embeddings is None else include_embeddings
         data: dict[str, object] = item.to_dict(include_embedding=emit_embedding)
         data["score"] = score
+        data["relevance"] = score if relevance is None else relevance
         if match_coverage is not None:
             data["match_coverage"] = match_coverage
         if why_matched is not None:

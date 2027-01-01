@@ -64,6 +64,9 @@ def tokenize_code_aware(text_value: str) -> list[str]:
         for piece in chunk.split("_"):
             if not piece:
                 continue
+            if piece == piece.lower():  # no capital letter, so nothing to split
+                tokens.append(piece)
+                continue
             expanded = _CAMEL_BOUNDARY_2.sub(" ", _CAMEL_BOUNDARY_1.sub(r"\1 \2", piece))
             for part in expanded.split():
                 lowered = part.lower()
@@ -814,7 +817,6 @@ class MemoryRepository:
         unique_tokens: list[str],
         since_utc: datetime | None,
         now: datetime,
-        limit: int | None,
     ) -> tuple[list[MemoryRecord], dict[str, float] | None]:
         use_fts = bool(unique_tokens) and self._refresh_fts_index()
         with open_session(self.engine) as db:
@@ -844,7 +846,6 @@ class MemoryRepository:
                     statement.add_columns(hits.c.rank)
                     .join(hits, hits.c.memory_id == MemoryRecord.id)
                     .order_by(hits.c.rank)
-                    .limit(limit)
                 )
                 try:
                     rows = db.execute(ranked).all()
@@ -932,7 +933,6 @@ class MemoryRepository:
             unique_tokens=unique_tokens,
             since_utc=since_utc,
             now=now,
-            limit=None if file_filter else max(top_k * 25, 250),
         )
         if not candidates:
             return []
