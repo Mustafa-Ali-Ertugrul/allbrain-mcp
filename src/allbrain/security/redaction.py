@@ -236,10 +236,17 @@ _EMBEDDED_URL_USERINFO_RE = re.compile(
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
+def _key_variants(key: str) -> tuple[str, ...]:
+    """Plain lower-case and camel-split readings of a name; a secret name matches either."""
+    stripped = key.strip()
+    plain = re.sub(r"[-.\s]+", "_", stripped.lower())
+    split = re.sub(r"[-.\s]+", "_", _CAMEL_BOUNDARY_RE.sub("_", stripped).lower())
+    return (plain,) if plain == split else (plain, split)
+
+
 def _normalize_key(key: str) -> str:
     """Lowercase and map separators so header/query/camelCase variants match field rules."""
-    words = _CAMEL_BOUNDARY_RE.sub("_", key.strip())
-    return re.sub(r"[-.\s]+", "_", words.lower())
+    return _key_variants(key)[-1]
 
 
 def _matches_any_secret_pattern(value: Any) -> bool:
@@ -296,6 +303,11 @@ def _is_word_only_secret(name: str, value: str, key: str, *, quoted: bool) -> bo
     return bool((mixed and (quoted or env_name)) or (env_name and not quoted and not re.fullmatch(r"[A-Z_]+", value)))
 
 
+def _is_secret_name(name: str) -> bool:
+    """True when any reading of *name* ends like a credential field."""
+    return any(_SECRET_NAME_RE.search(form) and form not in _SAFE_KEY_DENYLIST for form in _key_variants(name))
+
+
 def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
     """Tell a credential from ordinary text, code and placeholders."""
     if len(value) < 6 or re.search(r"\s", value):
@@ -305,7 +317,7 @@ def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
     if not quoted and _REFERENCE_VALUE_RE.fullmatch(value):
         return False
     key = _normalize_key(name)
-    if key.endswith("token") and (len(value) < 12 or value.isdigit()):
+    if any(form.endswith("token") for form in _key_variants(name)) and (len(value) < 12 or value.isdigit()):
         return False  # page numbers, cursors and counters
     if re.search(r"\d", value) or re.search(r"[^\w.\-:/\\]", value):
         return True
@@ -319,12 +331,7 @@ def mask_assignments(text: str) -> str:
         value = match.group(group)
         if group == 6:
             value = value.rstrip(")]}>.:")
-        key = _normalize_key(name)
-        if (
-            key in _SAFE_KEY_DENYLIST
-            or not _SECRET_NAME_RE.search(key)
-            or not is_secret_value(name, value, quoted=group != 6)
-        ):
+        if not _is_secret_name(name) or not is_secret_value(name, value, quoted=group != 6):
             return match.group(0)
         start = match.start(group) - match.start()
         whole = match.group(0)
@@ -347,25 +354,28 @@ def redact_strings(value: Any) -> Any:
 def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -> bool:
     if not isinstance(key, str) or not key:
         return False
-    normalized = _normalize_key(key)
+    variants = _key_variants(key)
     # Value-based fallback for ambiguous generic keys like "key"/"keys":
     # These are too generic to flag by name alone, but if the value itself
     # matches a known secret pattern, the entire value should be masked.
-    if normalized in ("key", "keys"):
+    if any(form in ("key", "keys") for form in variants):
         return value is not None and _matches_any_secret_pattern(value)
-    if normalized in _SAFE_KEY_DENYLIST:
-        return False
-    if normalized == "token":
-        if for_query:
-            return True
-        return isinstance(value, str) and is_secret_value(key, value, quoted=True)
     names = _SENSITIVE_QUERY_NAMES if for_query else _SENSITIVE_FIELD_NAMES
-    if normalized in names:
-        return True
-    # Strip common header prefixes after normalize (x-api-key → x_api_key already).
-    if normalized.startswith("x_") and normalized[2:] in _SENSITIVE_FIELD_NAMES:
-        return True
-    return any(normalized.endswith(suffix) and normalized not in _SAFE_KEY_DENYLIST for suffix in _SENSITIVE_SUFFIXES)
+    for normalized in variants:
+        if normalized in _SAFE_KEY_DENYLIST:
+            continue
+        if normalized == "token":
+            if for_query or (isinstance(value, str) and is_secret_value(key, value, quoted=True)):
+                return True
+            continue
+        if normalized in names:
+            return True
+        # Strip common header prefixes after normalize (x-api-key → x_api_key already).
+        if normalized.startswith("x_") and normalized[2:] in _SENSITIVE_FIELD_NAMES:
+            return True
+        if any(normalized.endswith(suffix) for suffix in _SENSITIVE_SUFFIXES):
+            return True
+    return False
 
 
 def _mask_query_pairs(text: str, found_types: dict[str, int]) -> str:

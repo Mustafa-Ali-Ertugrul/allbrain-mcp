@@ -29,7 +29,6 @@ from allbrain.security.input_guard import sanitize_input_value, sanitize_user_te
 from allbrain.security.quarantine import mark_quarantined, scan_prompt_injection
 from allbrain.security.rate_limit import SlidingWindowCounter
 from allbrain.security.redaction import MASK, sanitize_payload, sanitize_text
-from allbrain.server.lifecycle_middleware import _SELF_RATE_LIMITED_TOOLS
 from allbrain.server.tools.collaboration import (
     list_approvals_impl,
     read_inbox_impl,
@@ -528,20 +527,27 @@ def test_options_checks_foreign_host_before_preflight() -> None:
     assert int(status_line.split()[1]) == 421
 
 
-def test_collaboration_tools_are_middleware_rate_limit_exempt() -> None:
-    collaboration_tools = {
-        "claim_paths",
-        "release_paths",
-        "list_locks",
-        "send_message",
-        "read_inbox",
-        "ack_message",
-        "wait_for_events",
-        "request_approval",
-        "resolve_approval",
-        "list_approvals",
-    }
-    assert collaboration_tools <= _SELF_RATE_LIMITED_TOOLS
+@pytest.mark.anyio
+async def test_collaboration_tools_are_counted_by_the_middleware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastmcp import Client
+
+    import allbrain.security.rate_limit as rate_limit
+    from allbrain.server import create_mcp_server
+
+    rate_limit.reset_rate_limits()
+    monkeypatch.setattr(rate_limit._BURST_LIMITER, "_max", 1)
+    context = make_context(tmp_path)
+    try:
+        async with Client(create_mcp_server(context)) as client:
+            first = await client.call_tool("claim_paths", {"paths": ["a.py"]})
+            assert first.data["ok"] is True, "claim_paths must be counted once, not twice"
+            second = await client.call_tool("claim_paths", {"paths": ["b.py"]}, raise_on_error=False)
+            assert second.is_error is True
+            assert second.structured_content["error_code"] == "rate_limited"
+    finally:
+        rate_limit.reset_rate_limits()
 
 
 # --------------------------------------------------------------------------- #

@@ -162,8 +162,6 @@ def close_session_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         summary_agent=agent,
         summary_branch=agent,
         summary_source="allbrain",
-        summary_importance=3,
-        write_summary=True,
     )
     if closed is None:
         return ToolResult(ok=False, error=f"Session {session_id} not found")

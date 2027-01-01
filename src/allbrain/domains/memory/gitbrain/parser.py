@@ -542,15 +542,6 @@ class GitBrain:
         env.update(self._ENV_HARD_OVERRIDES)
         return env
 
-    def _git_execution_env(self, inline_env: dict[str, str]) -> dict[str, str]:
-        """Match GitPython's environment merge so spawned results stay identical."""
-        env = os.environ.copy()
-        env["LANGUAGE"] = "C"
-        env["LC_ALL"] = "C"
-        env.update(getattr(self.repo.git, "_environment", None) or {})
-        env.update(inline_env)
-        return env
-
     def _safe_git(self, *args: str) -> str:
         """Run a git command with config overrides, sandboxed env and a time limit.
 
@@ -573,7 +564,7 @@ class GitBrain:
             raise GitCommandError(["git"], 128, "repo is not initialized")
         argv: list[str] = ["git", *self._GIT_CONFIG_OVERRIDES, *args]
         inline_env = {**self._build_git_env(), **self._load_command_overrides()}
-        env = self._git_execution_env(inline_env)
+        env = {**inline_env, "LANGUAGE": "C", "LC_ALL": "C"}
         cwd: str | None = self.repo.git._working_dir or os.getcwd()
         try:
             if not os.access(str(cwd), os.X_OK):

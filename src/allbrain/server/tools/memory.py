@@ -256,7 +256,9 @@ def _emit_memory_side_effects(
         )
         event_id = ev.id
     except Exception:
-        logger.warning("Lightweight memory event write failed", exc_info=True)
+        count, should_log = context.note_failure("memory_event_write")
+        if should_log:
+            logger.warning("Lightweight memory event write failed, failures=%d", count, exc_info=True)
 
     if not quarantined:
         _auto_assert_memory_relations(context, record=record, session_id=session_id, now_iso=now_iso)
@@ -302,7 +304,9 @@ def _auto_assert_memory_relations(
                 agent_id=context.agent_name,
             )
     except Exception:
-        logger.warning("Best-effort KG relation assertion for memory failed", exc_info=True)
+        count, should_log = context.note_failure("memory_kg_relation")
+        if should_log:
+            logger.warning("Best-effort KG relation assertion for memory failed, failures=%d", count, exc_info=True)
 
 
 def _retract_memory_relations(context: BrainContext, memory_id: str, *, session_id: int) -> None:

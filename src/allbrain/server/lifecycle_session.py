@@ -189,8 +189,6 @@ def finalize_active_session(
             summary_agent=context.agent_name,
             summary_branch=str(summary_branch) if summary_branch else None,
             summary_source="allbrain",
-            summary_importance=3,
-            write_summary=True,
         )
         if closed is not None:
             _adopt_session(context, state, closed)
@@ -253,8 +251,6 @@ def reconcile_stale_sessions(
             summary_agent=session.agent_name,
             summary_branch=session.agent_name,
             summary_source="allbrain",
-            summary_importance=3,
-            write_summary=True,
             stale_before=stale_before,
             hook_stale_before=hook_stale_before,
         )

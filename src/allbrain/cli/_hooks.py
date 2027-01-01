@@ -244,23 +244,24 @@ def _close_hook_session(
     existing_summaries: dict[int, Any],
 ) -> bool:
     """Close one hook session, writing its session_summary first if missing. Returns True if a summary was written."""
-    from allbrain.events import EventType
     from allbrain.models.session_summary import build_session_summary
 
     sid = sess.id
-    wrote_summary = False
+    summary = None
     if sid not in existing_summaries:
-        summary = build_session_summary(sess, repo.list_session_events(sid), status="closed", reason=reason)
-        repo.append_event(
-            project_path=project_path,
-            session_id=sid,
-            type=EventType.SESSION_SUMMARY.value,
-            source="hook",
-            agent_id=agent,
-            payload=summary,
-        )
-        wrote_summary = True
-    repo.close_session(sid, status="closed", reason=reason)
+        try:
+            summary = build_session_summary(sess, repo.list_session_events(sid), status="closed", reason=reason)
+        except Exception:  # a hook close must still close the session
+            summary = None
+    _closed, wrote_summary, _changed = repo.sessions.close_session_with_summary(
+        sid,
+        status="closed",
+        reason=reason,
+        summary=summary,
+        summary_project_path=project_path,
+        summary_agent=agent,
+        summary_source="hook",
+    )
     return wrote_summary
 
 

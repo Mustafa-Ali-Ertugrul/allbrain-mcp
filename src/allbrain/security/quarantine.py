@@ -20,7 +20,7 @@ import re
 from typing import Any
 
 from allbrain.security._prompt_rules import CODE_LITERAL_PATTERNS, PROMPT_INJECTION_PATTERNS
-from allbrain.security.input_guard import _BACKTICK_SPAN_RE, visible_text
+from allbrain.security.input_guard import _BACKTICK_SPAN_RE, visible_readings
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     """
     # The JSON form shows directives written as keys; the raw strings show text that JSON escapes (newlines, quotes).
     texts = [json.dumps(payload, default=str, ensure_ascii=False), *_raw_strings(payload)]
-    texts += [visible for text in texts if (visible := visible_text(text)) != text]
+    texts += [reading for text in list(texts) for reading in visible_readings(text) if reading != text]
     return [p.pattern for p in PROMPT_INJECTION_PATTERNS if any(p.search(text) for text in texts)]
 
 

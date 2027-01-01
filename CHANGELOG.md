@@ -38,6 +38,9 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Approvals say that they are advisory:** approval answers carry `enforced: false` and a note, because AllBrain does not enforce the decision.
 - **Suspicious messages are marked:** messages and approvals whose text looks like a prompt injection come with `flagged: true`. `create_task` stores such a task as quarantined and does not queue it.
 - `save_event` and `save_events` refuse a `_meta` key in the payload; only the server sets it.
+- **Calls with invalid arguments count:** `save_event`, `claim_paths` and the other tools that check their own rate limit are counted once by the middleware before argument validation; a refused call writes no audit row and starts no session.
+- **Expired task leases stay in their project:** only the project that owns an expired lease requeues it, with a task event, and `ALLBRAIN_WORKER_LIVENESS_SECONDS` is gone.
+- **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
 - **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
@@ -46,14 +49,20 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **A finished step came back:** reopening a completed task showed the next step from before it was finished.
 - **Claude Code hooks ran in the wrong mode:** `allbrain install --hooks` left out `--claude`. So no open tasks were shown at session start, all sessions shared one row, and every turn closed it. Installing again replaces the old entries and keeps your own hooks.
 - **Finished work that memory did not find:** `retrieve_memory` and `get_context_pack` looked at the newest 500 events of any kind, so tool calls and file changes pushed finished tasks out. They now read the events that memories are made of, and the knowledge graph of a pack uses the whole history.
-- **Secrets in plain text:** `password=...`, `token: ...` and `Authorization: Basic ...` inside notes, commands and diffs are masked, also in events stored by older versions when they are read. Ordinary code such as `password = get_password()` stays as it is. Short passwords made only of letters are not recognised.
-- **Secrets at the edge of a diff:** diffs are masked before they are shortened. Instructions hidden in code marks or with look-alike letters are found.
+- **Secrets in plain text:** `password=...`, `token: ...` and `Authorization: Basic ...` inside notes, commands and diffs are masked, also in events stored by older versions when they are read. Ordinary code such as `password = get_password()` stays as it is. Passwords that are ordinary words, also several words with spaces, are not recognised.
+- **Secrets at the edge of a diff:** diffs are masked before they are shortened. Instructions hidden in code marks, with look-alike letters or between hidden control characters are found.
 - **Stored text in the server log:** a failed database write no longer prints the values it tried to write.
 - **Queue and tasks disagreed:** a lease that ran out left the task "failed" or "in progress", deleted tasks kept their queue rows, leases and path locks, and a deleted task blocked the tasks that waited for it. `create_task` with `enqueue=true` now stores the task and its queue row together or not at all.
 - **Path locks ran out during long work:** `renew_task_lease` also extends the agent's locks for that task.
 - **Snapshots with outdated content:** a snapshot is rebuilt when an event before it was withdrawn or released from quarantine.
 - **Different status in different places:** memories, the task list and history replay now take the status of a task from the same code.
 - **Imports and merges** keep the time zone of events and the row digest.
+- **The server stays responsive:** a slow git command or a locked database no longer blocks other tool calls, and git recording no longer deadlocks with a write transaction.
+- **One session summary:** a session closed by several callers or a hook gets exactly one summary; a call after `close_session` starts a new session with its own session-start event and git baseline.
+- **Git commands have a time limit:** a git command that runs longer than 10 seconds is stopped with an error instead of blocking the call.
+- **Finished steps stay finished:** reopening a task does not reopen a completed step while another step of the same task is open.
+- **`handoff_task` checks every step's lease:** a handoff is refused while any step of the task has an unexpired lease.
+- **Credential names in any spelling:** `dbPassword`, `PGPASSWORD`, `passPhrase` and similar names are masked, and every tool answer masks credentials stored by older versions.
 
 ### Removed
 - Internal modules that only tests used: `allbrain.reducers`, `allbrain.utils`, `allbrain.core.reducer`, `allbrain.models.constants`, and the snapshot helpers for compression, conflicts, diffs, merging and triggers. Five unused scripts are gone too. [ARCHITECTURE.md](docs/ARCHITECTURE.md) lists what 2.0 will remove.

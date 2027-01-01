@@ -107,11 +107,11 @@
     },
     "allbrain/server/tools/foresight.py::register_tools": {
       "complexity": 1,
-      "lines": 139
+      "lines": 143
     },
     "allbrain/server/tools/knowledge.py::register_tools": {
       "complexity": 1,
-      "lines": 126
+      "lines": 127
     },
     "allbrain/server/tools/observability.py::register_tools": {
       "complexity": 1,

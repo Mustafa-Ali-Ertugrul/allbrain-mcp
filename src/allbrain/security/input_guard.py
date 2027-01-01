@@ -30,6 +30,7 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 # Characters a reader does not see, and foreign letters that look like Latin ones.
 _INVISIBLE_CATEGORIES = {"Cf", "Mn", "Me"}  # format characters and marks drawn over a letter
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_SPACE_CONTROL_RE = re.compile(r"[\x0b\x0c\x1c-\x1f\x85]")
 _INVISIBLE_LETTERS = "\u115f\u1160"
 _BLANKS = str.maketrans("\u2800\u3164\uffa0", "   ")  # symbols and letters that are drawn as a space
 _WORD_START_PALOCHKA_RE = re.compile(r"(?<!\w)\u04c0")  # reads as I there and as l inside a word
@@ -54,6 +55,16 @@ def visible_text(text: str) -> str:
         if char not in _INVISIBLE_LETTERS and unicodedata.category(char) not in _INVISIBLE_CATEGORIES
     )
     return "".join(shown).translate(_LOOKALIKES)
+
+
+def visible_readings(text: str) -> list[str]:
+    """Readings a reader may see: controls deleted, and whitespace controls as a space."""
+    readings = [visible_text(text)]
+    if _SPACE_CONTROL_RE.search(text):
+        spaced = visible_text(_SPACE_CONTROL_RE.sub(" ", text))
+        if spaced not in readings:
+            readings.append(spaced)
+    return readings
 
 
 def _get_max_input_guard_depth() -> int:
@@ -113,9 +124,10 @@ def sanitize_user_text(text: str) -> str:
 
 
 def _mask_hidden(text: str, patterns: Iterable[re.Pattern[str]]) -> str:
-    visible = visible_text(text)
-    if visible != text and any(pattern.search(visible) and not pattern.search(text) for pattern in patterns):
-        return _mask_injection(visible)
+    pattern_list = list(patterns)
+    for visible in visible_readings(text):
+        if visible != text and any(p.search(visible) and not p.search(text) for p in pattern_list):
+            return _mask_injection(visible)
     return text
 
 

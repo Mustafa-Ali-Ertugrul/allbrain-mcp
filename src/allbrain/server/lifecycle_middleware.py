@@ -32,34 +32,6 @@ logger = logging.getLogger(__name__)
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 _ORIG_CHECK_TOOL_RATE = check_tool_rate
-_SELF_RATE_LIMITED_TOOLS = frozenset(
-    {
-        "save_event",
-        "save_events",
-        "list_events",
-        "get_event",
-        "review_quarantined",
-        "promote_event",
-        "create_task",
-        "assign_task",
-        "update_task",
-        "delete_task",
-        "claim_task",
-        "renew_task_lease",
-        "complete_task",
-        "fail_task",
-        "claim_paths",
-        "release_paths",
-        "list_locks",
-        "send_message",
-        "read_inbox",
-        "ack_message",
-        "wait_for_events",
-        "request_approval",
-        "resolve_approval",
-        "list_approvals",
-    }
-)
 
 _READ_ONLY_TOOLS = frozenset(
     {
@@ -207,8 +179,6 @@ def _refuse_unusable_arguments(context: MiddlewareContext[Any], tool_args: dict[
 
 
 def _enforce_rate_limit(context: MiddlewareContext[Any], tool_name: str) -> Any | None:
-    if tool_name in _SELF_RATE_LIMITED_TOOLS:
-        return None
     check_fn = check_tool_rate if check_tool_rate is not _ORIG_CHECK_TOOL_RATE else _rate_limit.check_tool_rate
     try:
         check_fn(tool_name)
@@ -329,10 +299,12 @@ class AllBrainMiddleware(Middleware):
         limited = _enforce_rate_limit(context, tool_name)
         if limited is not None:
             return limited
-        call_id = str(uuid7())
-        trace_labels = _extract_trace_labels(_call_request_meta(context))
-        label_token = _trace_labels.set(trace_labels) if trace_labels else None
+        counted_token = _rate_limit._counted_tool.set(tool_name)
+        label_token = None
         try:
+            call_id = str(uuid7())
+            trace_labels = _extract_trace_labels(_call_request_meta(context))
+            label_token = _trace_labels.set(trace_labels) if trace_labels else None
             pre = await anyio.to_thread.run_sync(_pre_call, self.brain, tool_name, tool_args, call_id)
             if pre.error is not None:
                 return _error_response(context, pre.error, pre.error_code or "error")
@@ -388,6 +360,7 @@ class AllBrainMiddleware(Middleware):
             # append_event), not middleware — avoids double checks on every call.
             return result
         finally:
+            _rate_limit._counted_tool.reset(counted_token)
             if label_token is not None:
                 _trace_labels.reset(label_token)
 

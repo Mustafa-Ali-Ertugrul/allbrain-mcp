@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,9 @@ def reset_rate_limits() -> None:
         _BURST_LIMITER.reset()
 
 
+_counted_tool: ContextVar[str | None] = ContextVar("allbrain_rate_limit_counted_tool", default=None)
+
+
 def check_tool_rate(tool_name: str) -> None:
     """Check both minute and burst limits for *tool_name*.
 
@@ -181,9 +185,14 @@ def check_tool_rate(tool_name: str) -> None:
     full.  Raises ``RateLimitError`` if either limit is exceeded.
     Call once per tool invocation.
 
+    A call that the middleware already counted for the same tool is
+    skipped, so tools that check themselves are not counted twice.
+
     Thread-safe — burst and minute checks are serialised under a
     single cross-limiter lock to avoid partial-commit races.
     """
+    if _counted_tool.get() == tool_name:
+        return
     with _cross_limiter_lock:
         burst_ok, burst_count = _BURST_LIMITER.check_and_record(tool_name)
         if not burst_ok:

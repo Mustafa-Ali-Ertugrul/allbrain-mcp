@@ -165,8 +165,6 @@ class SessionRepository:
         summary_agent: str | None = None,
         summary_branch: str | None = None,
         summary_source: str = "allbrain",
-        summary_importance: int = 3,
-        write_summary: bool = True,
         stale_before: datetime | None = None,
         hook_stale_before: datetime | None = None,
     ) -> tuple[Session | None, bool, bool]:
@@ -193,7 +191,7 @@ class SessionRepository:
             ):
                 return session, False, False
             summary_created = False
-            if write_summary and summary is not None:
+            if summary is not None:
                 from allbrain.storage.event_repository import EventRepository, _status_column_available
 
                 summary_query = select(Event.id).where(
@@ -217,7 +215,7 @@ class SessionRepository:
                         payload=summary,
                         agent_id=summary_agent or session.agent_name,
                         branch=summary_branch,
-                        importance=summary_importance,
+                        importance=3,
                         _session=db,
                     )
                     summary_created = True
