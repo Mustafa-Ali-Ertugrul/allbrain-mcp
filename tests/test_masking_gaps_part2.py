@@ -54,11 +54,66 @@ def test_sensitive_field_names_use_same_judge_in_text_and_payload() -> None:
     for name in sorted(_SENSITIVE_FIELD_NAMES):
         assert redaction._is_secret_name(name), name
         assert sanitize_payload({name: value})[name] == MASK, name
-        for form in (name, name.replace("_", "-")):
+        for form in (name, name.replace("_", "-"), f"--{name.replace('_', '-')}", f"-{name}"):
+            assert sanitize_payload({form: value})[form] == MASK, form
             out = sanitize_text(f"{form}={value}")
             assert value not in out, (form, out)
             assert MASK in out, (form, out)
             assert redaction._ASSIGNMENT_RE.search(f"{form}={value}") is not None, form
+
+
+def test_credential_with_a_prefix_masks_in_text_and_payload() -> None:
+    for name in ("dbCredential", "agent-credential", "--credential", "my_credential"):
+        assert sanitize_text(f"{name}=Zx81-fake-value") == f"{name}={MASK}"
+        assert sanitize_payload({name: "Zx81-fake-value"}) == {name: MASK}
+
+
+@pytest.mark.parametrize(
+    "secret",
+    ['Zx81-fake"tailSecret99', 'a"b1234567', "back\\slash99", "end-slash99\\", '"Zx81-fake-value"', "it's-Zx81"],
+)
+def test_secret_with_quotes_or_backslashes_masks_whole_at_every_nesting(secret: str) -> None:
+    text = json.dumps({"password": secret, "note": "stays"})
+    for depth in range(5):
+        value: Any = sanitize_text(text)
+        for _ in range(depth + 1):
+            value = json.loads(value)
+        assert value == {"password": MASK, "note": "stays"}, (depth, value)
+        text = json.dumps(text)
+
+
+def test_unclosed_escaped_quotes_take_linear_time() -> None:
+    """Counts the quotes that are looked at instead of measuring time."""
+    text = " ".join(f'password={chr(92) * (2 * i + 1)}"x' for i in range(300, 0, -1))
+    rising = " ".join(f'password={chr(92) * i}"x' for i in range(300)) + ' \\"' * 3000
+    for sample in (text, rising, 'password="' + '\\"password=' * 3000):
+        seen = 0
+
+        class Counting:
+            def __init__(self, pattern: Any) -> None:
+                self.pattern = pattern
+
+            def finditer(self, *args: Any) -> Any:
+                nonlocal seen
+                for found in self.pattern.finditer(*args):
+                    seen += 1
+                    yield found
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(redaction, "_QUOTE_RUN_RE", {k: Counting(v) for k, v in redaction._QUOTE_RUN_RE.items()})
+            redaction.mask_assignments(sample)
+        assert seen <= 40 * sample.count('"')
+
+
+def test_option_without_a_value_keeps_the_next_option() -> None:
+    for text in (
+        "--token --format=json",
+        "--password --user=alice",
+        "--token format=json",
+        "Use Authorization: Basic header.",
+        "Use Authorization: Basic auth-header for HTTP",
+    ):
+        assert sanitize_text(text) == text
 
 
 def test_escaped_json_quotes_mask_and_stay_valid_json() -> None:

@@ -14,6 +14,7 @@ from typing import Any
 from allbrain import __version__
 from allbrain.config import default_db_path
 from allbrain.install import CLIENTS, home_config, load_json, server_tables
+from allbrain.security.redaction import sanitize_text
 
 
 def _codex_paths(project: Path) -> list[Path]:
@@ -365,7 +366,7 @@ def list_allbrain_processes() -> list[dict[str, Any]]:
                 {
                     "pid": proc.info["pid"],
                     "name": proc.info.get("name"),
-                    "cmdline": joined[:500],
+                    "cmdline": sanitize_text(joined)[:500],  # may hold --database-url with a password
                     "create_time": proc.info.get("create_time"),
                 }
             )

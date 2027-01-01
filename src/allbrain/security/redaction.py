@@ -102,7 +102,7 @@ _BUILTIN_SECRET_RULES: list[tuple[re.Pattern, str, tuple[str, ...] | None]] = [
     (
         re.compile(
             r"(?i:\bauthorization)\s*:\s*(?:"
-            r"(?i:basic)\s+(?=[A-Za-z0-9._\-+/=]{6,})(?=[A-Za-z0-9._\-+/=]*[A-Z0-9._\-+/=])"
+            r"(?i:basic)\s+(?=[A-Za-z0-9._\-+/=]{6,})(?=[A-Za-z0-9._\-+/=]*[A-Z0-9_+/=])"
             r"|(?i:token|api-?key)\s+"
             r")[A-Za-z0-9._\-+/=]{6,}"
         ),
@@ -342,13 +342,12 @@ _ASSIGNMENT_NAME = (
 )
 _ASSIGNMENT_RE = re.compile(
     rf"""(?<![A-Za-z0-9_-])"""
-    rf"""(?P<keyq>(?<!\\)\\*+["'])?(?P<name>{_ASSIGNMENT_NAME})(?(keyq)(?P=keyq))"""
-    rf"""(?P<sep>(?:[ \t]*[=:](?!=)[ \t]*)|(?(dashes)(?:[ \t]+(?=[^\s,;"'`]*=))|(?!)))"""
-    r"""(?:(?P<dq>(?<!\\)\\*+")(?P<double>(?:\\.|[^"\\\n])*?)(?P=dq)"""
-    r"""|(?P<sq>(?<!\\)\\*+')(?P<single>(?:\\.|[^'\\\n])*?)(?P=sq)"""
-    r"""|(?P<unquoted>[^\s,;"'`]+))""",
+    rf"""(?P<keyq>(?<!\\)\\{{0,15}}+["'])?(?P<name>{_ASSIGNMENT_NAME})(?(keyq)(?P=keyq))"""
+    rf"""(?P<sep>(?:[ \t]*[=:](?!=)[ \t]*)|(?(dashes)(?:[ \t]+(?=(?!-)[^\s,;"'`=]+=+(?:\s|$)))|(?!)))"""
+    r"""(?:(?P<open>\\{0,15}+["'])|(?P<unquoted>[^\s,;"'`]+))""",  # 15 backslashes: a quote in JSON nested 4 deep
     re.IGNORECASE,
 )
+_QUOTE_RUN_RE = {quote: re.compile(rf"(?<!\\)\\*+{quote}|\n") for quote in "\"'"}
 _ASSIGNMENT_FOLLOW_RE = re.compile(r"[ \t]*[=:]")
 _ASSIGNMENT_REJECT_LIMIT = 64  # After this many rejected matches at one end, mask the rest of the run (fail closed).
 # "dbPassword" and "PGPASSWORD" name a secret; "token" and "key" count only as a word of their own ("accessToken").
@@ -399,15 +398,10 @@ def _is_word_only_secret(name: str, value: str, key: str, *, quoted: bool) -> bo
 
 
 def _is_secret_name(name: str) -> bool:
-    """True when any reading of *name* names a credential field."""
-    for form in _key_variants(name):
-        if form in _SAFE_KEY_DENYLIST:
-            continue
-        if form in _SENSITIVE_FIELD_NAMES or (form.startswith("x_") and form[2:] in _SENSITIVE_FIELD_NAMES):
-            return True
-        if _SECRET_NAME_RE.search(form):
-            return True
-    return False
+    """True when the field rules or any reading of *name* name a credential."""
+    return _key_rule(name, False) >= 2 or any(
+        _SECRET_NAME_RE.search(form) and form not in _SAFE_KEY_DENYLIST for form in _key_variants(name)
+    )
 
 
 def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
@@ -426,9 +420,23 @@ def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
     return _is_word_only_secret(name, value, key, quoted=quoted)
 
 
-def _assignment_hides_nested_match(
-    text: str, match: re.Match[str], *, start: int, end: int, raw_end: int, quoted: bool
-) -> bool:
+def _closing_quote(text: str, start: int, opening: str) -> tuple[int, int] | None:
+    """Return where the value that ``opening`` starts ends, and the position after its closing quote.
+
+    Each level of JSON nesting doubles the backslashes and adds one, so a quote with ``k`` of them is closed by
+    ``k + n * (k + 1)`` backslashes with an even ``n``; an odd ``n`` is a quote inside the value.
+    """
+    depth = len(opening) - 1
+    for found in _QUOTE_RUN_RE[opening[-1]].finditer(text, start):
+        extra = len(found.group()) - 1 - depth
+        if found.group() == "\n" or extra < 0:
+            return None
+        if extra % (2 * (depth + 1)) == 0:
+            return found.end() - 1 - depth, found.end()
+    return None
+
+
+def _assignment_hides_nested_match(text: str, *, start: int, end: int, raw_end: int, stop: int, quoted: bool) -> bool:
     while end > start and text[end - 1] in ")]}>.:=":
         end -= 1
     if start >= end:
@@ -439,7 +447,7 @@ def _assignment_hides_nested_match(
     if part_start >= end:
         return False
     last_char = text[raw_end - 1] if raw_end > start else ""
-    followed = last_char in "=:" or _ASSIGNMENT_FOLLOW_RE.match(text, match.end()) is not None
+    followed = last_char in "=:" or _ASSIGNMENT_FOLLOW_RE.match(text, stop) is not None
     return bool(followed and _is_secret_name(text[part_start:end]))
 
 
@@ -452,33 +460,40 @@ def mask_assignments(text: str) -> str:
     rejected = 0
     while (match := _ASSIGNMENT_RE.search(text, search_from)) is not None:
         name = match.group("name")
-        if match.group("double") is not None:
-            quoted, value = True, match.group("double")
-            start, raw_end = match.start("double"), match.end("double")
-        elif match.group("single") is not None:
-            quoted, value = True, match.group("single")
-            start, raw_end = match.start("single"), match.end("single")
+        opening = match.group("open")
+        quoted = opening is not None
+        if opening is not None:
+            start = match.end()
+            closing = _closing_quote(text, start, opening)
+            if closing is None:
+                search_from = match.start() + 1
+                continue
+            raw_end, stop = closing
+            value = text[start:raw_end]
         else:
-            quoted, value = False, match.group("unquoted").rstrip(")]}>.:")
-            start, raw_end = match.start("unquoted"), match.end("unquoted")
+            value = match.group("unquoted").rstrip(")]}>.:")
+            start = match.start("unquoted")
+            raw_end = stop = match.end()
         end = start + len(value)
         if (
             _is_secret_name(name)
             and is_secret_value(name, value, quoted=quoted)
-            and not _assignment_hides_nested_match(text, match, start=start, end=end, raw_end=raw_end, quoted=quoted)
+            and not _assignment_hides_nested_match(
+                text, start=start, end=end, raw_end=raw_end, stop=stop, quoted=quoted
+            )
         ):
             pieces.extend((text[last:start], MASK))
             last = end
-            search_from = match.end()
+            search_from = stop
             rejected_end, rejected = -1, 0
             continue
-        if match.end() == rejected_end:
+        if stop == rejected_end:
             rejected += 1
         else:
-            rejected_end, rejected = match.end(), 1
+            rejected_end, rejected = stop, 1
         if rejected >= _ASSIGNMENT_REJECT_LIMIT:
             pieces.extend((text[last:start], MASK))
-            last = match.end()
+            last = stop
             search_from = last
             rejected_end, rejected = -1, 0
         else:
@@ -513,7 +528,7 @@ def _key_rule(key: str, for_query: bool) -> int:
             continue
         if normalized == "token":
             return 2
-        if normalized in names:
+        if normalized in names or normalized.lstrip("_") in names:  # "--password-hash" reads "_password_hash"
             return 3
         # Strip common header prefixes after normalize (x-api-key → x_api_key already).
         if normalized.startswith("x_") and normalized[2:] in _SENSITIVE_FIELD_NAMES:

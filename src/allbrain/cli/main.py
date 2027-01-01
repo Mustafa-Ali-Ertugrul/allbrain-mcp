@@ -511,7 +511,7 @@ def rebuild_snapshots(
     try:
         project_row = repository.get_project_by_path(project_path)
         if project_row is None or project_row.id is None:
-            console.print(f"No project found for {escape(str(project_path))}")
+            console.print(f"No project found for {escape(sanitize_text(str(project_path)))}")
             raise typer.Exit(code=1)
         snapshot_repo = SnapshotRepo(engine)
         deleted = snapshot_repo.delete_for_project(project_row.id)
@@ -585,7 +585,7 @@ def verify(
 
     resolved_db = _resolve_db(db_path)
     project_path = find_project_root(project).resolve()
-    console.log(f"Verifying AllBrain at {project_path} (db: {resolved_db})")
+    console.log(sanitize_text(f"Verifying AllBrain at {project_path} (db: {resolved_db})"))
     _verify(package_repo_root(), project_path, agent=agent, db_path=resolved_db)
 
 
@@ -1407,7 +1407,7 @@ def import_cmd(
             data={
                 "mode": "dry-run",
                 "input": str(input_path),
-                "target_project_path": canonicalize_project_path(find_project_root(project)),
+                "target_project_path": sanitize_text(canonicalize_project_path(find_project_root(project))),
                 "would_import_sessions": counts["sessions"],
                 "would_import_events": counts["events"],
                 "would_import_memories": counts["memories"],
@@ -1441,7 +1441,7 @@ def import_cmd(
         engine.dispose()
     if backup_path:
         result = {"backup": str(backup_path), **result}
-    console.print_json(data=result)
+    console.print_json(data=sanitize_payload(result))
 
 
 def _plain_hook_result(
