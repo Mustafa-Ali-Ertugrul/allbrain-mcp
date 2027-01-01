@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - Unreleased
+
+No database migration. The next automatic snapshot (at the latest after about ten writes of one agent or at the end of its session) replaces the one of the older version; until then calls replay the whole history. Agents that share a database should be upgraded together, because 1.2 ignores `next_step`.
+
+### Added
+- **Where to continue, in one call:** `get_context_pack` and `resume_project` return `resume_point`: the task, its next step, the last progress note with its author, why it is blocked and the reason of the last handoff. A small `max_tokens` shortens it but never removes it.
+- **`next_step` is a field of its own:** in the payload of `task_started` and `task_updated` events and as an argument of `update_task`. It changes the step without repeating the goal. Goals that end in `| next: <step>` still work.
+- **Forgotten tasks:** `resume_project`, `get_context_pack` and the Claude Code session-start hook name open tasks without activity for 7 days or more (`stale_open_tasks`, `stale_open_task_count`). Nothing is closed by itself; the hook tells the agent to ask you first.
+- **Finish a task by its id:** `complete_task`, `fail_task` and `renew_task_lease` accept `task_id` alone when this session holds exactly one lease for the task.
+- **Notes tied to a task:** `remember` takes `task_id`; `get_context_pack` shows these notes first when the task is continued.
+- **Task kind `bugfix`**, and the allowed kinds of `create_task`, `update_task` and `remember` are part of the tool schema.
+
+### Changed
+- The Claude Code session-start hook shows up to 200 characters of the next step of the recommended task on a line of its own instead of cutting it off with the goal, and removes control characters from stored text.
+- **Shorter answers.** What is stored does not change, and `get_event`, `list_events` and `retrieve_memory` still return whole texts:
+  - `save_event`, `save_events`, `create_task`, `update_task`, `assign_task` and `handoff_task` return payload texts over 300 characters and lists over 20 entries shortened, marked with `payload_shortened: true`.
+  - `assign_task` and `handoff_task` describe the assignment once, in `assignment`, and no longer repeat it in the returned events.
+  - `retrieve_memory` names the 3 newest source events of a hit; `source_event_count` has the total when there are more.
+  - `get_context_pack` leaves queue, lease and selection bookkeeping out of `recent_events` (`exclude_audit=false` shows it), shows payload previews for the 10 newest events, 3 events per file and the 5 newest completed tasks, cuts long memory texts, and omits fields without a value in its event lists.
+
+### Fixed
+- **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
+- **Suspicious text in handoffs and updates:** `handoff_task` and `update_task` now quarantine text that looks like a prompt injection, as `save_event` does. The task is still handed over; only the note is hidden. A later handoff no longer shows the note of an earlier one.
+- **Suspicious text in labels:** `remember` and `supersede_memory` also check tags, files and `task_id`, and `handoff_task` refuses agent names that look like an instruction.
+- **A finished step came back:** reopening a completed task showed the next step from before it was finished.
+
 ## [1.2.1] - 2027-01-01
 
 No database change: 1.2.0 and 1.2.1 can open the same database.

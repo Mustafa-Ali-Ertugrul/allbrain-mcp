@@ -47,7 +47,18 @@ TASK_EVENT_TYPES = {
 }
 
 
+_REOPENING_EVENTS = frozenset(
+    {
+        EventType.TASK_CREATED.value,
+        EventType.TASK_ASSIGNED.value,
+        EventType.TASK_STARTED.value,
+        EventType.TASK_BLOCKED.value,
+        EventType.TASK_UPDATED.value,
+    }
+)
+
 _DEFAULT_PRIORITY = 3
+_HANDOFF_LISTS = ("open_questions", "verification_commands", "modified_files", "invariants")
 
 
 def task_last_activity(task: dict[str, Any]) -> tuple[str, str]:
@@ -73,6 +84,55 @@ def _file_list(value: Any, current: list[str]) -> list[str]:
 
 def _agent_name(value: Any, fallback: str | None) -> str | None:
     return value if isinstance(value, str) and value else fallback
+
+
+NEXT_MARKER = "| next:"
+
+
+def split_goal(goal: Any) -> tuple[str, str | None]:
+    """Return the goal without its next step, and the next step (text after the last marker) if there is one."""
+    if not isinstance(goal, str):
+        return "", None
+    base = goal.partition(NEXT_MARKER)[0].strip()
+    _, marker, step = goal.rpartition(NEXT_MARKER)
+    return base, (step.strip() or None) if marker else None
+
+
+def with_next_step(goal: Any, step: Any, task_id: str) -> Any:
+    """Put ``step`` into ``goal``; anything but a string leaves the goal alone, an empty string removes the step."""
+    if not isinstance(step, str):
+        return goal
+    step = " ".join(step.split())
+    while NEXT_MARKER in step:  # removing one marker can join the parts of another
+        step = " ".join(step.replace(NEXT_MARKER, " ").split())
+    base = split_goal(goal)[0]
+    if not step:
+        return base or None
+    return f"{base or task_id} {NEXT_MARKER} {step}"
+
+
+def _short_text(value: Any, limit: int) -> str | None:
+    return value.strip()[:limit] or None if isinstance(value, str) else None
+
+
+def _short_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [text for item in value if (text := _short_text(item, 160))][:5] or None
+
+
+def _handoff_note(event: EventRead) -> dict[str, Any]:
+    """Return what the next agent should see of a handoff, limited in size because every snapshot stores it."""
+    payload = event.payload
+    note = {
+        "from_agent": _short_text(payload.get("from_agent"), 128),
+        "to_agent": _short_text(payload.get("to_agent"), 128),
+        "reason": _short_text(payload.get("reason"), 400),
+        "at": event.created_at.isoformat(),
+        "commit_sha": _short_text(payload.get("commit_sha"), 128),
+        **{key: _short_list(payload.get(key)) for key in _HANDOFF_LISTS},
+    }
+    return {key: value for key, value in note.items() if value is not None}
 
 
 class TaskStateReducer:
@@ -160,6 +220,8 @@ class TaskStateReducer:
             "history": [],
             "blocked_reason": None,
             "failure": None,
+            "progress": None,
+            "last_handoff": None,
         }
 
     def _apply_event(
@@ -178,6 +240,10 @@ class TaskStateReducer:
         if task["status"] == "deleted" and event.type != EventType.TASK_CREATED.value:
             return  # A late event from a worker must not bring a deleted task back; creating it again does.
 
+        if task["status"] in {"completed", "deleted"} and event.type in _REOPENING_EVENTS:
+            # The step of the finished work is done; a task that is opened again must not show it.
+            task["goal"] = with_next_step(task["goal"], "", task["task_id"])
+
         handler = self._handlers.get(event.type)
         if handler:
             handler(task, event, dependencies, handoffs)
@@ -187,7 +253,8 @@ class TaskStateReducer:
     ) -> None:
         """Handle TASK_CREATED event - initialize task with goal and files."""
         payload = event.payload
-        task["goal"] = payload.get("goal") or task["goal"]
+        task["goal"] = with_next_step(payload.get("goal") or task["goal"], payload.get("next_step"), task["task_id"])
+        task["progress"] = task["last_handoff"] = None
         task["kind"] = payload.get("kind") or task["kind"]
         task["related_files"] = _file_list(payload.get("related_files") or None, task["related_files"])
         task["priority"] = int(finite_number(payload.get("priority"), task_priority(task)))
@@ -217,7 +284,8 @@ class TaskStateReducer:
                 task["ownership_history"].append(agent_id)
         has_claim = bool(payload.get("queue_item_id") or payload.get("lease_id"))
         task["status"] = "in_progress" if (has_claim or task.get("status") == "in_progress") else "started"
-        task["goal"] = payload.get("task") or payload.get("goal") or task["goal"]
+        goal = payload.get("task") or payload.get("goal") or task["goal"]
+        task["goal"] = with_next_step(goal, payload.get("next_step"), task["task_id"])
 
     def _handle_claim_event(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -244,6 +312,7 @@ class TaskStateReducer:
     ) -> None:
         """Handle TASK_COMPLETED event - mark task as completed."""
         task["status"] = "completed"
+        task["progress"] = task["last_handoff"] = None
 
     def _handle_task_failed(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
@@ -262,7 +331,7 @@ class TaskStateReducer:
     def _handle_task_updated(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
     ) -> None:
-        """Handle TASK_UPDATED event - update task goal, kind, or related_files.
+        """Handle TASK_UPDATED event - update task goal, next step, progress, kind, or related_files.
 
         An update on a completed task reopens it: status moves to "started", the
         same state a task_started without a claim produces, so resume_project
@@ -273,6 +342,10 @@ class TaskStateReducer:
             task["status"] = "started"
         if "goal" in payload and payload["goal"] is not None:
             task["goal"] = payload["goal"]
+        task["goal"] = with_next_step(task["goal"], payload.get("next_step"), task["task_id"])
+        if done := _short_text(payload.get("done"), 400):
+            agent = _agent_name(payload.get("agent_id"), event.agent_id)
+            task["progress"] = {"text": done, "by": agent, "at": event.created_at.isoformat()}
         if "kind" in payload and payload["kind"] is not None:
             task["kind"] = payload["kind"]
         if "related_files" in payload and payload["related_files"] is not None:
@@ -283,6 +356,7 @@ class TaskStateReducer:
     ) -> None:
         """Handle TASK_DELETED event - mark task as deleted."""
         task["status"] = "deleted"
+        task["progress"] = task["last_handoff"] = None
         task["deleted_reason"] = event.payload.get("reason")
 
     def _handle_dependency_added(
@@ -322,6 +396,7 @@ class TaskStateReducer:
             "event_id": event.id,
         }
         handoffs.append(handoff)
+        task["last_handoff"] = _handoff_note(event)
 
     def _handle_subtask(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]

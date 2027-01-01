@@ -324,11 +324,12 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
 
     from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+    from allbrain.snapshot.adapters import is_outdated
     from allbrain.storage.snapshot_repo import SnapshotRepo
 
     snapshot_repo = SnapshotRepo(context.repository.engine)
     latest = snapshot_repo.get_latest(project.id)
-    if latest is not None and not data.force:
+    if latest is not None and not data.force and not is_outdated(latest):
         delta_events = context.repository.list_events_after(
             project_path=context.project_path,
             event_cursor=latest.event_cursor,

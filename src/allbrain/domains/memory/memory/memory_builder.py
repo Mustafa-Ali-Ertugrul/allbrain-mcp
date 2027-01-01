@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Any
 
 from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.domains.memory.memory.memory_domain_items import _file_modification_items
@@ -120,8 +121,16 @@ class MemoryBuilder:
                 items.append(built)
         return items
 
+    def _task_goal(self, task_id: str, events: list[EventRead]) -> Any:
+        """Return the goal with its next step as the task projection shows it, else the goal of another event."""
+        from allbrain.orchestrator.task_state import TaskStateReducer
+
+        task = TaskStateReducer().build(events)["tasks"].get(task_id) or {}
+        others = (event for event in reversed(events) if event.type not in _GOAL_EVENTS)
+        return task.get("goal") or next(filter(None, (event.payload.get("goal") for event in others)), task_id)
+
     def _task_summary(self, task_id: str, events: list[EventRead], *, done: str | None, outcome: str) -> str:
-        goal = next((event.payload.get("goal") for event in reversed(events) if event.payload.get("goal")), task_id)
+        goal = self._task_goal(task_id, events)
         status = self._status(events)
         if status in FINISHED_STATUSES:
             # The next step and the last progress note of finished work are history; the outcome replaces them.
@@ -417,6 +426,7 @@ _TASK_STATES = {
     EventType.TASK_BLOCKED.value: "blocked",
     EventType.TASK_DELETED.value: "deleted",
 }
+_GOAL_EVENTS = {EventType.TASK_CREATED.value, EventType.TASK_STARTED.value, EventType.TASK_UPDATED.value}
 _OUTCOME_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,
     EventType.TASK_FAILED.value,

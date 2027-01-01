@@ -34,6 +34,7 @@ from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
+    brief_event,
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
@@ -233,7 +234,7 @@ def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarant
             fields["session_id"] = session_id
             event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
             _release_completed_task_locks(context, db, event, data)
-            saved.append(event_to_read(event).model_dump(mode="json"))
+            saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
         audit_tool_call(
             context,
             tool_name="save_events",
@@ -300,7 +301,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                     fields["session_id"] = session_id
                     event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
                     _release_completed_task_locks(context, db, event, data)
-                    saved.append(event_to_read(event).model_dump(mode="json"))
+                    saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
                 context.repository.batch_receipts.finalize_receipt(
                     db, receipt, event_ids=[event["id"] for event in saved]
                 )
@@ -354,7 +355,7 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
     return ToolResult(
         ok=True,
         data={
-            "events": [event.model_dump(mode="json") for event in stored],
+            "events": [brief_event(event.model_dump(mode="json")) for event in stored],
             "count": len(stored),
             "batch_key": batch_key,
         },
@@ -529,7 +530,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         # A saved event may be a quarantine_lifted promotion (or any type),
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
-        result_data = event_to_read(event).model_dump(mode="json")
+        result_data = brief_event(event_to_read(event).model_dump(mode="json"))
     if released_locks:
         result_data["released_locks"] = released_locks
     if warnings:
@@ -784,7 +785,10 @@ def _register_save_event(mcp, context: BrainContext) -> None:
             type: Event type identifier in snake_case (e.g., "task_created",
                 "task_assigned", "tool_call", "file_modified"). SCREAMING_SNAKE
                 aliases such as "TASK_CREATED" are also accepted.
-            payload: Event data as a JSON-serializable dict.
+            payload: Event data as a JSON-serializable dict. For task_started and
+                task_updated: "task_id", "goal", "next_step" (what to do next;
+                replaces only the step) and, for task_updated, "done" (what is
+                finished). The next agent gets them in `resume_point`.
             file_path: Optional source file path (for code-related events).
             source: Event source label (default "agent").
             session_id: Optional session ID to associate with.

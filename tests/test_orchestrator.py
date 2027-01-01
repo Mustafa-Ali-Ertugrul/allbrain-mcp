@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from allbrain.events import EventType
-from allbrain.server.tools.events import save_event_impl
+from allbrain.server.tools.events import get_event_impl, save_event_impl
 from allbrain.server.tools.orchestrator import _align_orchestration_view, orchestrate_project_impl
 from allbrain.server.tools.snapshots import create_snapshot_impl
 from allbrain.server.tools.tasks import (
@@ -40,8 +40,8 @@ def test_create_task_and_assignment_store_score_breakdown(tmp_path: Path) -> Non
     assert assignment["breakdown"]["latency"] == 1.0
     assert assignment["breakdown"]["load"] == 1.0
     assert assignment["breakdown"]["cold_start_weighted"] is True
-    event_payload = assigned.data["event"]["payload"]
-    assert event_payload["breakdown"] == assignment["breakdown"]
+    stored = get_event_impl(context, event_id=assigned.data["event"]["id"])
+    assert stored.data["payload"]["breakdown"] == assignment["breakdown"]
 
 
 def test_task_dependency_priority_queue_and_ownership_history_are_replayable(tmp_path: Path) -> None:

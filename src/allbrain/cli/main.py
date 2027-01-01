@@ -1671,13 +1671,15 @@ _CLAUDE_INVESTIGATION_MIN_TOOLS = 3
 _CLAUDE_UNCOUNTED_TOOLS = frozenset({"ToolSearch"})
 _CLAUDE_UNCOUNTED_PREFIX = "mcp__allbrain__"
 _CLAUDE_LINE_CAP = 100
+_CLAUDE_NEXT_CAP = 200
+_CLAUDE_STALE_ID_CAP = 40
 _CLAUDE_RULES = (
     "AllBrain task rules (record work as you go, do not rely on memory):\n"
     '- New work: save_event type "task_started", payload {"task_id": "<repo>:<slug>", "goal": "<repo>: <goal>"}.\n'
-    '- After each step: save_event "task_updated" with goal "<repo>: <goal> | next: <step>" and "done".\n'
+    '- After each step: save_event "task_updated" with "next_step" (what to do next) and "done".\n'
     '- Finished: save_event "task_completed" (summary, root_cause, solution, verification, open_issues, files).\n'
     '- On "devam et" or "continue": call resume_project detail "slim" and continue the same task_id.\n'
-    "- Investigation/diagnosis is work: task_updated with '| next:' before stopping unfinished."
+    "- Investigation/diagnosis is work: task_updated with next_step before stopping unfinished."
 )
 _CLAUDE_MULTI_TASK_RULE = (
     "If the user names one task, continue only that one; do not complete or change other open tasks unless asked."
@@ -1686,12 +1688,12 @@ _CLAUDE_SCOPE_PROMPT_CHARS = 120
 _CLAUDE_STOP_REASON = (
     "You changed files in this turn but recorded no AllBrain task. Record it now: save_event task_started if this "
     "was new work, then task_completed (summary, root_cause, solution, verification), or task_updated with "
-    "'| next: <step>' if unfinished. Then stop."
+    "next_step if unfinished. Then stop."
 )
 _CLAUDE_INVESTIGATION_REASON = (
     "You used tools in this turn but recorded nothing in AllBrain. If this was work (including "
-    "investigation/diagnosis) that someone may continue, record it now: task_started, then task_updated with goal "
-    "'<repo>: <goal> | next: <next step>' (or task_completed if finished). If it was only a quick question, just stop."
+    "investigation/diagnosis) that someone may continue, record it now: task_started, then task_updated with "
+    "next_step (or task_completed if finished). If it was only a quick question, just stop."
 )
 
 
@@ -1855,17 +1857,42 @@ def _scope_stop_reason(scan: _TurnScan) -> str | None:
     return (
         f"You completed {', '.join(scan.completed)} in this turn. The user asked: '{prompt}'. "
         "If the user did not ask for all of these, reopen the extra ones with task_updated "
-        "(goal '<repo>: <goal> | next: <step>') and say so in your reply; if they did, just stop."
+        "(with next_step) and say so in your reply; if they did, just stop."
     )
 
 
-def _open_task_lines(context: BrainContext) -> tuple[list[str], int, list[str]]:
-    """Return the newest open-task lines, the number of such tasks, and open task IDs without a usable goal."""
+def _resume_data(context: BrainContext) -> dict[str, Any]:
     from allbrain.server.tools.snapshots import resume_project_impl
 
     data = resume_project_impl(context, detail="full").data
-    if not isinstance(data, dict):
-        return [], 0, []
+    return data if isinstance(data, dict) else {}
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Keep stored text on one visible line: line breaks and control characters could forge a rule below."""
+    return " ".join("".join(char if char.isprintable() else " " for char in text).split())[:limit]
+
+
+def _next_step_line(data: dict[str, Any]) -> str | None:
+    point = data.get("resume_point")
+    if not isinstance(point, dict) or not (step := _one_line(point.get("next_step") or "", _CLAUDE_NEXT_CAP)):
+        return None
+    return _one_line(f"Continue with {point['task_id']}, next: {step}", _CLAUDE_NEXT_CAP)
+
+
+def _stale_task_line(data: dict[str, Any]) -> str | None:
+    stale = data.get("stale_open_tasks")
+    if not stale:
+        return None
+    count = data["stale_open_task_count"]
+    names = ", ".join(_one_line(item["task_id"], _CLAUDE_STALE_ID_CAP) for item in stale)
+    more = f" (+{count - len(stale)} more)" if count > len(stale) else ""
+    return f"{count} open task(s) without activity for 7+ days: {names}{more}. Ask the user before closing any of them."
+
+
+def _open_task_lines(context: BrainContext, data: dict[str, Any] | None = None) -> tuple[list[str], int, list[str]]:
+    """Return the newest open-task lines, the number of such tasks, and open task IDs without a usable goal."""
+    data = _resume_data(context) if data is None else data
     without_goal: list[str] = []
     if "open_task_items" in data:
         without_goal = data["invalid_open_task_ids"]
@@ -1877,7 +1904,7 @@ def _open_task_lines(context: BrainContext) -> tuple[list[str], int, list[str]]:
     lines = []
     for task_id, label in items[-_CLAUDE_TASK_CAP:]:  # most recently active tasks come last
         text = f"- {task_id} | {label}" if task_id else f"- {label}"
-        lines.append(" ".join(text.split())[:_CLAUDE_LINE_CAP])  # a line break in a goal could forge a rule below
+        lines.append(_one_line(text, _CLAUDE_LINE_CAP))
     return lines, len(items), without_goal
 
 
@@ -1926,9 +1953,11 @@ def _claude_session_start(
     _reconcile_project_sessions(repo, project_path, agent)
     context = BrainContext(repository=repo, project_path=str(project_path), active_session=session, agent_name=agent)
     try:
-        lines, total, without_goal = _open_task_lines(context)
+        data = _resume_data(context)
+        lines, total, without_goal = _open_task_lines(context, data)
+        next_line, stale_line = _next_step_line(data), _stale_task_line(data)
     except Exception:  # a memory read problem must not break the session
-        lines, total, without_goal = [], -1, []
+        lines, total, without_goal, next_line, stale_line = [], -1, [], None, None
     if total < 0:
         status = "AllBrain: could not read open tasks for this project."
     elif total == 0 and not without_goal:
@@ -1937,9 +1966,13 @@ def _claude_session_start(
         status = "\n".join([f"AllBrain: {total} open task(s) for {Path(str(project_path)).name}:", *lines])
         if total > len(lines):
             status += f"\n(+{total - len(lines)} more; call resume_project for the full list)"
+    if stale_line:
+        status += f"\n{stale_line}"
     if without_goal:
-        names = ", ".join(" ".join(task_id.split()) for task_id in without_goal[-_CLAUDE_TASK_CAP:])
+        names = ", ".join(_one_line(task_id, _CLAUDE_LINE_CAP) for task_id in without_goal[-_CLAUDE_TASK_CAP:])
         status += f"\n{len(without_goal)} open task(s) without a usable goal: {names}"[:_CLAUDE_LINE_CAP]
+    if next_line:
+        status += f"\n{next_line}"
     context = f"{status}\n{_CLAUDE_RULES}"
     if total >= 2:
         context += f"\n{_CLAUDE_MULTI_TASK_RULE}"

@@ -16,6 +16,10 @@ from typing import Any
 from allbrain.models.schemas import UserInputError
 from allbrain.server.context import BrainContext
 
+_BRIEF_TEXT_LIMIT = 300
+_BRIEF_TEXT_KEEP = 200
+_BRIEF_LIST_LIMIT = 20
+
 # ── Deprecated re-exports (v0.3.0 removal) ────────────────────────────────
 # Symbols that now live in domain submodules. Importing them from this facade
 # still works but emits a DeprecationWarning so callers migrate before v0.3.0.
@@ -126,3 +130,22 @@ def atomic_write(context: BrainContext):
         except Exception:
             db.rollback()
             raise
+
+
+def _brief_value(value: Any) -> Any:
+    if isinstance(value, str) and len(value) > _BRIEF_TEXT_LIMIT:
+        return f"{value[:_BRIEF_TEXT_KEEP]}… [{len(value)} characters stored]"
+    if isinstance(value, list):
+        return [_brief_value(item) for item in value[:_BRIEF_LIST_LIMIT]]
+    if isinstance(value, dict):
+        return {key: _brief_value(item) for key, item in value.items()}
+    return value
+
+
+def brief_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Return a stored event for an answer without repeating long texts the caller has just sent.
+
+    ``get_event`` returns the whole event. ``payload_shortened`` marks an answer that was cut.
+    """
+    brief = {key: _brief_value(value) if key in ("payload", "task_hint") else value for key, value in event.items()}
+    return event if brief == event else {**brief, "payload_shortened": True}

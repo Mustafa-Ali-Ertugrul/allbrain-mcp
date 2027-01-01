@@ -155,8 +155,8 @@ _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset({"integrity_hash", "_meta"})
 _QUARANTINE_META_KEYS: frozenset[str] = frozenset({"quarantined"})
 
 # Task kinds honoured by create_task (docstring + peer scoring table).
-_TASK_KINDS: frozenset[str] = frozenset(
-    {"architecture", "design", "implementation", "refactor", "research", "review", "reasoning", "testing"}
+TASK_KINDS: frozenset[str] = frozenset(
+    {"architecture", "bugfix", "design", "implementation", "refactor", "research", "review", "reasoning", "testing"}
 )
 
 
@@ -528,8 +528,8 @@ class CreateTaskInput(BaseInputModel):
     @field_validator("kind")
     @classmethod
     def validate_kind(cls, value: str) -> str:
-        if value not in _TASK_KINDS:
-            raise UserInputError(f"invalid kind '{value}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
+        if value not in TASK_KINDS:
+            raise UserInputError(f"invalid kind '{value}'; allowed: {', '.join(sorted(TASK_KINDS))}")
         return value
 
     @field_validator("related_files")
@@ -583,13 +583,14 @@ class UpdateTaskInput(BaseInputModel):
     goal: str | None = Field(default=None, min_length=1, max_length=10000)
     kind: str | None = Field(default=None, min_length=1, max_length=50)
     related_files: list[str] | None = Field(default=None, max_length=50)
+    next_step: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
     def validate_change(self) -> UpdateTaskInput:
-        if self.goal is None and self.kind is None and self.related_files is None:
-            raise UserInputError("update_task needs goal, kind or related_files")
-        if self.kind is not None and self.kind not in _TASK_KINDS:
-            raise UserInputError(f"invalid kind '{self.kind}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
+        if self.goal is None and self.kind is None and self.related_files is None and self.next_step is None:
+            raise UserInputError("update_task needs goal, kind, related_files or next_step")
+        if self.kind is not None and self.kind not in TASK_KINDS:
+            raise UserInputError(f"invalid kind '{self.kind}'; allowed: {', '.join(sorted(TASK_KINDS))}")
         return self
 
     @field_validator("related_files")

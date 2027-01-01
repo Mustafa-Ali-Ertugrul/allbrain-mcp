@@ -61,6 +61,7 @@ def _build_snapshot_if_due(
     if project is None or project.id is None:
         return
     from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
+    from allbrain.snapshot.adapters import is_outdated
     from allbrain.snapshot.constants import (
         DEFAULT_EVENT_WEIGHT,
         EVENT_WEIGHTS,
@@ -87,7 +88,7 @@ def _build_snapshot_if_due(
         EVENT_WEIGHTS.get(event_type, DEFAULT_EVENT_WEIGHT) * count for event_type, count in event_counts.items()
     )
     baseline_due = latest is None and force_baseline and has_semantic_events
-    if not baseline_due and weight < context.auto_snapshot_threshold:
+    if not baseline_due and weight < context.auto_snapshot_threshold and not is_outdated(latest):
         return
     with profile_stage("snapshot.build"):
         all_events = iter_events_through_cursor(

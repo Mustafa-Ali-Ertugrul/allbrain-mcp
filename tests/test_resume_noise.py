@@ -77,6 +77,7 @@ def test_slim_states_each_task_once(context) -> None:
     _seed(context)
     slim = resume_project_impl(context, detail="slim", include_git=False).data
 
+    assert slim.pop("resume_point")["next_step"] == "finish it"
     assert str(slim).count("finish it") == 1
     assert "stale step" not in str(slim)
 

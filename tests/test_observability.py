@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from allbrain.events import EventType
-from allbrain.server.tools.events import save_event_impl
+from allbrain.server.tools.events import get_event_impl, save_event_impl
 from allbrain.server.tools.observability import (
     compare_agents_impl,
     get_observability_dashboard_impl,
@@ -26,7 +26,8 @@ def test_assignment_persists_selection_decision_event(tmp_path: Path) -> None:
     assert assigned.data["decision_event"]["type"] == EventType.SELECTION_DECISION.value
     assert assigned.data["decision_event"]["payload"]["task_id"] == "task_sec"
     assert assigned.data["decision_event"]["payload"]["agent_id"] == assigned.data["assignment"]["agent_id"]
-    assert assigned.data["decision_event"]["payload"]["breakdown"] == assigned.data["assignment"]["breakdown"]
+    stored = get_event_impl(context, event_id=assigned.data["decision_event"]["id"])
+    assert stored.data["payload"]["breakdown"] == assigned.data["assignment"]["breakdown"]
 
 
 def test_workflow_replay_attaches_selection_decision_to_assignment(tmp_path: Path) -> None:

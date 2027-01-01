@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from allbrain.snapshot.engine import Snapshot
-from allbrain.snapshot.versions import snapshot_versions
+from allbrain.snapshot.versions import is_compatible, snapshot_versions
+
+
+def is_outdated(snapshot: Snapshot | None) -> bool:
+    """Return True for a snapshot no reader can use: until it is replaced, every read replays the whole history."""
+    return snapshot is not None and not is_compatible(SnapshotAdapter().adapt(snapshot).metadata)
 
 
 class SnapshotAdapter:

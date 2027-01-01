@@ -12,6 +12,7 @@ from uuid6 import uuid7
 
 from allbrain.events import EventType
 from allbrain.models.entities import QueueItemRecord, WorkerLeaseRecord, utc_now
+from allbrain.models.schemas import UserInputError
 from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
@@ -19,6 +20,8 @@ from allbrain.server.tools.projections import has_actionable_goal, queue_task_re
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session, read_session
+
+_NEVER_QUEUED_HINT = ", or save_event task_completed if the task was never queued"
 
 
 def _current_project_id(context: BrainContext, session: Session | None = None) -> int | None:
@@ -254,7 +257,7 @@ class QueueManager:
             goal=goal or task_id,
             agent_id=to_agent,
             workflow_id=task_id,
-            metadata=metadata_update,
+            metadata=_merge_metadata(None, metadata_update or {}),
             idempotency_prefix="task",
             _session=_session,
         )
@@ -700,15 +703,17 @@ class QueueProcessor:
     def renew(
         self,
         *,
-        queue_item_id: str,
-        lease_id: str,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
         server_instance_id: str,
         lease_ttl_seconds: int = 120,
     ) -> dict[str, Any]:
         if lease_ttl_seconds < 30 or lease_ttl_seconds > 3600:
             raise ValueError("lease_ttl_seconds must be between 30 and 3600")
         with open_write_session(self.context.repository.engine) as db:
-            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id)
+            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id, task_id)
+            lease_id = record.lease_id
             expires_at = utc_now() + timedelta(seconds=lease_ttl_seconds)
             record.leased_by = server_instance_id
             record.lease_expires_at = expires_at
@@ -733,14 +738,16 @@ class QueueProcessor:
     def complete(
         self,
         *,
-        queue_item_id: str,
-        lease_id: str,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
         server_instance_id: str,
         output: str,
         artifacts: list[str],
     ) -> dict[str, Any]:
         with open_write_session(self.context.repository.engine) as db:
-            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id)
+            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id, task_id, _NEVER_QUEUED_HINT)
+            lease_id = record.lease_id
             record.state = "completed"
             record.updated_at = utc_now()
             lease = db.get(WorkerLeaseRecord, lease_id)
@@ -770,14 +777,16 @@ class QueueProcessor:
     def fail(
         self,
         *,
-        queue_item_id: str,
-        lease_id: str,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
         server_instance_id: str,
         reason: str,
         requeue: bool,
     ) -> dict[str, Any]:
         with open_write_session(self.context.repository.engine) as db:
-            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id)
+            record = self._leased_record(db, queue_item_id, lease_id, server_instance_id, task_id)
+            lease_id = record.lease_id
             will_requeue = requeue and record.attempts < self.max_attempts
             record.state = "queued" if will_requeue else "failed"
             record.lease_id = None
@@ -901,7 +910,42 @@ class QueueProcessor:
                     {"reason": "max_attempts_exhausted", "lease_id": old_lease},
                 )
 
-    def _leased_record(self, db, queue_item_id: str, lease_id: str, server_instance_id: str) -> QueueItemRecord:
+    def _held_lease(self, db, task_id: str | None, server_instance_id: str, hint: str) -> tuple[str, str | None]:
+        """Find the one lease this server holds for the task.
+
+        The agent name is not enough here: two sessions of one agent must not close each other's work.
+        """
+        project_id = _current_project_id(self.context, db)
+        rows = []
+        if project_id is not None and server_instance_id:
+            statement = select(QueueItemRecord).where(
+                QueueItemRecord.project_id == project_id,
+                QueueItemRecord.task_id == task_id,
+                QueueItemRecord.state == "leased",
+                QueueItemRecord.leased_by == server_instance_id,
+                col(QueueItemRecord.lease_id).is_not(None),
+            )
+            rows = db.exec(statement).all()
+        if not rows:
+            raise UserInputError(f"this session holds no lease for task {task_id}; call claim_task first{hint}")
+        if len(rows) > 1:
+            ids = ", ".join(sorted(row.id for row in rows))
+            raise UserInputError(
+                f"this session holds {len(rows)} leases for task {task_id}; give queue_item_id and lease_id: {ids}"
+            )
+        return rows[0].id, rows[0].lease_id
+
+    def _leased_record(
+        self,
+        db,
+        queue_item_id: str | None,
+        lease_id: str | None,
+        server_instance_id: str,
+        task_id: str | None = None,
+        hint: str = "",
+    ) -> QueueItemRecord:
+        if queue_item_id is None:
+            queue_item_id, lease_id = self._held_lease(db, task_id, server_instance_id, hint)
         record = db.get(QueueItemRecord, queue_item_id)
         if record is None:
             raise ValueError("queue item not found")
@@ -923,6 +967,8 @@ class QueueProcessor:
             )
             if utc_now() > expires:
                 raise ValueError("lease has expired")
+        if task_id is not None and record.task_id != task_id:
+            raise UserInputError(f"queue item {queue_item_id} belongs to another task than {task_id}")
         return record
 
 
@@ -1040,6 +1086,12 @@ def _release_active_leases(db, queue_item_id: str, now: datetime) -> None:
         db.add(lease)
 
 
+def _merge_metadata(old: Any, update: dict[str, Any]) -> dict[str, Any]:
+    """Apply the update; a key set to None is removed, so an earlier handoff leaves nothing behind."""
+    merged = {**(old if isinstance(old, dict) else {}), **update}
+    return {key: value for key, value in merged.items() if value is not None}
+
+
 def _apply_reassignment(
     record: QueueItemRecord,
     to_agent: str,
@@ -1064,15 +1116,9 @@ def _apply_reassignment(
         if goal is not None:
             node["goal"] = goal
         if metadata_update:
-            node_meta = node.get("metadata")
-            merged_node_meta = dict(node_meta) if isinstance(node_meta, dict) else {}
-            merged_node_meta.update(metadata_update)
-            node["metadata"] = merged_node_meta
+            node["metadata"] = _merge_metadata(node.get("metadata"), metadata_update)
     if metadata_update:
-        top_meta = payload.get("metadata")
-        merged_top_meta = dict(top_meta) if isinstance(top_meta, dict) else {}
-        merged_top_meta.update(metadata_update)
-        payload["metadata"] = merged_top_meta
+        payload["metadata"] = _merge_metadata(payload.get("metadata"), metadata_update)
     record.payload_json = _dumps_json(sanitize_payload(payload))
 
 

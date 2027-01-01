@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field
 
 from allbrain.events import EventType
 from allbrain.models.schemas import (
+    TASK_KINDS,
     AssignTaskInput,
     CreateTaskInput,
     DeleteTaskInput,
@@ -27,6 +28,7 @@ from allbrain.orchestrator import (
     TaskGraphBuilder,
     TaskStateReducer,
 )
+from allbrain.security.quarantine import is_quarantined, quarantine_if_suspicious, scan_prompt_injection
 from allbrain.security.rate_limit import check_tool_rate
 from allbrain.server.context import BrainContext
 from allbrain.server.queueing import QueueCoordinator
@@ -35,6 +37,7 @@ from allbrain.server.tools._shared import (
     atomic_write,
     audit_tool_call,
     bind_session_id,
+    brief_event,
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools._tasks import (
@@ -51,7 +54,9 @@ from allbrain.storage.repository import event_to_read
 logger = logging.getLogger(__name__)
 
 _IGNORED_PEER_AGENTS = frozenset({"", "unknown", "any", "allbrain", "system"})
+TaskKindArg = Annotated[str, Field(json_schema_extra={"enum": sorted(TASK_KINDS)})]
 _DEFAULT_PEER_SCORES: dict[str, int] = {
+    "bugfix": 10,
     "implementation": 10,
     "refactor": 10,
     "testing": 10,
@@ -76,6 +81,26 @@ class _HandoffTaskExtendedInput(HandoffTaskInput):
     verification_commands: list[str] | None = Field(default=None, max_length=100)
     open_questions: list[str] | None = Field(default=None, max_length=100)
     invariants: list[str] | None = Field(default=None, max_length=100)
+
+
+_ASSIGNMENT_DETAILS = ("breakdown", "candidate_agents", "selection_decision")
+
+
+def _event_answer(event: Any, *left_out: str) -> dict[str, Any]:
+    """Return a stored event for an answer, without payload keys the answer already holds elsewhere."""
+    data = event_to_read(event).model_dump(mode="json")
+    data["payload"] = {key: value for key, value in data["payload"].items() if key not in left_out}
+    return brief_event(data)
+
+
+def _brief_assignment(assignment: dict[str, Any]) -> dict[str, Any]:
+    """Keep the chosen agent's breakdown and only the score of the other candidates."""
+    candidates = [
+        {key: item[key] for key in ("agent_id", "score") if key in item} if isinstance(item, dict) else item
+        for item in assignment["candidate_agents"]
+    ]
+    kept = {key: value for key, value in assignment.items() if key != "selection_decision"}
+    return {**kept, "candidate_agents": candidates}
 
 
 def _discover_project_agents(context: BrainContext) -> tuple[set[str], set[str]]:
@@ -226,7 +251,7 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             _session=db,
         )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    payload = event_to_read(event).model_dump(mode="json")
+    payload = _event_answer(event)
     if data.enqueue:
         queue_item = QueueCoordinator(context).enqueue_task(
             task_id=task_id,
@@ -300,9 +325,9 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     return ToolResult(
         ok=True,
         data={
-            "event": event_to_read(event).model_dump(mode="json"),
-            "decision_event": event_to_read(decision_event).model_dump(mode="json"),
-            "assignment": assignment,
+            "event": _event_answer(event, *_ASSIGNMENT_DETAILS),
+            "decision_event": _event_answer(decision_event, *_ASSIGNMENT_DETAILS),
+            "assignment": _brief_assignment(assignment),
         },
     )
 
@@ -410,6 +435,7 @@ def _append_handoff_events(
     assignment: dict[str, Any],
     resolved_to: str,
     handoff_extras: dict[str, Any],
+    raw_input: dict[str, Any],
 ) -> tuple[Any, Any, Any, dict[str, Any] | None, dict[str, Any]]:
     handoff_payload = {
         "task_id": data.task_id,
@@ -419,6 +445,9 @@ def _append_handoff_events(
         "assignment": assignment,
         **handoff_extras,
     }
+    # Only the note is hidden then: the assignment event below still moves the task.
+    handoff_payload = quarantine_if_suspicious(handoff_payload, raw_input, tool_name="handoff_task")
+    note = {**({"handoff_reason": data.reason} if data.reason is not None else {}), **handoff_extras}
     with atomic_write(context) as db:
         get_open_task_or_raise(load_known_tasks(context, data.task_id, _session=db), data.task_id)
         _check_handoff_lease(context, data.task_id, data.from_agent, _session=db)
@@ -470,8 +499,8 @@ def _append_handoff_events(
             "handoff_from": data.from_agent,
             "handoff_to": resolved_to,
             "handoff_event_id": handoff_event.id,
-            **({"handoff_reason": data.reason} if data.reason is not None else {}),
-            **handoff_extras,
+            **dict.fromkeys(("handoff_reason", *_STRUCTURED_HANDOFF_FIELDS)),  # drops an earlier handoff's note
+            **({} if is_quarantined(handoff_payload) else note),
         }
         queue_item = QueueCoordinator(context).reassign_task_queue_item(
             task_id=data.task_id,
@@ -495,6 +524,9 @@ def _append_handoff_events(
 @handle_tool_errors
 def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = _HandoffTaskExtendedInput.model_validate(kwargs)
+    # Agent names decide who gets the task, so they cannot be hidden like the note: refuse them instead.
+    if scan_prompt_injection([kwargs.get("from_agent"), kwargs.get("to_agent")]):
+        raise UserInputError("from_agent and to_agent must be agent names")
     bound_session_id = bind_session_id(context, None)
     project = context.repository.get_project_by_path(context.project_path)
     if project is None or project.id is None:
@@ -523,15 +555,16 @@ def handoff_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         assignment=recommendation["assignment"],
         resolved_to=resolved_to,
         handoff_extras=handoff_extras,
+        raw_input=kwargs,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
     return ToolResult(
         ok=True,
         data={
-            "handoff_event": event_to_read(handoff_event).model_dump(mode="json"),
-            "assigned_event": event_to_read(assigned_event).model_dump(mode="json"),
-            "decision_event": event_to_read(decision_event).model_dump(mode="json"),
-            "handoff": recommendation,
+            "handoff_event": _event_answer(handoff_event, "assignment"),
+            "assigned_event": _event_answer(assigned_event, *_ASSIGNMENT_DETAILS),
+            "decision_event": _event_answer(decision_event, *_ASSIGNMENT_DETAILS),
+            "handoff": {**recommendation, "assignment": _brief_assignment(recommendation["assignment"])},
             "queue": queue_item,
             **locks,
         },
@@ -563,18 +596,20 @@ def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = UpdateTaskInput.model_validate(kwargs)
     load_known_tasks(context, data.task_id)
     bound_session_id = bind_session_id(context, None)
+    payload = {
+        "task_id": data.task_id,
+        "goal": data.goal,
+        "kind": data.kind,
+        "related_files": data.related_files,
+        **({"next_step": data.next_step} if data.next_step is not None else {}),
+    }
     with atomic_write(context) as db:
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
             type=EventType.TASK_UPDATED.value,
             source="allbrain",
-            payload={
-                "task_id": data.task_id,
-                "goal": data.goal,
-                "kind": data.kind,
-                "related_files": data.related_files,
-            },
+            payload=quarantine_if_suspicious(payload, kwargs, tool_name="update_task"),
             task_hint=data.goal,
             _session=db,
         )
@@ -586,7 +621,7 @@ def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             _session=db,
         )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    return ToolResult(ok=True, data=event_to_read(event).model_dump(mode="json"))
+    return ToolResult(ok=True, data=_event_answer(event))
 
 
 @handle_tool_errors
@@ -620,7 +655,7 @@ def register_tools(mcp, context: BrainContext) -> None:
     @mcp.tool
     def create_task(
         goal: str,
-        kind: str = "implementation",
+        kind: TaskKindArg = "implementation",
         related_files: list[str] | None = None,
         priority: int = 3,
         task_id: str | None = None,
@@ -634,7 +669,7 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Args:
             goal: Task objective (what, not how).
-            kind: Category (implementation/review/testing/research/design).
+            kind: Category (implementation/bugfix/refactor/review/testing/research/design/...).
             related_files: Optional related file paths.
             priority: 1-5 importance (default 3).
             task_id: Optional explicit ID; else UUIDv7.
@@ -742,10 +777,11 @@ def register_tools(mcp, context: BrainContext) -> None:
     def update_task(
         task_id: str,
         goal: str | None = None,
-        kind: str | None = None,
+        kind: TaskKindArg | None = None,
         related_files: list[str] | None = None,
+        next_step: str | None = None,
     ) -> dict[str, Any]:
-        """Update a task's goal, kind, or related_files after creation.
+        """Update a task's goal, next step, kind, or related_files after creation.
 
         Unlike `change_task_priority` which only updates the priority field,
         this tool allows modifying the core task definition. Fields set to
@@ -758,10 +794,12 @@ def register_tools(mcp, context: BrainContext) -> None:
         Args:
             task_id: ID of the task to update (must exist in the event log).
             goal: Optional new task objective. Pass None to keep existing.
-            kind: Optional new task category (e.g., "implementation", "review",
+            kind: Optional new task category (e.g., "implementation", "bugfix", "review",
                 "testing", "research"). Pass None to keep existing.
             related_files: Optional list of file paths to replace the existing
                 list entirely (not merged). Pass None to keep existing.
+            next_step: Optional text saying what to do next; the goal stays.
+                Pass None to keep the existing step, "" to remove it.
 
         Returns:
             The created TASK_UPDATED event as a JSON-serializable dict.
@@ -772,6 +810,7 @@ def register_tools(mcp, context: BrainContext) -> None:
             goal=goal,
             kind=kind,
             related_files=related_files,
+            next_step=next_step,
         )
         return result.model_dump(mode="json")
 

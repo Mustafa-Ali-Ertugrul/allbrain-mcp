@@ -1,6 +1,7 @@
 {
   "codex": {
     "implementation": 10,
+    "bugfix": 10,
     "refactor": 9,
     "testing": 5,
     "architecture": 6,
@@ -13,6 +14,7 @@
     "architecture": 10,
     "reasoning": 10,
     "implementation": 7,
+    "bugfix": 7,
     "refactor": 8,
     "testing": 6,
     "design": 10,
@@ -21,6 +23,7 @@
   },
   "opencode": {
     "implementation": 7,
+    "bugfix": 7,
     "refactor": 6,
     "testing": 10,
     "architecture": 4,

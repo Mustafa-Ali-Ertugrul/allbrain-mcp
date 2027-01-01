@@ -9,9 +9,9 @@ import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
@@ -54,6 +54,9 @@ _FEW_MATCHES_HINT = (
 # not invalidate the cache for the next identical call.
 _GRAPH_CACHE_WATERMARK_IGNORED_TYPES = frozenset({"tool_call", "tool_call_outcome"})
 _GRAPH_CACHE_LOCK = threading.RLock()
+_SHOWN_SOURCE_IDS = 3
+
+MemoryKindArg = Annotated[str, Field(json_schema_extra={"enum": sorted(VALID_MEMORY_KINDS)})]
 
 
 def _check_memory_files(files: list[str] | None) -> list[str] | None:
@@ -76,6 +79,7 @@ class RememberInput(BaseInputModel):
     pinned: bool = False
     scope: Literal["project", "global"] = "project"
     supersedes: str | None = Field(default=None, max_length=255)
+    task_id: str | None = None
 
     @field_validator("files")
     @classmethod
@@ -86,6 +90,17 @@ class RememberInput(BaseInputModel):
     @classmethod
     def coerce_pinned(cls, value: Any) -> Any:
         return _coerce_bool(value)
+
+    @model_validator(mode="after")
+    def check_task_id(self) -> RememberInput:
+        if self.task_id is None:
+            return self
+        self.task_id = self.task_id.strip()
+        if not self.task_id or len(self.task_id) > 200 or not self.task_id.isprintable():
+            raise UserInputError("task_id must be 1-200 characters on one line")
+        if self.scope == "global":
+            raise UserInputError("task_id needs scope 'project': a task belongs to one project")
+        return self
 
 
 class SupersedeMemoryInput(BaseInputModel):
@@ -317,6 +332,7 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         title=raw_payload["title"],
         content=raw_payload["content"],
         rationale=raw_payload["rationale"],
+        labels=[kwargs.get(name) for name in ("tags", "files", "task_id")],
         tool_name="remember",
     )
     created = context.repository.memories.create_memory(
@@ -326,7 +342,7 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         content=data.content,
         rationale=data.rationale,
         files=data.files,
-        tags=data.tags,
+        tags=[*(data.tags or []), *([f"task:{data.task_id}"] if data.task_id else [])],
         importance=data.importance,
         pinned=data.pinned,
         scope=data.scope,
@@ -375,6 +391,7 @@ def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raw_title=raw_payload["title"],
         raw_content=raw_payload["content"],
         raw_rationale=raw_payload["rationale"],
+        raw_labels=[kwargs.get(name) for name in ("tags", "files")],
     )
     quarantined = created["status"] == "quarantined"
     if not quarantined:
@@ -727,6 +744,14 @@ def _merge_workflow_results(
     return merged[:top_k]
 
 
+def _with_newest_sources(hit: dict[str, object]) -> dict[str, object]:
+    """Name only the newest source events: a long task can have hundreds."""
+    sources = hit.get("source_event_ids")
+    if not isinstance(sources, (list, tuple)) or len(sources) <= _SHOWN_SOURCE_IDS:
+        return hit
+    return {**hit, "source_event_ids": list(sources[-_SHOWN_SOURCE_IDS:]), "source_event_count": len(sources)}
+
+
 def _search_diagnostics(
     context: BrainContext,
     *,
@@ -835,8 +860,8 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         search["hint"] = hint
     result: dict[str, object] = {
         "memories": durable_hits,
-        "similar_workflows": merged_workflows,
-        "failure_patterns": failure_patterns,
+        "similar_workflows": [_with_newest_sources(hit) for hit in merged_workflows],
+        "failure_patterns": [_with_newest_sources(hit) for hit in failure_patterns],
         "search": search,
     }
     if backend == "dense":
@@ -935,7 +960,7 @@ def _memory_items_across_projects(
 def _register_remember(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
     def remember(
-        kind: str,
+        kind: MemoryKindArg,
         title: str,
         content: str,
         rationale: str | None = None,
@@ -945,8 +970,13 @@ def _register_remember(mcp: Any, context: BrainContext) -> None:
         pinned: bool = False,
         scope: Literal["project", "global"] = "project",
         supersedes: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Store a typed, mutable durable memory (decision, gotcha, convention, bug_root_cause, etc.)."""
+        """Store a typed, mutable durable memory (decision, gotcha, convention, bug_root_cause, etc.).
+
+        With ``task_id`` the note belongs to that task: ``get_context_pack`` shows it first
+        when the task is continued.
+        """
         return remember_impl(
             context,
             kind=kind,
@@ -959,6 +989,7 @@ def _register_remember(mcp: Any, context: BrainContext) -> None:
             pinned=pinned,
             scope=scope,
             supersedes=supersedes,
+            task_id=task_id,
         ).model_dump(mode="json")
 
 
@@ -1035,6 +1066,8 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         Search compares words: if the notes may be in another language than the question, write the
         question in both languages in one query. Include exact names such as files, error texts, or
         identifiers. A weak lexical match returns ``search["hint"]`` with this advice.
+        ``kind`` is a memory kind (decision, gotcha, convention, bug_root_cause, preference,
+        rejected_alternative, fact) or an event kind such as workflow or failure_pattern.
         """
         return retrieve_memory_impl(
             context,

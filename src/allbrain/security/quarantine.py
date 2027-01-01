@@ -59,14 +59,16 @@ def _raw_strings(value: Any) -> list[str]:
     return found
 
 
-def classify_memory_payload(*, title: str, content: str, rationale: str | None, tool_name: str) -> bool:
+def classify_memory_payload(
+    *, title: str, content: str, rationale: str | None, tool_name: str, labels: Any = None
+) -> bool:
     """Classify a durable-memory write for prompt-injection quarantine.
 
     Code quoted in backticks (`` `DROP TABLE x` ``) is a note about code, the
     same rule as in ``sanitize_user_text``. A directive still counts inside
-    backticks.
+    backticks. ``labels`` are the short texts stored with the note: tags, files and its task.
     """
-    fields = {"content": content, "title": title, "rationale": rationale}
+    fields = {"content": content, "title": title, "rationale": rationale, "labels": labels}
     injection_matches = scan_prompt_injection(fields)
     code_patterns = {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}
     if injection_matches and code_patterns.issuperset(injection_matches):
@@ -95,6 +97,26 @@ def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:
     meta[_QUARANTINE_KEY] = True
     result[_META_KEY] = meta
     return result
+
+
+def quarantine_if_suspicious(payload: dict[str, Any], raw: Any, *, tool_name: str) -> dict[str, Any]:
+    """Return the payload, marked as quarantined when the raw input looks like a prompt injection.
+
+    Validation masks such text, so the validated payload alone no longer shows it.
+    """
+    matches = scan_prompt_injection(raw)
+    if not matches:
+        return payload
+    logger.warning(
+        "security_event",
+        extra={
+            "event": "prompt_injection_detected",
+            "matched_patterns": matches,
+            "tool": tool_name,
+            "action": "quarantined",
+        },
+    )
+    return mark_quarantined(payload)
 
 
 def is_quarantined(payload: dict[str, Any]) -> bool:

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Self
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 
 from allbrain.models.schemas import (
     BaseInputModel,
@@ -27,28 +27,33 @@ _CLIENT_QUEUE_ERRORS = (
 )
 
 
-class RenewTaskLeaseInput(BaseInputModel):
+class _HeldLeaseInput(BaseInputModel):
+    """Names a claimed queue item by its ids or, when this session holds one lease for it, by its task."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    queue_item_id: str = Field(min_length=1, max_length=255)
-    lease_id: str = Field(min_length=1, max_length=255)
+    queue_item_id: str | None = Field(default=None, min_length=1, max_length=255)
+    lease_id: str | None = Field(default=None, min_length=1, max_length=255)
+    task_id: str | None = Field(default=None, min_length=1, max_length=255)
+
+    @model_validator(mode="after")
+    def check_reference(self) -> Self:
+        ids = [self.queue_item_id, self.lease_id]
+        if None in ids and (ids != [None, None] or self.task_id is None):
+            raise UserInputError("give queue_item_id and lease_id, or task_id alone")
+        return self
+
+
+class RenewTaskLeaseInput(_HeldLeaseInput):
     lease_ttl_seconds: int = Field(default=120, ge=30, le=3600)
 
 
-class CompleteTaskInput(BaseInputModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    queue_item_id: str = Field(min_length=1, max_length=255)
-    lease_id: str = Field(min_length=1, max_length=255)
+class CompleteTaskInput(_HeldLeaseInput):
     output: str = Field(max_length=100_000)
     artifacts: list[str] | None = Field(default=None, max_length=100)
 
 
-class FailTaskInput(BaseInputModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    queue_item_id: str = Field(min_length=1, max_length=255)
-    lease_id: str = Field(min_length=1, max_length=255)
+class FailTaskInput(_HeldLeaseInput):
     reason: str = Field(max_length=10_000)
     requeue: bool = True
 
@@ -63,6 +68,8 @@ def _run(context: BrainContext, operation, **kwargs: Any) -> ToolResult:
     context.ensure_active_session()
     try:
         return ToolResult(ok=True, data=operation(**kwargs))
+    except UserInputError:
+        raise
     except ValueError as exc:
         msg = str(exc)
         if any(prefix in msg for prefix in _CLIENT_QUEUE_ERRORS):
@@ -103,6 +110,7 @@ def renew_task_lease_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         coordinator.renew,
         queue_item_id=data.queue_item_id,
         lease_id=data.lease_id,
+        task_id=data.task_id,
         server_instance_id=context.server_instance_id,
         lease_ttl_seconds=data.lease_ttl_seconds,
     )
@@ -119,6 +127,7 @@ def complete_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         coordinator.complete,
         queue_item_id=data.queue_item_id,
         lease_id=data.lease_id,
+        task_id=data.task_id,
         server_instance_id=context.server_instance_id,
         output=sanitize_text(data.output),
         artifacts=[sanitize_text(item) for item in data.artifacts or []],
@@ -136,6 +145,7 @@ def fail_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         coordinator.fail,
         queue_item_id=data.queue_item_id,
         lease_id=data.lease_id,
+        task_id=data.task_id,
         server_instance_id=context.server_instance_id,
         reason=sanitize_text(data.reason),
         requeue=data.requeue,
@@ -188,91 +198,7 @@ def _register_claim_task_tool(mcp, context: BrainContext) -> None:
         ).model_dump(mode="json")
 
 
-def register_tools(mcp, context: BrainContext) -> None:
-    _register_claim_task_tool(mcp, context)
-
-    @mcp.tool
-    def renew_task_lease(queue_item_id: str, lease_id: str, lease_ttl_seconds: int = 120) -> dict[str, Any]:
-        """Extend the lease on a claimed task to prevent automatic release.
-
-        Use this when a task is taking longer than expected. Call periodically
-        during long-running operations to keep the task "claimed" by your agent.
-
-        Side effects: Updates the lease expiry timestamp for the queue item.
-
-        Args:
-            queue_item_id: ID of the queue item to renew.
-            lease_id: Current lease ID (obtained from claim_task).
-            lease_ttl_seconds: Extended lease duration (default 120).
-
-        Returns:
-            Updated lease information with new expiry timestamp.
-        """
-        return renew_task_lease_impl(
-            context,
-            queue_item_id=queue_item_id,
-            lease_id=lease_id,
-            lease_ttl_seconds=lease_ttl_seconds,
-        ).model_dump(mode="json")
-
-    @mcp.tool
-    def complete_task(
-        queue_item_id: str, lease_id: str, output: str, artifacts: list[str] | None = None
-    ) -> dict[str, Any]:
-        """Mark a claimed task as completed with output and optional artifacts.
-
-        Use this to finalize a task after successful completion. This is the final
-        step in the worker pattern: claim -> process -> complete.
-
-        Side effects: Creates a TASK_COMPLETED event, releases the lease, and
-        makes the task unavailable for other workers. Output is sanitized for safety.
-
-        Args:
-            queue_item_id: ID of the queue item to complete.
-            lease_id: Current lease ID (must match the claiming agent).
-            output: Task output/result string (will be sanitized for safety).
-            artifacts: Optional list of artifact file paths produced by the task.
-
-        Returns:
-            The completed queue item (queue_item_id, task_id, state, attempts).
-        """
-        return complete_task_impl(
-            context,
-            queue_item_id=queue_item_id,
-            lease_id=lease_id,
-            output=output,
-            artifacts=artifacts,
-        ).model_dump(mode="json")
-
-    @mcp.tool
-    def fail_task(queue_item_id: str, lease_id: str, reason: str, requeue: bool = True) -> dict[str, Any]:
-        """Mark a claimed task as failed with a reason, optionally requeuing it.
-
-        Use this when a task cannot be completed due to errors, timeouts, or
-        unexpected conditions. If requeue=True, the task returns to the queue
-        for another worker to attempt.
-
-        Side effects: Creates a TASK_FAILED event in the event log. If requeue=True,
-        the task becomes available for other workers. Output is sanitized for safety.
-
-        Args:
-            queue_item_id: ID of the queue item to fail.
-            lease_id: Current lease ID (must match the claiming agent).
-            reason: Failure reason description (will be sanitized; helpful for debugging).
-            requeue: Whether to make the task available for other workers (default True).
-                Set to False for permanent failure/cancellation.
-
-        Returns:
-            The queue item after the failure; ``state`` is "queued" when it was requeued.
-        """
-        return fail_task_impl(
-            context,
-            queue_item_id=queue_item_id,
-            lease_id=lease_id,
-            reason=reason,
-            requeue=requeue,
-        ).model_dump(mode="json")
-
+def _register_preview_tool(mcp, context: BrainContext) -> None:
     @mcp.tool(annotations={"readOnlyHint": True})
     def preview_claimable_tasks(
         workflow_id: str | None = None,
@@ -306,6 +232,117 @@ def register_tools(mcp, context: BrainContext) -> None:
             workflow_id=workflow_id,
             include_shared_pool=include_shared_pool,
             limit=limit,
+        ).model_dump(mode="json")
+
+
+def register_tools(mcp, context: BrainContext) -> None:
+    _register_claim_task_tool(mcp, context)
+    _register_preview_tool(mcp, context)
+
+    @mcp.tool
+    def renew_task_lease(
+        *,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
+        lease_ttl_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Extend the lease on a claimed task to prevent automatic release.
+
+        Use this when a task is taking longer than expected. Call periodically
+        during long-running operations to keep the task "claimed" by your agent.
+
+        Side effects: Updates the lease expiry timestamp for the queue item.
+
+        Args:
+            queue_item_id: ID of the queue item to renew.
+            lease_id: Current lease ID (obtained from claim_task).
+            task_id: Enough on its own when this session holds one lease for the task.
+            lease_ttl_seconds: Extended lease duration (default 120).
+
+        Returns:
+            Updated lease information with new expiry timestamp.
+        """
+        return renew_task_lease_impl(
+            context,
+            queue_item_id=queue_item_id,
+            lease_id=lease_id,
+            task_id=task_id,
+            lease_ttl_seconds=lease_ttl_seconds,
+        ).model_dump(mode="json")
+
+    @mcp.tool
+    def complete_task(
+        *,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
+        output: str,
+        artifacts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Mark a claimed task as completed with output and optional artifacts.
+
+        Use this to finalize a task after successful completion. This is the final
+        step in the worker pattern: claim -> process -> complete.
+
+        Side effects: Creates a TASK_COMPLETED event, releases the lease, and
+        makes the task unavailable for other workers. Output is sanitized for safety.
+
+        Args:
+            queue_item_id: ID of the queue item to complete.
+            lease_id: Current lease ID (must match the claiming agent).
+            task_id: Enough on its own when this session holds one lease for the task.
+            output: Task output/result string (will be sanitized for safety).
+            artifacts: Optional list of artifact file paths produced by the task.
+
+        Returns:
+            The completed queue item (queue_item_id, task_id, state, attempts).
+        """
+        return complete_task_impl(
+            context,
+            queue_item_id=queue_item_id,
+            lease_id=lease_id,
+            task_id=task_id,
+            output=output,
+            artifacts=artifacts,
+        ).model_dump(mode="json")
+
+    @mcp.tool
+    def fail_task(
+        *,
+        queue_item_id: str | None = None,
+        lease_id: str | None = None,
+        task_id: str | None = None,
+        reason: str,
+        requeue: bool = True,
+    ) -> dict[str, Any]:
+        """Mark a claimed task as failed with a reason, optionally requeuing it.
+
+        Use this when a task cannot be completed due to errors, timeouts, or
+        unexpected conditions. If requeue=True, the task returns to the queue
+        for another worker to attempt.
+
+        Side effects: Creates a TASK_FAILED event in the event log. If requeue=True,
+        the task becomes available for other workers. Output is sanitized for safety.
+
+        Args:
+            queue_item_id: ID of the queue item to fail.
+            lease_id: Current lease ID (must match the claiming agent).
+            task_id: Enough on its own when this session holds one lease for the task.
+            reason: Failure reason description (will be sanitized; helpful for debugging).
+            requeue: Whether to make the task available for other workers (default True).
+                Set to False for permanent failure/cancellation.
+
+        Returns:
+            The queue item after the failure; ``state`` is "queued" when it was requeued.
+        """
+        return fail_task_impl(
+            context,
+            queue_item_id=queue_item_id,
+            lease_id=lease_id,
+            task_id=task_id,
+            reason=reason,
+            requeue=requeue,
         ).model_dump(mode="json")
 
 

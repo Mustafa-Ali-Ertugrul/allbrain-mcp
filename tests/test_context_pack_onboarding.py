@@ -102,9 +102,10 @@ def test_context_pack_file_history_and_path_locks(tmp_path: Path) -> None:
     assert parser["event_count"] == 4
     assert parser["latest_event_id"] == latest_parser_id
     assert other["latest_event_id"] == first_other_id
-    assert [event["id"] for event in parser["events"]] == [latest_parser_id, *reversed(csv_ids)]
+    assert [event["id"] for event in parser["events"]] == [latest_parser_id, *reversed(csv_ids)][:3]
     for event in parser["events"]:
-        assert set(event) == {"id", "type", "source", "created_at", "task_hint"}
+        assert {"id", "type", "source", "created_at"} <= set(event)
+        assert None not in event.values()
 
     assert isinstance(pack["active_locks"], list)
     assert any(lock["path_pattern"] == "parser.py" and lock["owner_agent"] == "codex" for lock in pack["active_locks"])
