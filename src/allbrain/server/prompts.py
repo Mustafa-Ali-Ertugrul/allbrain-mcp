@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 def _json_text(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, default=str, sort_keys=True)
+    return json.dumps(sanitize_payload(payload), default=str, sort_keys=True)
 
 
 def _as_int(value: Any, default: int) -> int:

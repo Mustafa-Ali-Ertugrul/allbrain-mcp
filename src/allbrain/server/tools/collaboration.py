@@ -247,6 +247,7 @@ def wait_for_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         types=data.types,
         task_id=data.task_id,
         timeout_seconds=float(data.timeout_seconds),
+        sanitize=False,
     )
     audit_tool_call(
         context,

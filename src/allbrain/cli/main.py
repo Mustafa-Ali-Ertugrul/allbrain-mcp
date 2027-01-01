@@ -739,8 +739,10 @@ def events(
     finally:
         engine.dispose()
 
+    from allbrain.security.redaction import sanitize_payload, sanitize_text
+
     if json_output:
-        console.print_json(data=[r.model_dump(mode="json") for r in rows])
+        console.print_json(data=sanitize_payload([r.model_dump(mode="json") for r in rows]))
         return
 
     if not rows:
@@ -749,7 +751,9 @@ def events(
 
     for ev in rows:
         when = str(ev.created_at)[:19] if ev.created_at else "-"
-        console.print(f"[dim]{when}[/dim]  [bold]{ev.type:<24}[/bold]  agent={ev.agent_id or '-'}  id={str(ev.id)[:8]}")
+        event_type = sanitize_text(str(ev.type))
+        agent = sanitize_text(str(ev.agent_id)) if ev.agent_id else "-"
+        console.print(f"[dim]{when}[/dim]  [bold]{event_type:<24}[/bold]  agent={agent}  id={str(ev.id)[:8]}")
 
 
 @app.command()
@@ -1542,7 +1546,9 @@ def hook(
             typer.echo(json.dumps(body, default=str))
             return
 
-        typer.echo(json.dumps(result, default=str))
+        from allbrain.security.redaction import sanitize_payload
+
+        typer.echo(json.dumps(sanitize_payload(result), default=str))
         if exit_code:
             raise typer.Exit(code=exit_code)
 

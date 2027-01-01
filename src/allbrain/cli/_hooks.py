@@ -748,7 +748,9 @@ def _safe_warning_path(path: str) -> str | None:
         return None  # absolute or drive-letter paths
     if ".." in path.replace("\\", "/").split("/"):
         return None
-    return path[:200]
+    from allbrain.security.redaction import sanitize_text
+
+    return sanitize_text(path)[:200]
 
 
 def _claude_pre_edit(
@@ -995,7 +997,9 @@ def run_claude_hook(
         _heartbeat_claude_hook(project, agent, claude_sid, open_engine, failures)
         if failures:
             emit_hook_warning("stop", failures[0])
-        typer.echo(json.dumps(response))
+        from allbrain.security.redaction import sanitize_payload
+
+        typer.echo(json.dumps(sanitize_payload(response)))
         return
     if event in {"pre-edit", "post-tool"} and (payload.get("tool_name") not in _CLAUDE_FILE_TOOLS or not target_file):
         typer.echo("{}")  # only edit tools on a file are coordinated; no database access
@@ -1020,4 +1024,6 @@ def run_claude_hook(
             engine.dispose()
     if failures:
         emit_hook_warning(event, failures[0])
-    typer.echo(json.dumps(response))
+    from allbrain.security.redaction import sanitize_payload
+
+    typer.echo(json.dumps(sanitize_payload(response)))

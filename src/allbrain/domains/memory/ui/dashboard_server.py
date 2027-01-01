@@ -386,7 +386,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_cors_headers()
         self._send_security_headers()
         self.end_headers()
-        self.wfile.write(json.dumps(data, default=str, indent=2).encode())
+        self.wfile.write(json.dumps(sanitize_payload(data), default=str, indent=2).encode())
 
     def _send_security_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")

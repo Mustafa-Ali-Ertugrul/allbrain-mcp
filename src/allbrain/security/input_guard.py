@@ -43,6 +43,44 @@ _LOOKALIKES = str.maketrans(
 )
 
 
+def _visible_after_ascii(text: str, origins: Sequence[int]) -> tuple[str, list[int]]:
+    # Both replacements are one character to one character, so mapped indexes align with origins.
+    mapped = _WORD_START_PALOCHKA_RE.sub("I", text.translate(_BLANKS))
+    pieces: list[tuple[str, int]] = []
+    for index, char in enumerate(mapped):
+        origin = origins[index]
+        for piece in unicodedata.normalize("NFKD", char):
+            pieces.append((piece, origin))
+    ordered: list[tuple[str, int]] = []
+    pending: list[tuple[str, int]] = []
+    for piece, origin in pieces:
+        if unicodedata.combining(piece) == 0:
+            if pending:
+                pending.sort(key=lambda item: unicodedata.combining(item[0]))
+                ordered.extend(pending)
+                pending = []
+            ordered.append((piece, origin))
+        else:
+            pending.append((piece, origin))
+    if pending:
+        pending.sort(key=lambda item: unicodedata.combining(item[0]))
+        ordered.extend(pending)
+    shown: list[str] = []
+    shown_origins: list[int] = []
+    for piece, origin in ordered:
+        if piece in _INVISIBLE_LETTERS or unicodedata.category(piece) in _INVISIBLE_CATEGORIES:
+            continue
+        shown.append(piece)
+        shown_origins.append(origin)
+    final: list[str] = []
+    final_origins: list[int] = []
+    for char, origin in zip(shown, shown_origins, strict=True):
+        for piece in char.translate(_LOOKALIKES):
+            final.append(piece)
+            final_origins.append(origin)
+    return "".join(final), final_origins
+
+
 def visible_text(text: str) -> str:
     """Return *text* the way a reader sees it: no hidden characters, plain Latin letters."""
     text = _CONTROL_RE.sub("", text)
@@ -63,6 +101,28 @@ def visible_readings(text: str) -> list[str]:
     if _SPACE_CONTROL_RE.search(text):
         spaced = visible_text(_SPACE_CONTROL_RE.sub(" ", text))
         if spaced not in readings:
+            readings.append(spaced)
+    return readings
+
+
+def _visible_with_origins(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    origins: list[int] = []
+    for index, char in enumerate(text):
+        if not _CONTROL_RE.match(char):
+            chars.append(char)
+            origins.append(index)
+    joined = "".join(chars)
+    if joined.isascii():
+        return joined, origins
+    return _visible_after_ascii(joined, origins)
+
+
+def _visible_readings_with_origins(text: str) -> list[tuple[str, list[int]]]:
+    readings = [_visible_with_origins(text)]
+    if _SPACE_CONTROL_RE.search(text):
+        spaced = _visible_with_origins(_SPACE_CONTROL_RE.sub(" ", text))
+        if spaced[0] != readings[0][0]:
             readings.append(spaced)
     return readings
 
@@ -123,12 +183,76 @@ def sanitize_user_text(text: str) -> str:
     return _mask_hidden(cleaned, DIRECTIVE_INJECTION_PATTERNS)  # one that runs across several parts
 
 
+def _hidden_pattern_segments(reading: str) -> list[tuple[int, int]]:
+    if _has_directive_injection(reading) or "`" not in reading:
+        return [(0, len(reading))]
+    segments: list[tuple[int, int]] = []
+    last = 0
+    for match in _BACKTICK_SPAN_RE.finditer(reading):
+        if match.start() > last:
+            segments.append((last, match.start()))
+        last = match.end()
+    if last < len(reading):
+        segments.append((last, len(reading)))
+    return segments
+
+
+def _hidden_match_spans(reading: str, origins: list[int]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for start, end in _hidden_pattern_segments(reading):
+        chars = list(reading[start:end])
+        sources: list[int | None] = list(origins[start:end])
+        for pattern in PROMPT_INJECTION_PATTERNS:
+            matches = list(pattern.finditer("".join(chars)))
+            if not matches:
+                continue
+            next_chars: list[str] = []
+            next_sources: list[int | None] = []
+            last = 0
+            for match in matches:
+                next_chars.extend(chars[last : match.start()])
+                next_sources.extend(sources[last : match.start()])
+                covered = [origin for origin in sources[match.start() : match.end()] if origin is not None]
+                if covered:
+                    spans.append((min(covered), max(covered) + 1))
+                next_chars.extend(_MASK)
+                next_sources.extend([None] * len(_MASK))
+                last = match.end()
+            next_chars.extend(chars[last:])
+            next_sources.extend(sources[last:])
+            chars, sources = next_chars, next_sources
+    return spans
+
+
 def _mask_hidden(text: str, patterns: Iterable[re.Pattern[str]]) -> str:
     pattern_list = list(patterns)
-    for visible in visible_readings(text):
-        if visible != text and any(p.search(visible) and not p.search(text) for p in pattern_list):
-            return _mask_injection(visible)
-    return text
+    readings = visible_readings(text)
+    if not any(
+        reading != text and any(p.search(reading) and not p.search(text) for p in pattern_list) for reading in readings
+    ):
+        return text
+    spans: list[tuple[int, int]] = []
+    for reading, origins in _visible_readings_with_origins(text):
+        if reading != text and any(p.search(reading) and not p.search(text) for p in pattern_list):
+            spans.extend(_hidden_match_spans(reading, origins))
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    pieces: list[str] = []
+    last = 0
+    for start, end in merged:
+        pieces.append(text[last:start])
+        pieces.append(_MASK)
+        last = end
+    pieces.append(text[last:])
+    return "".join(pieces)
 
 
 def _split_backtick_spans(text: str) -> list[tuple[bool, str]]:

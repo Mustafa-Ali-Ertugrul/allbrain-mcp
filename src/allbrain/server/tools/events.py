@@ -41,7 +41,6 @@ from allbrain.server.tools.decorators import handle_tool_errors
 from allbrain.server.tools.projections import canonical_open_task_ids
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.event_read import redact_event_answer
 from allbrain.storage.repository import event_to_read
 
 logger = logging.getLogger(__name__)
@@ -243,7 +242,7 @@ def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarant
             fields["session_id"] = session_id
             event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
             _release_completed_task_locks(context, db, event, data)
-            saved.append(brief_event(redact_event_answer(event_to_read(event)).model_dump(mode="json")))
+            saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
         audit_tool_call(
             context,
             tool_name="save_events",
@@ -310,7 +309,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                     fields["session_id"] = session_id
                     event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
                     _release_completed_task_locks(context, db, event, data)
-                    saved.append(brief_event(redact_event_answer(event_to_read(event)).model_dump(mode="json")))
+                    saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
                 context.repository.batch_receipts.finalize_receipt(
                     db, receipt, event_ids=[event["id"] for event in saved]
                 )
@@ -374,7 +373,7 @@ def _replay_stored_batch(
     return ToolResult(
         ok=True,
         data={
-            "events": [brief_event(redact_event_answer(event).model_dump(mode="json")) for event in stored],
+            "events": [brief_event(event.model_dump(mode="json")) for event in stored],
             "count": len(stored),
             "batch_key": batch_key,
         },
@@ -538,7 +537,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         # A saved event may be a quarantine_lifted promotion (or any type),
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
-        result_data = brief_event(redact_event_answer(event_to_read(event)).model_dump(mode="json"))
+        result_data = brief_event(event_to_read(event).model_dump(mode="json"))
     if released_locks:
         result_data["released_locks"] = released_locks
     if warnings:
@@ -639,11 +638,6 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         events, has_more, next_cursor = _read_event_page(
             context, data, promoted_ids, cursor=data.cursor, limit=data.limit, order=data.order
         )
-        # Defense-in-depth: redact any secrets that may exist in stored
-        # payloads (legacy or otherwise) before emitting the page, mirroring
-        # get_event and the resource layer so list_events cannot leak existing
-        # stored secrets.
-        events = [redact_event_answer(event) for event in events]
         page = ListEventsPage(
             events=events,
             next_cursor=next_cursor,
@@ -675,7 +669,7 @@ def get_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         project_path=context.project_path
     ):
         return ToolResult(ok=False, error=f"Event {data.event_id} not found", error_code="not_found")
-    event_data = redact_event_answer(event).model_dump(mode="json")
+    event_data = event.model_dump(mode="json")
     audit_tool_call(
         context,
         tool_name="get_event",
@@ -714,7 +708,7 @@ def review_quarantined_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args={"limit": data.limit},
         session_id=bound_session_id,
     )
-    return ToolResult(ok=True, data=[redact_event_answer(e).model_dump(mode="json") for e in quarantined])
+    return ToolResult(ok=True, data=[e.model_dump(mode="json") for e in quarantined])
 
 
 @handle_tool_errors
@@ -754,7 +748,7 @@ def promote_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         )
         db.commit()
         context.invalidate_promoted_ids_cache()
-        result_data = redact_event_answer(event_to_read(event)).model_dump(mode="json")
+        result_data = event_to_read(event).model_dump(mode="json")
     logger.warning(
         "security_event",
         extra={

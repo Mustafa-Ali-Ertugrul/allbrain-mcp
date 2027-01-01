@@ -28,11 +28,11 @@ from allbrain.models.entities import (
 from allbrain.models.schemas import EventRead, UserInputError
 from allbrain.security.input_guard import sanitize_input_value, sanitize_user_text, validate_relative_project_path
 from allbrain.security.quarantine import filter_quarantined, is_flagged_text
-from allbrain.security.redaction import sanitize_payload, sanitize_text
+from allbrain.security.redaction import redact_strings, sanitize_payload, sanitize_text
 from allbrain.storage._json import dumps as _dumps_json
 from allbrain.storage._json import loads as _loads_json
 from allbrain.storage.database import open_session, open_write_session
-from allbrain.storage.event_read import event_to_read, redact_event_answer
+from allbrain.storage.event_read import event_to_read
 from allbrain.storage.event_repository import EventRepository, _active_clause, _canonical_event_type
 from allbrain.storage.project_repository import ProjectRepository
 from allbrain.storage.session_repository import SessionRepository
@@ -938,6 +938,7 @@ class CollabRepository:
         task_id: str | None = None,
         timeout_seconds: float = 5.0,
         poll_interval: float = 0.1,
+        sanitize: bool = True,
     ) -> dict[str, Any]:
         clamped_timeout = min(max(float(timeout_seconds), 0.0), 30.0)
         clamped_interval = min(max(float(poll_interval), 0.01), 1.0)
@@ -954,8 +955,9 @@ class CollabRepository:
             if visible:
                 positions = [evt.stream_position for evt in visible if evt.stream_position is not None]
                 last_pos = max(positions) if positions else cursor_pos
+                events = [evt.model_dump(mode="json") for evt in visible]
                 return {
-                    "events": [redact_event_answer(evt).model_dump(mode="json") for evt in visible],
+                    "events": redact_strings(events) if sanitize else events,
                     "last_position": last_pos,
                     "timed_out": False,
                 }

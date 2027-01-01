@@ -43,6 +43,8 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
+- Secrets that are already stored are masked in every answer: tools, resources, prompts, dashboard, hooks and the command line. Numbers, lists and objects under names like `db_password` are masked too; counters like `max_token` stay readable.
+- Masking finds an assignment inside another one (`note=password=...`), stays fast on very long texts, and hidden instructions are masked in place without changing the rest of the text.
 - Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
 - The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.
 - When git fails or runs out of time while changes are recorded, no false "deleted" or "added" events are written; the last complete state is kept and the next complete read records the real changes.
