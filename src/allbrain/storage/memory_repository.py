@@ -46,7 +46,7 @@ _FTS_TOKENIZER_MARK = "allbrainindexv2"
 
 _CHUNK_RE = re.compile(r"\w+")
 _CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
-_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def tokenize_code_aware(text_value: str) -> list[str]:
@@ -62,7 +62,7 @@ def tokenize_code_aware(text_value: str) -> list[str]:
         for piece in chunk.split("_"):
             if not piece:
                 continue
-            expanded = _CAMEL_BOUNDARY_2.sub(r"\1 \2", _CAMEL_BOUNDARY_1.sub(r"\1 \2", piece))
+            expanded = _CAMEL_BOUNDARY_2.sub(" ", _CAMEL_BOUNDARY_1.sub(r"\1 \2", piece))
             for part in expanded.split():
                 lowered = part.lower()
                 if lowered:
