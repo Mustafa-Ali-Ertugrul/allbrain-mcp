@@ -179,7 +179,7 @@ def _load_task_events(
     ).where(
         Event.project_id == project_id,
         _active_clause(db),
-        col(Event.type).in_(sorted(TASK_EVENT_TYPES)),
+        col(Event.type).in_(sorted(_stored_types(set(TASK_EVENT_TYPES)))),
     )
     if since_position is not None:
         statement = statement.where(col(Event.stream_position) > since_position)

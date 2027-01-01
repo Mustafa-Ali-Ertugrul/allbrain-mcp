@@ -35,6 +35,7 @@ _CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(
     }
 )
 
+_OPEN_KEY_BLOCK_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY", re.IGNORECASE)
 _CREDENTIAL_RE = re.compile(
     r"(?:_|^)(?:API_KEY|TOKENS?|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)",
     re.IGNORECASE,
@@ -591,11 +592,12 @@ class GitBrain:
                 raw = self._safe_git(*options, "HEAD", *tail)  # staged and unstaged together
             except GitCommandError:  # no commit yet
                 raw = self._safe_git(*options, *tail)
-            # Mask first: a cut through a secret would hide it from the patterns. Text far behind the cut is not shown.
+            # Mask first: a cut through a secret would hide it from the patterns. Text far behind the cut is not read.
             read = 4 * self._MAX_DIFF_CHARS
-            sanitized = sanitize_text(raw[:read])
+            shown = raw if len(raw) <= read else raw[: raw.rfind("\n", 0, read) + 1]
+            sanitized = sanitize_text(shown)
             if len(raw) > read:
-                sanitized = sanitized[: -self._MAX_DIFF_CHARS]  # its end may hold a secret that was cut in two
+                sanitized = _OPEN_KEY_BLOCK_RE.split(sanitized, maxsplit=1)[0]  # its end was not read
             if len(raw) > read or len(sanitized) > self._MAX_DIFF_CHARS:
                 return f"{sanitized[: self._MAX_DIFF_CHARS]}{self._DIFF_TRUNCATED_MARKER}"
             return sanitized

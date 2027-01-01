@@ -29,8 +29,10 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # Characters a reader does not see, and foreign letters that look like Latin ones.
 _INVISIBLE_CATEGORIES = {"Cf", "Mn", "Me"}  # format characters and marks drawn over a letter
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _INVISIBLE_LETTERS = "\u115f\u1160"
+_BLANKS = str.maketrans("\u2800\u3164\uffa0", "   ")  # symbols and letters that are drawn as a space
+_WORD_START_PALOCHKA_RE = re.compile(r"(?<!\w)\u04c0")  # reads as I there and as l inside a word
 _LOOKALIKES = str.maketrans(
     "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u04bb\u0501\u051b\u051d\u0131\u0261"
     "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0406\u0405\u0408"
@@ -45,6 +47,7 @@ def visible_text(text: str) -> str:
     text = _CONTROL_RE.sub("", text)
     if text.isascii():
         return text
+    text = _WORD_START_PALOCHKA_RE.sub("I", text.translate(_BLANKS))
     shown = (
         char
         for char in unicodedata.normalize("NFKD", text)

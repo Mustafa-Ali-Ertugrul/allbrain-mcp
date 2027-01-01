@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from allbrain.models.schemas import ToolResult, UserInputError
-from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
+from allbrain.security.redaction import redact_strings, sanitize_text, sanitize_valerr_msg
 
 try:
     from allbrain.security.rate_limit import RateLimitError
@@ -77,7 +77,8 @@ def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolRes
 
     Catches common exceptions and converts them to ToolResult with
     appropriate error messages. Sanitizes ValidationError messages
-    to prevent information leakage.
+    to prevent information leakage. Credentials in the text of an answer are
+    masked here, once for every tool: rows of older versions can hold them.
 
     Usage:
         @handle_tool_errors
@@ -99,7 +100,8 @@ def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolRes
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> ToolResult:
         try:
-            return func(*args, **kwargs)
+            result = func(*args, **kwargs)
+            return result.model_copy(update={"data": redact_strings(result.data)})
         except Exception as exc:
             mapped = _client_error_result(exc)
             if mapped is not None:

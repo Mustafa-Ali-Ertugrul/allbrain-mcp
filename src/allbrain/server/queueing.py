@@ -175,17 +175,18 @@ class QueueManager:
                     return _record_data(existing)
                 raise
 
-    def lease_holder(self, task_id: str, *, _session: Session | None = None) -> str | None:
-        """Return the agent whose unexpired lease covers *task_id*, if any."""
+    def lease_holders(self, task_id: str, *, _session: Session | None = None) -> list[str]:
+        """Return the agents whose unexpired leases cover *task_id*; its steps can have different ones."""
         with read_session(self.context.repository.engine, _session) as db:
-            return db.exec(
+            rows = db.exec(
                 select(QueueItemRecord.agent_id).where(
                     QueueItemRecord.task_id == task_id,
                     QueueItemRecord.project_id == _current_project_id(self.context, db),
                     QueueItemRecord.state == "leased",
                     col(QueueItemRecord.lease_expires_at) > utc_now(),
                 )
-            ).first()
+            ).all()
+            return sorted(set(rows))
 
     def route_queued_task(self, db, task_id: str, to_agent: str, *, session_id: int | None = None) -> None:
         """Give queue rows of an open task to its assigned agent; a running row keeps its lease."""
@@ -204,7 +205,12 @@ class QueueManager:
         session_id: int | None = None,
         now: datetime | None = None,
     ) -> list[QueueItemRecord]:
-        """Reopen the finished rows of *task_id* in the caller's transaction."""
+        """Reopen the finished rows of *task_id* in the caller's transaction.
+
+        While another row is still open the task never ended, so its finished steps stay finished.
+        """
+        if self._task_rows(db, task_id, _OPEN_ROW_STATES):
+            return []
         return [
             record
             for record in self._task_rows(db, task_id, ("completed", "failed"))
@@ -295,7 +301,7 @@ class QueueManager:
 
     def set_queued_priority(self, db, task_id: str, priority: int) -> None:
         """Copy a changed task priority into its unfinished queue rows; claims are ordered by the row."""
-        for record in self._task_rows(db, task_id, ("queued", "leased")):
+        for record in self._task_rows(db, task_id, _OPEN_ROW_STATES):
             payload = _loads_json(record.payload_json)
             if isinstance(payload, dict) and isinstance(payload.get("node"), dict):
                 payload["node"]["priority"] = priority
@@ -348,10 +354,10 @@ class QueueManager:
                 if records:
                     for record in records:
                         _release_active_leases(db, record.id, now)
-                    non_completed = [record for record in records if record.state != "completed"]
-                    targets = non_completed or [records[-1]]
+                    unfinished = [record for record in records if record.state not in {"completed", "deleted"}]
+                    targets = unfinished or [records[-1]]
                     for record in targets:
-                        old_lease = record.lease_id
+                        old_lease = record.lease_id if record.state == "leased" else None
                         _apply_reassignment(record, to_agent, now, goal, metadata_update)
                         db.add(record)
                         if old_lease and session_id is not None:
@@ -729,9 +735,11 @@ class QueueProcessor:
             ).all()
         )
         leased = {(record.task_id, record.node_id): record for record in records if record.state == "leased"}
+        has_open_row = any(record.state in _OPEN_ROW_STATES for record in records)
         reasons: list[dict[str, Any]] = []
         for record in sorted(records, key=_claim_sort_key):
-            candidate = _reopen_candidate(record, task_projection) or record
+            # While another row is open the task never ended, so a finished step is not done again.
+            candidate = (None if has_open_row else _reopen_candidate(record, task_projection)) or record
             reason = self._unclaimable_reason(
                 candidate,
                 agent_id,
@@ -915,7 +923,8 @@ class QueueProcessor:
                 db, queue_item_id, lease_id, server_instance_id, task_id, agent_name=event_agent_name
             )
             lease_id = record.lease_id
-            expires_at = utc_now() + timedelta(seconds=lease_ttl_seconds)
+            now = utc_now()
+            expires_at = now + timedelta(seconds=lease_ttl_seconds)
             record.leased_by = server_instance_id
             record.lease_expires_at = expires_at
             record.updated_at = utc_now()
@@ -936,7 +945,7 @@ class QueueProcessor:
                 lock_expiry = lock.expires_at
                 if lock_expiry.tzinfo is None:
                     lock_expiry = lock_expiry.replace(tzinfo=UTC)
-                if lock_expiry < expires_at:
+                if now < lock_expiry < expires_at:  # a lock that ran out is gone; others may rely on that
                     lock.expires_at = expires_at
                     db.add(lock)
             db.add(record)
@@ -1379,6 +1388,7 @@ def _release_row_leases(
         )
 
 
+_OPEN_ROW_STATES = ("queued", "leased")
 _OPEN_TASK_STATUSES = frozenset({"created", "assigned", "started", "in_progress"})
 
 

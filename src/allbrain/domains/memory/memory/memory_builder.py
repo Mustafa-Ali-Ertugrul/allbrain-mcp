@@ -25,8 +25,10 @@ MEMORY_EVENT_TYPES: frozenset[str] = frozenset(TASK_EVENT_TYPES) | frozenset(
         EventType.PREDICTION_ERROR_DETECTED.value,
     }
 )
-# Explicit memory kinds that come from event types outside the default hit set.
+# Kinds that come from a few event types only; other events must not use up the limit of an explicit search.
 EXTRA_KIND_EVENT_TYPES: dict[str, frozenset[str]] = {
+    "session": frozenset({EventType.SESSION_SUMMARY.value}),
+    "goal": frozenset({EventType.GOAL_SET.value}),
     "collaboration": frozenset(
         {
             EventType.TEAM_CREATED.value,

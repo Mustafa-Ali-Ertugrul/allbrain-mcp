@@ -41,7 +41,6 @@ _PREVIEW_MAX_CHARS = 180
 _PREVIEWS = 10  # Only the newest events show their payload; list_events and get_event have the rest.
 _RESUME_TEXTS = frozenset({"goal", "blocked_reason", "next_step", "progress"})
 _MEMORY_EVENT_LIMIT = 2000
-_DEFAULT_LIMIT = ContextPackInput.model_fields["limit"].default
 
 
 class GraphContextPackInput(ContextPackInput):
@@ -296,6 +295,7 @@ def _load_recent_events(
         since=cutoff,
         exclude_types=exclude_types,
         limit=event_limit,
+        exclude_unsafe_summaries=True,
     )
     if any(getattr(event, "source", None) != "git_observer" for event in chronological):
         return list(reversed(chronological)), False
@@ -304,6 +304,7 @@ def _load_recent_events(
         project_path=context.project_path,
         exclude_types=exclude_types,
         limit=fallback_limit,
+        exclude_unsafe_summaries=True,
     )
     meaningful = [event for event in fallback_pool if getattr(event, "source", None) != "git_observer"]
     if meaningful:
@@ -348,6 +349,7 @@ def _load_file_events(
         since=None if window_fallback else cutoff,
         exclude_types=exclude_types,
         limit=_file_history_scan_limit(event_limit),
+        exclude_unsafe_summaries=True,
     )
     return [event for event in events if getattr(event, "file_path", None)]
 
@@ -1042,7 +1044,7 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
         task_id: str | None = None,
         query: str | None = None,
         window_hours: int = 24,
-        limit: int = 500,
+        limit: int | None = None,
         include_git: bool = True,
         top_k: int = 5,
         event_limit: int = 30,
@@ -1079,7 +1081,7 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
             "exclude_audit": exclude_audit,
             "include_global_memory": include_global_memory,
         }
-        if limit != _DEFAULT_LIMIT:
+        if limit is not None:
             args["limit"] = limit
         result = get_context_pack_impl(context, **args)
         return result.model_dump(mode="json")

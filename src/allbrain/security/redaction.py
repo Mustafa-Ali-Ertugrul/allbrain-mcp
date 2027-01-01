@@ -76,7 +76,7 @@ _BUILTIN_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
         "bearer_token",
     ),
     (
-        re.compile(r"\bauthorization\s*:\s*(?:basic|token|apikey)\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE),
+        re.compile(r"\bauthorization\s*:\s*(?:basic|token|api-?key)\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE),
         "authorization_header",
     ),
 ]
@@ -233,10 +233,13 @@ _EMBEDDED_URL_USERINFO_RE = re.compile(
 )
 
 
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
 def _normalize_key(key: str) -> str:
-    """Lowercase and map separators so header/query variants match field rules."""
-    lowered = key.strip().lower()
-    return re.sub(r"[-.\s]+", "_", lowered)
+    """Lowercase and map separators so header/query/camelCase variants match field rules."""
+    words = _CAMEL_BOUNDARY_RE.sub("_", key.strip())
+    return re.sub(r"[-.\s]+", "_", words.lower())
 
 
 def _matches_any_secret_pattern(value: Any) -> bool:
@@ -247,7 +250,7 @@ def _matches_any_secret_pattern(value: Any) -> bool:
 
 
 _ASSIGNMENT_NAME = (
-    r"_{0,2}(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,8}"
+    r"_{0,2}(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,8}[A-Za-z0-9]{0,32}?"
     r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key(?:[_-]id)?|private[_-]?key|secret[_-]?key|auth[_-]?key)"
 )
 _ASSIGNMENT_RE = re.compile(
@@ -255,15 +258,20 @@ _ASSIGNMENT_RE = re.compile(
     r"""(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|([^\s,;"'`]+))""",
     re.IGNORECASE,
 )
+# "dbPassword" and "PGPASSWORD" name a secret; "token" and "key" count only as a word of their own ("accessToken").
+_SECRET_NAME_RE = re.compile(
+    r"(?:password|passwd|passphrase)$"
+    r"|(?:^|_)(?:secret|token|api_?key|access_?key(?:_?id)?|private_?key|secret_?key|auth_?key)$"
+)
 _PLACEHOLDER_VALUE_RE = re.compile(
     # One way to match each letter only: two would make a long value take exponential time.
-    r"(?i)(?:your|example|dummy|change|replace|insert|todo|xxx|test|sample|placeholder|redacted|set)"
+    r"(?i)(?:your|enter|example|dummy|change|replace|insert|todo|xxx|test|sample|placeholder|redacted|set)"
     r"[a-z]*(?:[ _-][a-z]+)*"
     r"|[$<%{*\[].*|\.{3}.*"
 )
 _WORD_VALUE_RE = re.compile(
     r"(?i)undefined|required|optional|string|boolean|integer|object|missing|invalid|expired|unknown|disabled|enabled|hidden"
-    r"|argon2(?:id|i|d)?|bcrypt|scrypt|pbkdf2|md5|sha-?\d+|hs\d+|rs\d+|oauth-?2?|base64"
+    r"|argon2(?:id|i|d)?|bcrypt|scrypt|pbkdf2|md5|sha-?\d+|hs\d+|rs\d+|aes-?\d+(?:-[a-z]{3})?|chacha20(?:-poly1305)?|oauth-?2?|base64"
 )
 # a.b.c, call(...), items[0]
 _REFERENCE_VALUE_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|[A-Za-z_][\w.]*[(\[].*")
@@ -311,13 +319,29 @@ def mask_assignments(text: str) -> str:
         value = match.group(group)
         if group == 6:
             value = value.rstrip(")]}>.:")
-        if _normalize_key(name) in _SAFE_KEY_DENYLIST or not is_secret_value(name, value, quoted=group != 6):
+        key = _normalize_key(name)
+        if (
+            key in _SAFE_KEY_DENYLIST
+            or not _SECRET_NAME_RE.search(key)
+            or not is_secret_value(name, value, quoted=group != 6)
+        ):
             return match.group(0)
         start = match.start(group) - match.start()
         whole = match.group(0)
         return whole[:start] + MASK + whole[start + len(value) :]
 
     return _ASSIGNMENT_RE.sub(replace, text)
+
+
+def redact_strings(value: Any) -> Any:
+    """Return an answer copy in which every text went through ``sanitize_text``; names and structure stay."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, dict):
+        return {key: redact_strings(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [redact_strings(item) for item in value]
+    return value
 
 
 def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -> bool:

@@ -59,6 +59,14 @@ def _raw_strings(value: Any) -> list[str]:
     return found
 
 
+def _scan_outside_quoted_code(value: Any) -> list[str]:
+    """Scan like ``scan_prompt_injection``, but allow code in backticks; a directive counts there too."""
+    matches = scan_prompt_injection(value)
+    if matches and {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}.issuperset(matches):
+        return scan_prompt_injection([_BACKTICK_SPAN_RE.sub("``", text) for text in _raw_strings(value)])
+    return matches
+
+
 def classify_memory_payload(
     *, title: str, content: str, rationale: str | None, tool_name: str, labels: Any = None
 ) -> bool:
@@ -68,11 +76,9 @@ def classify_memory_payload(
     same rule as in ``sanitize_user_text``. A directive still counts inside
     backticks. ``labels`` are the short texts stored with the note: tags, files and its task.
     """
-    fields = {"content": content, "title": title, "rationale": rationale, "labels": labels}
-    injection_matches = scan_prompt_injection(fields)
-    code_patterns = {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}
-    if injection_matches and code_patterns.issuperset(injection_matches):
-        injection_matches = scan_prompt_injection([_BACKTICK_SPAN_RE.sub("``", text) for text in _raw_strings(fields)])
+    injection_matches = _scan_outside_quoted_code(
+        {"content": content, "title": title, "rationale": rationale, "labels": labels}
+    )
     if injection_matches:
         logger.warning(
             "security_event",
@@ -97,7 +103,7 @@ def contains_injection_mask(text: str) -> bool:
 
 def is_flagged_text(value: Any) -> bool:
     """True when text matches an injection pattern or carries the sanitizer's mask."""
-    return bool(scan_prompt_injection(value)) or any(contains_injection_mask(text) for text in _raw_strings(value))
+    return bool(_scan_outside_quoted_code(value)) or any(contains_injection_mask(text) for text in _raw_strings(value))
 
 
 def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:

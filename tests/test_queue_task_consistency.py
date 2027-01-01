@@ -17,8 +17,10 @@ from allbrain.events import EventType
 from allbrain.models.entities import Event, PathLockRecord, QueueItemRecord, WorkerLeaseRecord, utc_now
 from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 from allbrain.security.quarantine import mark_quarantined
-from allbrain.server.queueing import QueueCoordinator
+from allbrain.server.queueing import QueueCoordinator, QueueManager
+from allbrain.server.tools._events import load_task_state
 from allbrain.server.tools._tasks import load_known_tasks
+from allbrain.server.tools.collaboration import claim_paths_impl, list_locks_impl
 from allbrain.server.tools.events import promote_event_impl, save_event_impl
 from allbrain.server.tools.queue import claim_task_impl, complete_task_impl, fail_task_impl, renew_task_lease_impl
 from allbrain.server.tools.snapshots import create_snapshot_impl
@@ -28,6 +30,7 @@ from allbrain.server.tools.tasks import (
     create_task_impl,
     delete_task_impl,
     get_task_graph_impl,
+    handoff_task_impl,
     update_task_impl,
 )
 from allbrain.storage.database import open_session, open_write_session
@@ -993,3 +996,100 @@ def test_task_state_snapshot_matches_full_replay_after_requeue_delete_reopen_abo
     assert tasks["deleted-task"]["status"] == "deleted"
     assert tasks["requeued-task"]["status"] == "started"
     assert tasks["requeued-task"]["goal"] == "hidden edit"
+
+
+def _two_steps(context, *, other_agent: str = "codex") -> None:
+    _create(context, task_id="t", enqueue=False)
+    manager = QueueManager(context)
+    for step, agent in (("step-1", "codex"), ("step-2", other_agent)):
+        manager.enqueue_task(task_id="t", node_id=step, workflow_id=step, goal=step, agent_id=agent)
+
+
+def _rows(context) -> dict[str, tuple[str, str]]:
+    with open_session(context.repository.engine) as db:
+        rows = db.exec(select(QueueItemRecord).where(QueueItemRecord.task_id == "t")).all()
+        return {row.workflow_id: (row.state, row.agent_id) for row in rows}
+
+
+def _set_row(context, workflow_id: str, state: str) -> None:
+    with open_write_session(context.repository.engine) as db:
+        row = db.exec(select(QueueItemRecord).where(QueueItemRecord.workflow_id == workflow_id)).one()
+        row.state = state
+        db.add(row)
+
+
+def test_a_finished_step_stays_finished_while_another_step_is_open(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    _two_steps(context)
+    _set_row(context, "step-1", "completed")
+
+    assert _data(claim_task_impl(context, task_id="t"))["node_id"] == "step-2"
+    assert claim_task_impl(context, task_id="t").data is None
+    assert assign_task_impl(context, task_id="t", agent_id="other").ok
+    assert _rows(context)["step-1"] == ("completed", "codex")
+
+
+def test_handoff_respects_the_lease_of_every_step(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    other = make_context_from_repo(context.repository, Path(context.project_path), agent="other")
+    _two_steps(context, other_agent="other")
+    assert claim_task_impl(context, task_id="t", workflow_id="step-1").data
+    assert claim_task_impl(other, task_id="t", workflow_id="step-2").data
+
+    answer = handoff_task_impl(context, task_id="t", from_agent="codex", to_agent="third", reason="move")
+    assert not answer.ok and "other is working on t" in (answer.error or "")
+    assert _rows(context) == {"step-1": ("leased", "codex"), "step-2": ("leased", "other")}
+
+
+def test_handoff_leaves_deleted_rows_and_reports_a_lease_only_once(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    _two_steps(context)
+    _set_row(context, "step-1", "deleted")
+    assert handoff_task_impl(context, task_id="t", from_agent="codex", to_agent="other", reason="move").ok
+    assert _rows(context) == {"step-1": ("deleted", "codex"), "step-2": ("queued", "other")}
+
+    again = make_context(tmp_path / "again", agent="codex")
+    _create(again, task_id="t")
+    _complete(again, "t")
+    _append_task_event(again, EventType.TASK_UPDATED, "t", goal="More work")
+    assert handoff_task_impl(again, task_id="t", from_agent="codex", to_agent="other", reason="move").ok
+    events = again.repository.list_events(project_path=again.project_path, limit=1000)
+    assert [event.type for event in events].count(EventType.LEASE_RELEASED.value) == 1
+
+
+def test_update_task_reopens_the_row_for_the_owner_of_the_task(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    other = make_context_from_repo(context.repository, Path(context.project_path), agent="other")
+    _create(context, task_id="t")
+    claimed = _claim(context, task_id="t")
+    assert assign_task_impl(context, task_id="t", agent_id="other").ok
+    lease = {"queue_item_id": claimed["queue_item_id"], "lease_id": claimed["lease_id"]}
+    assert complete_task_impl(context, output="done", **lease).ok
+
+    assert update_task_impl(context, task_id="t", goal="Second pass").ok
+    assert claim_task_impl(context, task_id="t").data is None
+    assert _claim(other, task_id="t")["task_id"] == "t"
+
+
+def test_renew_does_not_bring_back_a_lock_that_ran_out(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    _create(context, task_id="t")
+    _claim(context, task_id="t")
+    assert claim_paths_impl(context, paths=["src/app.py"], task_id="t", ttl_seconds=60).ok
+    with open_write_session(context.repository.engine) as db:
+        lock = db.exec(select(PathLockRecord)).one()
+        lock.expires_at = utc_now() - timedelta(seconds=10)
+        db.add(lock)
+    assert renew_task_lease_impl(context, task_id="t", lease_ttl_seconds=300).ok
+    assert _data(list_locks_impl(context))["locks"] == []
+
+
+def test_task_state_reads_event_types_stored_in_capitals(tmp_path: Path) -> None:
+    context = make_context(tmp_path, agent="codex")
+    event = _append_task_event(context, EventType.TASK_CREATED, "t", goal="Old row")
+    with open_write_session(context.repository.engine) as db:
+        row = db.get(Event, event["id"])
+        assert row is not None
+        row.type = "TASK_CREATED"
+        db.add(row)
+    assert "t" in load_task_state(context, project_id=event["project_id"], use_snapshot=False)["tasks"]

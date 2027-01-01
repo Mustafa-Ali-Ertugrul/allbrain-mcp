@@ -57,6 +57,7 @@ _MEMORY_EVENT_KINDS = frozenset(
         "runtime_final_decision",
     }
 )
+_NOTE_ONLY_KINDS = VALID_MEMORY_KINDS - _MEMORY_EVENT_KINDS  # no event produces these
 _WEAK_MATCH_COVERAGE = 0.2
 _FEW_MATCHES_HINT = (
     "Few query words match the stored notes. If the query is in one language and the notes may be in another, search "
@@ -613,9 +614,9 @@ def _memory_event_types(kind: str | None) -> set[str] | None:
     """Return the event types that can produce the requested kind; an unknown kind reads every type."""
     if kind is None:
         return set(MEMORY_EVENT_TYPES)
-    extra = EXTRA_KIND_EVENT_TYPES.get(kind)
-    if extra is not None:
-        return set(MEMORY_EVENT_TYPES) | set(extra)
+    own = EXTRA_KIND_EVENT_TYPES.get(kind)
+    if own is not None:
+        return set(own)
     if kind in _MEMORY_EVENT_KINDS:
         return set(MEMORY_EVENT_TYPES)
     return None
@@ -660,7 +661,7 @@ def _retrieve_event_memories(
     backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
     if backend not in {"lexical", "dense"}:
         raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
-    if scope == "global":
+    if scope == "global" or kind in _NOTE_ONLY_KINDS:
         return [], [], backend, False
     event_types = _memory_event_types(kind)
     if all_projects:

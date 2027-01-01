@@ -422,9 +422,10 @@ def change_task_priority_impl(context: BrainContext, **kwargs: Any) -> ToolResul
 
 
 def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str, _session: Any | None = None) -> None:
-    holder = QueueCoordinator(context).manager.lease_holder(task_id, _session=_session)
-    if holder is not None and holder != from_agent:
-        raise UserInputError(f"{holder} is working on {task_id}; only a handoff from {holder} can move it")
+    holders = QueueCoordinator(context).manager.lease_holders(task_id, _session=_session)
+    for holder in holders:
+        if holder != from_agent:
+            raise UserInputError(f"{holder} is working on {task_id}; only a handoff from {holder} can move it")
 
 
 def _release_handoff_locks(
@@ -636,7 +637,7 @@ def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     )
     with atomic_write(context) as db:
         task_state = load_known_tasks(context, data.task_id, _session=db)
-        was_completed = get_task_or_raise(task_state, data.task_id).get("status") == "completed"
+        task = get_task_or_raise(task_state, data.task_id)
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
@@ -646,8 +647,10 @@ def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             task_hint=data.goal,
             _session=db,
         )
-        if was_completed and not is_quarantined(payload):
-            QueueCoordinator(context).manager.reopen_task_rows(db, data.task_id, session_id=bound_session_id)
+        if task.get("status") == "completed" and not is_quarantined(payload):
+            QueueCoordinator(context).manager.reopen_task_rows(
+                db, data.task_id, owner_agent=task.get("owner"), session_id=bound_session_id
+            )
         audit_tool_call(
             context,
             tool_name="update_task",
