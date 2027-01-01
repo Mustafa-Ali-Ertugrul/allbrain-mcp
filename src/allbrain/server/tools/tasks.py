@@ -217,6 +217,21 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("agent_id is required when enqueue=true and context has no agent")
     task_id = data.task_id or TaskStateReducer.new_task_id()
     project = context.repository.get_project_by_path(context.project_path)
+    event_payload = quarantine_if_suspicious(
+        {
+            "task_id": task_id,
+            "goal": data.goal,
+            "kind": data.kind,
+            "related_files": data.related_files,
+            "priority": data.priority,
+            "enqueue": data.enqueue,
+            "agent_id": data.agent_id,
+        },
+        kwargs,
+        tool_name="create_task",
+    )
+    quarantined = is_quarantined(event_payload)
+    queue_item: dict[str, Any] | None = None
     with atomic_write(context) as db:
         if project is not None and project.id is not None:
             task_state = load_known_tasks(context, _session=db)
@@ -230,15 +245,7 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             session_id=bound_session_id,
             type=EventType.TASK_CREATED.value,
             source="allbrain",
-            payload={
-                "task_id": task_id,
-                "goal": data.goal,
-                "kind": data.kind,
-                "related_files": data.related_files,
-                "priority": data.priority,
-                "enqueue": data.enqueue,
-                "agent_id": data.agent_id,
-            },
+            payload=event_payload,
             task_hint=data.goal,
             importance=data.priority,
             _session=db,
@@ -250,20 +257,29 @@ def create_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             session_id=bound_session_id,
             _session=db,
         )
+        if data.enqueue and not quarantined:
+            queue_item = QueueCoordinator(context).enqueue_task(
+                task_id=task_id,
+                goal=data.goal,
+                kind=data.kind,
+                priority=data.priority,
+                agent_id=agent_id,
+                workflow_id=task_id,
+                metadata={"source": "create_task"},
+                idempotency_prefix="task",
+                _session=db,
+                _session_id=bound_session_id,
+            )
     maybe_auto_snapshot(context, project_path=context.project_path)
     payload = _event_answer(event)
-    if data.enqueue:
-        queue_item = QueueCoordinator(context).enqueue_task(
-            task_id=task_id,
-            goal=data.goal,
-            kind=data.kind,
-            priority=data.priority,
-            agent_id=agent_id,
-            workflow_id=task_id,
-            metadata={"source": "create_task"},
-            idempotency_prefix="task",
-        )
+    if queue_item is not None:
         payload["queue"] = queue_item
+    if quarantined:
+        payload["note"] = (
+            "The task text looked like a prompt injection and was quarantined; it was not queued."
+            if data.enqueue
+            else "The task text looked like a prompt injection and was quarantined."
+        )
     return ToolResult(ok=True, data=payload)
 
 
@@ -313,7 +329,9 @@ def assign_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             task_hint=task.get("goal"),
             _session=db,
         )
-        QueueCoordinator(context).manager.route_queued_task(db, data.task_id, assignment["agent_id"])
+        QueueCoordinator(context).manager.route_queued_task(
+            db, data.task_id, assignment["agent_id"], session_id=bound_session_id
+        )
         audit_tool_call(
             context,
             tool_name="assign_task",
@@ -410,14 +428,21 @@ def _check_handoff_lease(context: BrainContext, task_id: str, from_agent: str, _
 
 
 def _release_handoff_locks(
-    context: BrainContext, db: Any, *, project_id: int, task_id: str, from_agent: str, to_agent: str
+    context: BrainContext,
+    db: Any,
+    *,
+    project_id: int,
+    task_id: str,
+    from_agent: str,
+    to_agent: str,
+    caller_agent: str,
 ) -> dict[str, Any]:
     """Release the caller's own locks for the task it gives away.
 
     ``from_agent`` is only a claim, so locks stay when somebody else is named there:
     otherwise any agent could free the locks of another one.
     """
-    if from_agent != context.agent_name or to_agent == from_agent:
+    if from_agent != caller_agent or to_agent == from_agent:
         return {"released_locks": []}
     collab = context.repository.collab
     released = collab.release_task_locks(db, project_id=project_id, task_id=task_id, owner_agent=from_agent)
@@ -448,6 +473,7 @@ def _append_handoff_events(
     # Only the note is hidden then: the assignment event below still moves the task.
     handoff_payload = quarantine_if_suspicious(handoff_payload, raw_input, tool_name="handoff_task")
     note = {**({"handoff_reason": data.reason} if data.reason is not None else {}), **handoff_extras}
+    caller_agent = context.agent_name
     with atomic_write(context) as db:
         get_open_task_or_raise(load_known_tasks(context, data.task_id, _session=db), data.task_id)
         _check_handoff_lease(context, data.task_id, data.from_agent, _session=db)
@@ -509,6 +535,7 @@ def _append_handoff_events(
             metadata_update=queue_meta,
             enqueue_if_missing=True,
             _session=db,
+            _session_id=bound_session_id,
         )
         locks = _release_handoff_locks(
             context,
@@ -517,6 +544,7 @@ def _append_handoff_events(
             task_id=data.task_id,
             from_agent=data.from_agent,
             to_agent=resolved_to,
+            caller_agent=caller_agent,
         )
     return handoff_event, assigned_event, decision_event, queue_item, locks
 
@@ -594,25 +622,32 @@ def get_task_graph_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
 def update_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     check_tool_rate("update_task")
     data = UpdateTaskInput.model_validate(kwargs)
-    load_known_tasks(context, data.task_id)
     bound_session_id = bind_session_id(context, None)
-    payload = {
-        "task_id": data.task_id,
-        "goal": data.goal,
-        "kind": data.kind,
-        "related_files": data.related_files,
-        **({"next_step": data.next_step} if data.next_step is not None else {}),
-    }
+    payload = quarantine_if_suspicious(
+        {
+            "task_id": data.task_id,
+            "goal": data.goal,
+            "kind": data.kind,
+            "related_files": data.related_files,
+            **({"next_step": data.next_step} if data.next_step is not None else {}),
+        },
+        kwargs,
+        tool_name="update_task",
+    )
     with atomic_write(context) as db:
+        task_state = load_known_tasks(context, data.task_id, _session=db)
+        was_completed = get_task_or_raise(task_state, data.task_id).get("status") == "completed"
         event = context.repository.append_event(
             project_path=context.project_path,
             session_id=bound_session_id,
             type=EventType.TASK_UPDATED.value,
             source="allbrain",
-            payload=quarantine_if_suspicious(payload, kwargs, tool_name="update_task"),
+            payload=payload,
             task_hint=data.goal,
             _session=db,
         )
+        if was_completed and not is_quarantined(payload):
+            QueueCoordinator(context).manager.reopen_task_rows(db, data.task_id, session_id=bound_session_id)
         audit_tool_call(
             context,
             tool_name="update_task",
@@ -640,6 +675,7 @@ def delete_task_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             task_hint=data.reason or data.task_id,
             _session=db,
         )
+        QueueCoordinator(context).manager.close_task_rows(db, data.task_id, session_id=bound_session_id)
         audit_tool_call(
             context,
             tool_name="delete_task",

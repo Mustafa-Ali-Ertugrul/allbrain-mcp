@@ -180,7 +180,8 @@ def _register_claim_task_tool(mcp, context: BrainContext) -> None:
             workflow_id: Optional workflow ID to claim a task for (allows scoping).
             lease_ttl_seconds: Lease duration in seconds (default 120).
             include_shared_pool: Also consider shared-pool items with agent_id="any".
-            rescue_expired: Rescue expired/requeued items from other workers.
+            rescue_expired: Rescue items whose lease expired from other workers; a deliberate
+                requeue stays with its owner.
 
         Returns:
             Claim result with queue_item_id, lease_id, and task details, or None
@@ -320,10 +321,12 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Use this when a task cannot be completed due to errors, timeouts, or
         unexpected conditions. If requeue=True, the task returns to the queue
-        for another worker to attempt.
+        for its owner (or the shared pool) to retry; another agent can rescue it
+        only after its lease expires. Rows requeued by a 1.2.x server have no
+        owner mark and can still be taken by another agent.
 
         Side effects: Creates a TASK_FAILED event in the event log. If requeue=True,
-        the task becomes available for other workers. Output is sanitized for safety.
+        the task becomes available to its owner again. Output is sanitized for safety.
 
         Args:
             queue_item_id: ID of the queue item to fail.

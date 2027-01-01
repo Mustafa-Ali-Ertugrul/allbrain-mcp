@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import func, or_
@@ -151,6 +152,129 @@ def iter_event_pages_through_cursor(
 
 
 _MIN_PROJECTION_PAGE = 5000
+
+
+def _load_task_events(
+    context: BrainContext,
+    db: Any,
+    *,
+    project_id: int,
+    include_quarantined: bool,
+    since_position: int | None = None,
+) -> list[Any]:
+    """Read only task-event columns from the caller's transaction and apply the visible-event rule."""
+    from allbrain.orchestrator.task_state import TASK_EVENT_TYPES
+    from allbrain.storage.event_read import event_to_read
+    from allbrain.storage.event_repository import _active_clause
+
+    statement = select(
+        Event.id,
+        Event.type,
+        Event.payload_json,
+        Event.payload_version,
+        Event.agent_id,
+        Event.session_id,
+        Event.created_at,
+        Event.stream_position,
+    ).where(
+        Event.project_id == project_id,
+        _active_clause(db),
+        col(Event.type).in_(sorted(TASK_EVENT_TYPES)),
+    )
+    if since_position is not None:
+        statement = statement.where(col(Event.stream_position) > since_position)
+    rows = db.execute(statement.order_by(col(Event.stream_position), col(Event.id))).all()
+    promoted_ids = (
+        set()
+        if include_quarantined
+        else context.repository.get_promoted_event_ids(project_path=context.project_path, _session=db)
+    )
+    events: list[Any] = []
+    for row in rows:
+        read = event_to_read(
+            SimpleNamespace(
+                id=row.id,
+                project_id=project_id,
+                session_id=row.session_id,
+                agent_id=row.agent_id,
+                type=row.type,
+                source="",
+                file_path=None,
+                payload_json=row.payload_json,
+                payload_version=row.payload_version,
+                task_hint=None,
+                importance=None,
+                impact_score=None,
+                caused_by=None,
+                branch=None,
+                created_at=row.created_at,
+                stream_position=row.stream_position,
+            )
+        )
+        if include_quarantined or not read.quarantined or read.id in promoted_ids:
+            events.append(read)
+    return events
+
+
+def _snapshot_tail_start(db: Any, snapshot: Any, project_id: int) -> tuple[bool, int | None]:
+    if snapshot.event_cursor is None:
+        return True, None
+    position = db.exec(
+        select(Event.stream_position).where(
+            Event.id == snapshot.event_cursor,
+            Event.project_id == project_id,
+            Event.status == "active",
+        )
+    ).first()
+    return position is not None, position
+
+
+def load_task_state(
+    context: BrainContext,
+    *,
+    project_id: int,
+    include_quarantined: bool = False,
+    use_snapshot: bool = True,
+    _session: Any | None = None,
+) -> dict[str, Any]:
+    """Build task state from a valid snapshot and its visible task-event tail."""
+    from allbrain.orchestrator import TaskStateReducer
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
+
+    if _session is None:
+        with open_session(context.repository.engine) as db:
+            return load_task_state(
+                context,
+                project_id=project_id,
+                include_quarantined=include_quarantined,
+                use_snapshot=use_snapshot,
+                _session=db,
+            )
+
+    reducer = TaskStateReducer()
+    if use_snapshot and not include_quarantined:
+        snapshot = SnapshotRepo(context.repository.engine).get_latest(project_id, _session=_session)
+        if snapshot is not None and snapshot_is_stale(snapshot, _session=_session):
+            snapshot = None
+        if snapshot is not None:
+            valid_cursor, cursor_position = _snapshot_tail_start(_session, snapshot, project_id)
+            task_state = snapshot.state.get("task_view")
+            if valid_cursor and isinstance(task_state, dict):
+                tail = _load_task_events(
+                    context,
+                    _session,
+                    project_id=project_id,
+                    include_quarantined=False,
+                    since_position=cursor_position,
+                )
+                return reducer.apply_events(task_state, tail)
+    events = _load_task_events(
+        context,
+        _session,
+        project_id=project_id,
+        include_quarantined=include_quarantined,
+    )
+    return reducer.build(events)
 
 
 def load_task_projection(
