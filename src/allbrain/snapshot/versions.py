@@ -7,10 +7,9 @@ SNAPSHOT_SCHEMA_VERSION = "7.2"
 # 7.5: quarantined events are left out and a deleted task stays deleted. 7.4
 # snapshots can hold quarantined task text, so they are not reducer-compatible.
 # 7.6: a task keeps its last progress note and handoff. 7.5 snapshots lack them.
-REDUCER_VERSION = "7.6"
+# 7.7: task_requeued and lease_expired change task state; 7.6 snapshots lack those transitions.
+REDUCER_VERSION = "7.7"
 COMPRESSION_VERSION = "1.1"
-
-COMPATIBLE_SNAPSHOT_SCHEMA_VERSIONS = {"3.1", "4.0", "5.0", "6.0", "7.0", "7.1", SNAPSHOT_SCHEMA_VERSION}
 
 
 def snapshot_versions() -> dict[str, str]:
@@ -22,8 +21,5 @@ def snapshot_versions() -> dict[str, str]:
 
 
 def is_compatible(metadata: dict) -> bool:
-    return (
-        metadata.get("snapshot_schema_version") in COMPATIBLE_SNAPSHOT_SCHEMA_VERSIONS
-        and metadata.get("reducer_version") in {"3.1", "4.0", "5.0", "6.0", "7.0", "7.1", REDUCER_VERSION}
-        and metadata.get("compression_version") == COMPRESSION_VERSION
-    )
+    current = snapshot_versions()
+    return all(metadata.get(key) == version for key, version in current.items())

@@ -10,7 +10,7 @@ Six contexts consolidate 73 top-level packages (target: v0.4.0):
 - ``domains.memory``        — persistence, recall, observability (12 modules)
 
 Infrastructure (untouched): core, storage, security, events, models,
-server, snapshot, orchestrator, reducers, config, cli, install, ops.
+server, snapshot, orchestrator, config, cli, install, ops.
 
 In Phase 1 the context packages are scaffold-only. Modules still live at
 their original ``allbrain.<name>`` paths; this namespace is a forward-

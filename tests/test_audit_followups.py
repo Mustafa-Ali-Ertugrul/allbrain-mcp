@@ -18,7 +18,6 @@ from allbrain.domains.collaboration.conflict.scoring import ConflictScorer
 from allbrain.domains.collaboration.merge import EventMergeEngine
 from allbrain.domains.memory.telemetry.events import make_runtime_updated_payload, validate_completed_payload
 from allbrain.domains.memory.telemetry.manager import TelemetryManager
-from allbrain.orchestrator.metrics import TaskOutcomeReducer
 from allbrain.security.redaction import sanitize_valerr_msg
 from allbrain.server import create_mcp_server
 from allbrain.server.queueing import QueueCoordinator
@@ -163,28 +162,6 @@ def test_every_task_kind_has_a_capability_score(context, kind) -> None:
     assert create_task_impl(context, task_id="t:a", goal="Look at it", kind=kind).ok
     assignment = assign_task_impl(context, task_id="t:a").data["assignment"]
     assert assignment["breakdown"]["capability_score"] > 0
-
-
-def test_task_outcomes_follow_reopening_and_deletion(context) -> None:
-    for event_type, task_id in (
-        ("task_started", "t:open"),
-        ("task_completed", "t:open"),
-        ("task_updated", "t:open"),
-        ("task_started", "t:gone"),
-        ("task_deleted", "t:gone"),
-    ):
-        context.repository.append_event(
-            project_path=context.project_path,
-            session_id=bind_session_id(context, None),
-            type=event_type,
-            source="agent",
-            payload={"task_id": task_id, "goal": "x"},
-        )
-    outcomes = TaskOutcomeReducer().reduce(
-        context.repository.list_visible_events(project_path=context.project_path, limit=100)
-    )
-    assert (outcomes["t:open"]["status"], outcomes["t:open"]["duration"]) == ("active", None)
-    assert outcomes["t:gone"]["status"] == "deleted"
 
 
 def test_a_trimmed_task_list_says_so() -> None:

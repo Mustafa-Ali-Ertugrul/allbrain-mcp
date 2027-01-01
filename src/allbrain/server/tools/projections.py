@@ -11,6 +11,7 @@ _SLIM_LIST_CAP = 20
 _SLIM_FILES_CAP = 30
 _SLIM_TASKS_CAP = 25
 _SLIM_CONFLICTS_CAP = 10
+_RECENT_CONFLICT_ACTIONS = frozenset({"manual_conflict_review", "resolve_conflict"})
 _STALE_TASK_DAYS = 7
 _STALE_TASKS_CAP = 5
 
@@ -439,9 +440,6 @@ def apply_canonical_task_view(
         }
         updated["global_view"] = global_view
 
-    conflict_view = updated.get("conflict_view")
-    if isinstance(conflict_view, dict) and int(conflict_view.get("count") or 0) > 0:
-        return updated
     tasks = task_view.get("tasks") or {}
     blocked = updated.get("blocked")
     if isinstance(blocked, list) and blocked:
@@ -450,10 +448,18 @@ def apply_canonical_task_view(
         points = (build_resume_point(_task_by_id(tasks, task_id)) for task_id in blocked_ids)
         updated["resume_point"] = next((point for point in points if point), None)
         return updated
+    decision = updated.get("decision_view") if isinstance(updated.get("decision_view"), dict) else {}
+    if decision.get("required_action") in _RECENT_CONFLICT_ACTIONS:
+        candidate = select_next_open_task(task_view) or select_recoverable_task(task_view)
+        if candidate is not None:
+            updated["resume_point"] = build_resume_point(candidate)
+        return updated
     if not open_ids:
+        candidate = select_recoverable_task(task_view)
+        if candidate is not None:
+            updated["resume_point"] = build_resume_point(candidate)
         return updated
 
-    decision = updated.get("decision_view") if isinstance(updated.get("decision_view"), dict) else {}
     aligned = aligned_decision_view(decision, task_view, metrics)
     updated["decision_view"] = aligned
     updated["next_step"] = aligned.get("next_step")
@@ -559,16 +565,29 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _cap_conflict_view(conflict: dict[str, Any]) -> dict[str, Any]:
-    """Cap ``conflict_view['conflicts']`` to the top ``_SLIM_CONFLICTS_CAP`` entries."""
+    """Keep the newest ``_SLIM_CONFLICTS_CAP`` conflicts in ``conflict_view``."""
     conflicts = conflict.get("conflicts")
     if not isinstance(conflicts, list) or len(conflicts) <= _SLIM_CONFLICTS_CAP:
         return conflict
+    newest = sorted(enumerate(conflicts), key=lambda item: (_conflict_at(item[1]), item[0]))[-_SLIM_CONFLICTS_CAP:]
     return {
         **conflict,
-        "conflicts": conflicts[:_SLIM_CONFLICTS_CAP],
+        "conflicts": [item for _index, item in newest],
         "truncated": True,
         "total_conflicts": len(conflicts),
     }
+
+
+def _conflict_at(conflict: Any) -> datetime:
+    at = conflict.get("at") if isinstance(conflict, dict) else None
+    if isinstance(at, str):
+        try:
+            at = datetime.fromisoformat(at)
+        except ValueError:
+            at = None
+    if not isinstance(at, datetime):
+        return datetime.min.replace(tzinfo=UTC)
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
 
 
 def slim_intent_view(result: dict[str, Any]) -> dict[str, Any]:

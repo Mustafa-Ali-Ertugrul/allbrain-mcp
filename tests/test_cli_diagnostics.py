@@ -256,7 +256,10 @@ def test_doctor_on_healthy_database_text_and_json(
     data = json.loads(as_json.output)
     assert (data["state"], data["ok"], data["revision"]) == ("ok", True, _HEAD)
     assert "PASS  Events:    1 total" in data["checks"]
-    assert "PASS  Integrity: 1 events, hash chain verified" in data["checks"]
+    assert (
+        "PASS  Integrity: 1 events, hash chain verified; row_mismatches=0, unhashed_events=0, unsealed_events=0"
+        in data["checks"]
+    )
 
 
 def test_doctor_verify_integrity_on_tampered_head_reports_problems_and_checks(tmp_path: Path, project: Path) -> None:

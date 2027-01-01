@@ -161,6 +161,15 @@ jobs:
         run: uv run allbrain start --help
       - name: Smoke test — installer runs without crash
         run: uv run python scripts/install_mcp_clients.py --help
+      - name: Smoke test — installer configures all clients in a temporary home and verifies
+        run: |
+          tmp="$(mktemp -d "$HOME/allbrain-install.XXXXXX")"
+          cache="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+          export HOME="$tmp/home" USERPROFILE="$tmp/home"
+          export APPDATA="$tmp/appdata" LOCALAPPDATA="$tmp/localappdata" XDG_CONFIG_HOME="$tmp/xdg"
+          export UV_CACHE_DIR="$cache"
+          mkdir -p "$HOME/project" "$APPDATA" "$LOCALAPPDATA" "$XDG_CONFIG_HOME"
+          uv run allbrain install --all --project "$HOME/project" --db-path "$tmp/allbrain.db" --verify
       - name: Smoke test — built wheel works outside the checkout
         run: |
           uv build --wheel

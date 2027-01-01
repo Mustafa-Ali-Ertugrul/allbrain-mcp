@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.contradiction.estimator import (
     _stable_contradiction_id,
     list_detected_contradiction_contexts,
 )
 from allbrain.domains.analysis.contradiction.models import ContradictionState
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

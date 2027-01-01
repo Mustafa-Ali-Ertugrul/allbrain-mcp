@@ -956,7 +956,14 @@ def test_export_and_import_project_jsonl_roundtrip_and_dedup(tmp_path: Path) -> 
         assert second_import["skipped_memories"] == 1
 
         # Integrity hash & meta preserved and chain verifies cleanly
-        assert dst_repo.verify_integrity(dst_proj) == {"ok": True, "total_events": 2, "mismatches": []}
+        assert dst_repo.verify_integrity(dst_proj) == {
+            "ok": True,
+            "total_events": 2,
+            "mismatches": [],
+            "row_mismatches": [],
+            "unhashed_events": 0,
+            "unsealed_events": 0,
+        }
         with open_session(dst_repo.engine) as db:
             imported_e2 = db.get(Event, e2.id)
             imported_mem = db.get(MemoryRecord, mem["id"])

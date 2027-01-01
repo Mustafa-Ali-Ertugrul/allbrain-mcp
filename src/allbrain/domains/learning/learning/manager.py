@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.learning.learning.learner import _stable_learning_id
 from allbrain.domains.learning.learning.model import LearnedCapabilityState
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.world.environment import EnvironmentTracker
 from allbrain.domains.analysis.world.models import SimulationResult, WorldState
 from allbrain.domains.analysis.world.prediction import PredictionBridge
@@ -9,7 +10,6 @@ from allbrain.domains.analysis.world.prediction_learner import BetaPredictor, Le
 from allbrain.domains.analysis.world.simulation import SimulationBridge
 from allbrain.domains.analysis.world.transition_learner import TransitionLearner
 from allbrain.domains.analysis.world.transitions import LearnedTransitionBridge, StateTransitionBridge
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 
@@ -56,8 +56,8 @@ class WorldModel:
         persisted state exists, returns a cold-start WorldModel with
         hardcoded bridges.
 
-        This is the API surface for v0.4.0.  Pipeline integration
-        (warm-starting the decision pipeline) ships in v0.4.1.
+        No pipeline step writes ``world_model_updated`` events today; the
+        decision pipeline rebuilds its model with ``learn`` on each run.
         """
         model = cls()
         for event in events:

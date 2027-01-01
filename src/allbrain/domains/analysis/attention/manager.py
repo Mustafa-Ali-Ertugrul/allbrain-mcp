@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.attention.allocator import allocate_budget
 from allbrain.domains.analysis.attention.budget import compute_unused_budget, derive_adaptive_budget
 from allbrain.domains.analysis.attention.estimator import estimate_signal_cost, estimate_signal_importance
@@ -10,7 +11,6 @@ from allbrain.domains.analysis.attention.model import (
     ResourceBudget,
 )
 from allbrain.domains.analysis.attention.scheduler import schedule_attention
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 
 
 class AttentionManager:

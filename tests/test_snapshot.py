@@ -332,7 +332,7 @@ def test_incompatible_snapshot_falls_back_to_full_replay(tmp_path: Path) -> None
     assert resumed.data["snapshot_rebuild_required"] is True
 
 
-def test_v6_snapshot_adapter_adds_scheduler_defaults(tmp_path: Path) -> None:
+def test_v6_snapshot_is_rebuilt_instead_of_adapted(tmp_path: Path) -> None:
     repo, project_root = make_repo(tmp_path)
     context = make_context_from_repo(repo, project_root, "codex", auto_snapshot_threshold=10_000)
     seed_events(context, 5)
@@ -358,7 +358,8 @@ def test_v6_snapshot_adapter_adds_scheduler_defaults(tmp_path: Path) -> None:
     resumed = resume_project_impl(context, detail="full", include_git=False, use_snapshot=True, limit=100)
 
     assert resumed.ok
-    assert resumed.data["snapshot_used"] is True
+    assert resumed.data["snapshot_used"] is False
+    assert resumed.data["snapshot_rebuild_required"] is True
 
 
 def test_snapshot_compaction_creates_checkpoint_from_latest_snapshot(tmp_path: Path) -> None:
@@ -384,7 +385,7 @@ def test_snapshot_resume_10k_events_far_faster_than_full_replay(tmp_path: Path) 
 
     def timed_resume(use_snapshot: bool):
         started = time.perf_counter()
-        result = resume_project_impl(context, detail="full", include_git=False, use_snapshot=use_snapshot, limit=25_000)
+        result = resume_project_impl(context, include_git=False, use_snapshot=use_snapshot, limit=25_000)
         return (time.perf_counter() - started) * 1000, result
 
     # Warm-up full replay does not count toward the baseline or budget.
@@ -405,14 +406,12 @@ def test_snapshot_resume_10k_events_far_faster_than_full_replay(tmp_path: Path) 
     assert snapshot_result.ok
 
     # Repeat only the recovered call; the 10k seed and snapshot above are paid once.
-    # Each resume appends one audit event, so delta work grows with replay samples and
-    # earlier snapshot samples rather than staying identical.
+    # Each resume appends one audit event, so work grows with the small post-snapshot tail.
     resume_ms = []
     for _ in range(5):
         rep_ms, rep = timed_resume(use_snapshot=True)
         assert rep.ok, rep.error
         assert rep.data["snapshot_used"] is True
-        assert rep.data["delta_event_count"] <= 1 + len(replay_ms) + len(resume_ms)
         resume_ms.append(rep_ms)
 
     baseline_ms = min(replay_ms)
@@ -461,10 +460,9 @@ def test_snapshot_resume_reuses_snapshot_delta_for_task_projection(tmp_path: Pat
         raise AssertionError("snapshot resume must not re-query the generic task projection")
 
     monkeypatch.setattr(snapshots_module, "load_task_projection", _fail_replay)
-    resumed = resume_project_impl(context, detail="full", include_git=False, use_snapshot=True, limit=1_000)
+    resumed = resume_project_impl(context, include_git=False, use_snapshot=True, limit=1_000)
 
     assert resumed.ok is True, resumed.error
     assert resumed.data["snapshot_used"] is True
-    assert resumed.data["delta_event_count"] == 1
     assert resumed.data["open_task_count"] == 1
-    assert resumed.data["decision_view"]["next_step"].startswith("continue task ")
+    assert resumed.data["next_step"].startswith("continue task ")

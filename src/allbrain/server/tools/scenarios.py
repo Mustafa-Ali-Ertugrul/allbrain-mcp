@@ -107,7 +107,7 @@ def generate_scenarios_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         session_id=bound_session_id,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    return ToolResult(ok=True, data=analysis.model_dump(mode="json"))
+    return ToolResult(ok=True, data={**analysis.model_dump(mode="json"), "basis": "default_formula"})
 
 
 @handle_tool_errors
@@ -134,7 +134,7 @@ def evaluate_scenarios_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         session_id=bound_session_id,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    return ToolResult(ok=True, data=analysis.model_dump(mode="json"))
+    return ToolResult(ok=True, data={**analysis.model_dump(mode="json"), "basis": "default_formula"})
 
 
 def register_tools(mcp, context: BrainContext) -> None:
@@ -155,12 +155,15 @@ def register_tools(mcp, context: BrainContext) -> None:
         decision. Use `evaluate_scenarios` when you already have specific scenarios to
         test, or `run_decision_pipeline` to chain all reasoning stages.
 
+        Scenarios come from fixed templates (best/expected/worst/safest), not from
+        the event log, so the answer reports ``basis: "default_formula"``.
+
         Side effects: Records WORLD_STATE_OBSERVED, SCENARIO_GENERATED, SCENARIO_EVALUATED,
         and SCENARIO_RECOMMENDED events.
 
         Args:
             action: The action to generate possible future scenarios for.
-            limit: Max events to consider (default 5000).
+            limit: Accepted for compatibility; has no effect (default 5000).
             scenarios_limit: Max number of scenarios to generate (default 4).
 
         Returns:
@@ -191,6 +194,9 @@ def register_tools(mcp, context: BrainContext) -> None:
         Use this when you have specific scenario hypotheses you want to evaluate.
         Use `generate_scenarios` first if you need default scenario candidates.
 
+        Scores come from the fixed transition and prediction rules, not from the
+        event log, so the answer reports ``basis: "default_formula"``.
+
         Side effects: Same event recording as `generate_scenarios` (WORLD_STATE_OBSERVED,
         SCENARIO_GENERATED, SCENARIO_EVALUATED, SCENARIO_RECOMMENDED).
 
@@ -201,7 +207,7 @@ def register_tools(mcp, context: BrainContext) -> None:
                 current world state: 'environment_state_overlay' (dict),
                 'environment_state_remove' (list), 'resources_overlay' (dict),
                 'resources_remove' (list). Without changes a scenario scores like today's state.
-            limit: Max events to consider (default 5000).
+            limit: Accepted for compatibility; has no effect (default 5000).
 
         Returns:
             Scenario analysis with predictions for each custom scenario, including

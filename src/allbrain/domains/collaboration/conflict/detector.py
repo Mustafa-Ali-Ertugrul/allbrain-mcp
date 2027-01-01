@@ -14,6 +14,14 @@ CONFLICT_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,
     EventType.TASK_BLOCKED.value,
 }
+# The events above plus those that say who works on what: all that ``detect`` looks at.
+DETECTOR_EVENT_TYPES = CONFLICT_EVENT_TYPES | {
+    EventType.TASK_FAILED.value,
+    EventType.TASK_DELETED.value,
+    EventType.LEASE_ACQUIRED.value,
+    EventType.SESSION_SUMMARY.value,
+    EventType.RESOURCE_CLOSED.value,
+}
 
 # Comparing every pair is quadratic: thousands of events on one file would take minutes and gigabytes.
 _MAX_NEIGHBOURS = 50
@@ -157,6 +165,7 @@ class ConflictDetector:
                             "agents": sorted({_agent_of(a), _agent_of(b)}),
                             "score": score["score"],
                             "signals": score,
+                            "at": max(a.created_at, b.created_at).isoformat(),
                             "evidence_event_ids": [a.id, b.id],
                         }
                     )

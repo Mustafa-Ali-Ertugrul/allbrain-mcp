@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.learning.calibration.estimator import (
     _stable_calibration_id,
     accuracy,
@@ -9,7 +10,6 @@ from allbrain.domains.learning.calibration.estimator import (
     mean_confidence,
 )
 from allbrain.domains.learning.calibration.model import CalibrationState
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

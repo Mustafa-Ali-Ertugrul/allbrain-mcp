@@ -48,6 +48,28 @@ def maybe_auto_snapshot(
         _build_snapshot_if_due(context, project_path=project_path, force_baseline=force_baseline)
 
 
+def _snapshot_due(context: BrainContext, project_id: int, latest: Any, *, force_baseline: bool) -> bool:
+    """Return True when enough has happened since a usable snapshot, or when a first one is wanted."""
+    from allbrain.snapshot.constants import DEFAULT_EVENT_WEIGHT, EVENT_WEIGHTS, NON_SEMANTIC_EVENT_TYPES
+
+    if (
+        latest is not None
+        and not force_baseline
+        and _snapshot_age_seconds(latest.created_at) < context.snapshot_min_interval_seconds
+    ):
+        return False
+    event_counts = context.repository.event_type_counts_after(
+        project_id=project_id, event_cursor=latest.event_cursor if latest is not None else None
+    )
+    semantic = (count for event_type, count in event_counts.items() if event_type not in NON_SEMANTIC_EVENT_TYPES)
+    if latest is None and force_baseline and any(semantic):
+        return True
+    weight = sum(
+        EVENT_WEIGHTS.get(event_type, DEFAULT_EVENT_WEIGHT) * count for event_type, count in event_counts.items()
+    )
+    return weight >= context.auto_snapshot_threshold
+
+
 def _build_snapshot_if_due(
     context: BrainContext,
     *,
@@ -61,34 +83,15 @@ def _build_snapshot_if_due(
     if project is None or project.id is None:
         return
     from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
-    from allbrain.snapshot.adapters import is_outdated
-    from allbrain.snapshot.constants import (
-        DEFAULT_EVENT_WEIGHT,
-        EVENT_WEIGHTS,
-        MAX_SNAPSHOT_EVENT_COUNT,
-        NON_SEMANTIC_EVENT_TYPES,
-    )
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    from allbrain.snapshot.constants import MAX_SNAPSHOT_EVENT_COUNT
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 
     snapshot_repo = SnapshotRepo(context.repository.engine)
     with profile_stage("snapshot.cursor_lookup"):
         latest = snapshot_repo.get_latest(project.id)
-    if (
-        latest is not None
-        and not force_baseline
-        and _snapshot_age_seconds(latest.created_at) < context.snapshot_min_interval_seconds
-    ):
-        return
-    event_cursor = latest.event_cursor if latest is not None else None
-    event_counts = context.repository.event_type_counts_after(project_id=project.id, event_cursor=event_cursor)
-    has_semantic_events = any(
-        count and event_type not in NON_SEMANTIC_EVENT_TYPES for event_type, count in event_counts.items()
-    )
-    weight = sum(
-        EVENT_WEIGHTS.get(event_type, DEFAULT_EVENT_WEIGHT) * count for event_type, count in event_counts.items()
-    )
-    baseline_due = latest is None and force_baseline and has_semantic_events
-    if not baseline_due and weight < context.auto_snapshot_threshold and not is_outdated(latest):
+    # A snapshot no reader can use is replaced at once: until then every read replays the whole history.
+    stale = snapshot_is_stale(latest, engine=context.repository.engine)
+    if not stale and not _snapshot_due(context, project.id, latest, force_baseline=force_baseline):
         return
     with profile_stage("snapshot.build"):
         all_events = iter_events_through_cursor(

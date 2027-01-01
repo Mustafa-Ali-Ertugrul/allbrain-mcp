@@ -72,11 +72,8 @@ def test_retry_keeps_historical_failure_out_of_current_workflow(field: str, comp
     ("latest", "status"),
     [
         ("task_failed", "failed"),
-        ("agent_execution_failed", "failed"),
         ("task_started", "active"),
         ("task_assigned", "active"),
-        ("task_requeued", "active"),
-        ("agent_execution_started", "active"),
         ("task_blocked", "blocked"),
     ],
 )
@@ -88,6 +85,25 @@ def test_latest_task_state_overrides_old_completion(latest: str, status: str) ->
     item = MemoryBuilder().build(list(reversed(events)))[0]
     assert item.tags["status"] == status
     assert "obsolete solution" not in item.content
+
+
+@pytest.mark.parametrize("closing", ["task_completed", "task_failed"])
+@pytest.mark.parametrize("late", ["agent_execution_failed", "agent_execution_started", "agent_execution_completed"])
+def test_late_worker_event_keeps_the_outcome_of_a_closed_task(closing: str, late: str) -> None:
+    events = [_event(0, closing, task_id="csv", solution="decode utf-8-sig"), _event(1, late, task_id="csv")]
+    item = MemoryBuilder().build(events)[0]
+    assert item.tags["status"] == {"task_completed": "success", "task_failed": "failed"}[closing]
+    assert "decode utf-8-sig" in item.content
+
+
+def test_requeue_does_not_reopen_or_empty_a_completed_task() -> None:
+    events = [
+        _event(0, "task_completed", task_id="csv", solution="decode utf-8-sig"),
+        _event(1, "task_requeued", task_id="csv"),
+    ]
+    item = MemoryBuilder().build(events)[0]
+    assert item.tags["status"] == "success"
+    assert "decode utf-8-sig" in item.content
 
 
 @pytest.mark.parametrize("audit_type", ["tool_call", "tool_call_outcome"])

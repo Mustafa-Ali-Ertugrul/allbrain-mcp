@@ -78,7 +78,11 @@ rm -f ~/.allbrain/*.bak*
 
 ### Selective cleanup
 
-There is no command to delete individual events or sessions. Do not delete rows from `event` with an SQLite client: every event holds the hash of the one before it, so the database then counts as damaged (`broken_chain` in `allbrain doctor`), and an upgrade may refuse it.
+There is no command to delete individual events or sessions. Event history is append-only because deleting a row breaks the hash chain and can invalidate stream cursors, file history, and memory references. Do not delete rows from `event` with an SQLite client.
+
+History grows slowly: the payload of an event is usually below 1 KB, and indexes add a few times that to the database file. `allbrain doctor --verify-integrity` checks the event hash chain and stable row digests. These checks detect accidental or careless edits, not an attacker who can recompute the hashes.
+
+To start a fresh history, close every AllBrain client, point all clients at a new empty database path with `--db-path new.db`, and keep the previous database as an archive. The first `start` call creates the new database.
 
 To continue with one project only, copy it into a new database and keep the old file as an archive:
 

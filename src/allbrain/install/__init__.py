@@ -647,8 +647,10 @@ def install_client(
         merge_server(path, container, entry, dry_run, force=force, project=proj_root)
 
 
-def _hook_command(event_name: str, db_path: Path | None) -> str:
+def _hook_command(event_name: str, db_path: Path | None, *, claude: bool = False) -> str:
     cmd = f"allbrain hook {event_name}"
+    if claude:
+        cmd = f"{cmd} --claude"
     if db_path is not None:
         raw = str(db_path)
         if os.name == "nt":
@@ -679,20 +681,24 @@ def _is_allbrain_hook_entry(entry: Any) -> bool:
 
 
 def _build_claude_hooks(db_path: Path | None) -> dict[str, dict[str, Any]]:
+    matcher = "Edit|Write|MultiEdit|NotebookEdit"
     return {
         "SessionStart": {
-            "hooks": [{"type": "command", "command": _hook_command("session-start", db_path)}],
+            "hooks": [{"type": "command", "command": _hook_command("session-start", db_path, claude=True)}],
         },
         "PreToolUse": {
-            "matcher": "Edit|Write|MultiEdit",
-            "hooks": [{"type": "command", "command": _hook_command("pre-edit", db_path)}],
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": _hook_command("pre-edit", db_path, claude=True)}],
         },
         "PostToolUse": {
-            "matcher": "Edit|Write|MultiEdit|Bash",
-            "hooks": [{"type": "command", "command": _hook_command("post-tool", db_path)}],
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": _hook_command("post-tool", db_path, claude=True)}],
         },
         "Stop": {
-            "hooks": [{"type": "command", "command": _hook_command("stop", db_path)}],
+            "hooks": [{"type": "command", "command": _hook_command("stop", db_path, claude=True)}],
+        },
+        "SessionEnd": {
+            "hooks": [{"type": "command", "command": _hook_command("session-end", db_path, claude=True)}],
         },
     }
 

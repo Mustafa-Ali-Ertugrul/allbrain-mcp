@@ -10,6 +10,15 @@ from allbrain.domains.memory.memory.semantic_memory import FINISHED_STATUSES, Me
 from allbrain.events import EventType
 from allbrain.events.numbers import finite_number
 from allbrain.models.schemas import EventRead
+from allbrain.orchestrator.task_state import TaskStateReducer
+
+
+def _memory_status(status: Any) -> str:
+    if status == "completed":
+        return "success"
+    if status in {"failed", "blocked", "deleted"}:
+        return status
+    return "active"
 
 
 class MemoryBuilder:
@@ -17,7 +26,9 @@ class MemoryBuilder:
         semantic = SemanticMemory()
         items: list[MemoryItem] = []
         events_by_task: dict[str, list[EventRead]] = defaultdict(list)
-        for event in canonical_event_sort(events):
+        ordered_events = canonical_event_sort(events)
+        task_state = TaskStateReducer().build(ordered_events)["tasks"]
+        for event in ordered_events:
             if event.type in {EventType.TOOL_CALL.value, EventType.TOOL_CALL_OUTCOME.value}:
                 continue
             task_id = event.payload.get("task_id")
@@ -25,12 +36,15 @@ class MemoryBuilder:
                 events_by_task[task_id].append(event)
 
         for task_id, task_events in sorted(events_by_task.items()):
-            if self._status(task_events) == "deleted":
+            projected_task = task_state.get(task_id, {})
+            status = _memory_status(projected_task.get("status"))
+            if status == "deleted":
                 continue
-            outcome_event = self._outcome_event(task_events)
+            goal = projected_task.get("goal") or self._other_goal(task_events) or task_id
+            outcome_event = self._outcome_event(task_events, status)
             done = self._latest_done(task_events, task_events[-1].session_id)
             outcome, outcome_fields = self._outcome(outcome_event)
-            summary = self._task_summary(task_id, task_events, done=done, outcome=outcome)
+            summary = self._task_summary(task_id, task_events, goal=goal, status=status, done=done, outcome=outcome)
             items.append(
                 semantic.make_item(
                     id=f"workflow:{task_id}",
@@ -38,14 +52,14 @@ class MemoryBuilder:
                     tags={
                         "kind": "workflow",
                         "task_id": task_id,
-                        "status": self._status(task_events),
+                        "status": status,
                         "agent": self._last_agent(task_events) or "unknown",
                         "has_done": "true" if done else "false",
                         "outcome_fields": ",".join(outcome_fields),
                         **({"outcome_event_id": outcome_event.id} if outcome_event else {}),
                     },
                     timestamp=task_events[-1].created_at,
-                    importance_score=self._importance(task_events),
+                    importance_score=self._importance(status),
                     source_event_ids=[event.id for event in task_events],
                 )
             )
@@ -66,7 +80,7 @@ class MemoryBuilder:
                         source_event_ids=[event.id for event in task_events],
                     )
                 )
-            fallback = self._fallback_pattern(task_id, task_events)
+            fallback = self._fallback_pattern(task_id, task_events, status)
             if fallback:
                 items.append(
                     semantic.make_item(
@@ -121,34 +135,44 @@ class MemoryBuilder:
                 items.append(built)
         return items
 
-    def _task_goal(self, task_id: str, events: list[EventRead]) -> Any:
-        """Return the goal with its next step as the task projection shows it, else the goal of another event."""
-        from allbrain.orchestrator.task_state import TaskStateReducer
+    def _other_goal(self, events: list[EventRead]) -> Any:
+        """Return a goal that only other events carry; a goal removed from the task itself stays removed."""
+        others = (event.payload.get("goal") for event in reversed(events) if event.type not in _GOAL_EVENTS)
+        return next(filter(None, others), None)
 
-        task = TaskStateReducer().build(events)["tasks"].get(task_id) or {}
-        others = (event for event in reversed(events) if event.type not in _GOAL_EVENTS)
-        return task.get("goal") or next(filter(None, (event.payload.get("goal") for event in others)), task_id)
-
-    def _task_summary(self, task_id: str, events: list[EventRead], *, done: str | None, outcome: str) -> str:
-        goal = self._task_goal(task_id, events)
-        status = self._status(events)
+    def _task_summary(
+        self,
+        task_id: str,
+        events: list[EventRead],
+        *,
+        goal: Any,
+        status: str,
+        done: str | None,
+        outcome: str,
+    ) -> str:
         if status in FINISHED_STATUSES:
             # The next step and the last progress note of finished work are history; the outcome replaces them.
             goal = str(goal).partition("| next:")[0].strip() or goal
             done = None if outcome else done
         agents = ", ".join(dict.fromkeys(agent for event in events if (agent := _agent(event))))
-        outcome_event = self._outcome_event(events)
+        outcome_event = self._outcome_event(events, status)
         failure = self._failure_reason([outcome_event]) if outcome_event and status == "failed" else None
         summary = f"task {task_id}: {goal}; status={status}; agents={agents or 'unknown'}; failure={failure or 'none'}"
         if done:
             summary = f"{summary}; done={done}"
         return f"{summary}; {outcome}" if outcome else summary
 
-    def _outcome_event(self, events: list[EventRead]) -> EventRead | None:
+    def _outcome_event(self, events: list[EventRead], status: str) -> EventRead | None:
+        closing_type = _CLOSING_EVENTS.get(status)
         for event in reversed(events):
+            if closing_type is not None:
+                # Late worker events do not reopen a closed task, so they do not hide how it ended.
+                if event.type == closing_type:
+                    return event
+                continue
             if event.type in _OUTCOME_EVENT_TYPES:
                 return event
-            if event.type in _TASK_STATES:
+            if event.type in _TASK_EVENT_BOUNDARIES:
                 return None
         return None
 
@@ -177,16 +201,10 @@ class MemoryBuilder:
                 fields.append(key)
         return "; ".join(parts), fields
 
-    def _status(self, events: list[EventRead]) -> str:
-        for event in reversed(events):
-            if event.type in _TASK_STATES:
-                return _TASK_STATES[event.type]
-        return "active"
-
-    def _importance(self, events: list[EventRead]) -> float:
-        if self._status(events) == "failed":
+    def _importance(self, status: str) -> float:
+        if status == "failed":
             return 0.8
-        if self._status(events) == "success":
+        if status == "success":
             return 0.7
         return 0.4
 
@@ -220,13 +238,13 @@ class MemoryBuilder:
             return None
         return f"failure pattern task={task_id} agent={agent or 'unknown'} reason={reason}"
 
-    def _fallback_pattern(self, task_id: str, events: list[EventRead]) -> str | None:
+    def _fallback_pattern(self, task_id: str, events: list[EventRead], status: str) -> str | None:
         assignments = [
             _agent(event) for event in events if event.type == EventType.TASK_ASSIGNED.value and _agent(event)
         ]
         if len(assignments) < 2:
             return None
-        return f"fallback pattern task={task_id}: {assignments[0]} -> {assignments[-1]} status={self._status(events)}"
+        return f"fallback pattern task={task_id}: {assignments[0]} -> {assignments[-1]} status={status}"
 
     def _collaboration_items(self, events: list[EventRead], semantic: SemanticMemory) -> list[MemoryItem]:
         grouped: dict[str, list[EventRead]] = defaultdict(list)
@@ -413,20 +431,21 @@ class MemoryBuilder:
         return items
 
 
-_TASK_STATES = {
-    EventType.TASK_CREATED.value: "active",
-    EventType.TASK_ASSIGNED.value: "active",
-    EventType.TASK_STARTED.value: "active",
-    EventType.TASK_REQUEUED.value: "active",
-    EventType.AGENT_EXECUTION_STARTED.value: "active",
-    EventType.AGENT_EXECUTION_COMPLETED.value: "active",
-    EventType.TASK_COMPLETED.value: "success",
-    EventType.TASK_FAILED.value: "failed",
-    EventType.AGENT_EXECUTION_FAILED.value: "failed",
-    EventType.TASK_BLOCKED.value: "blocked",
-    EventType.TASK_DELETED.value: "deleted",
+_TASK_EVENT_BOUNDARIES = {
+    EventType.TASK_CREATED.value,
+    EventType.TASK_ASSIGNED.value,
+    EventType.TASK_STARTED.value,
+    EventType.TASK_REQUEUED.value,
+    EventType.LEASE_EXPIRED.value,
+    EventType.AGENT_EXECUTION_STARTED.value,
+    EventType.AGENT_EXECUTION_COMPLETED.value,
+    EventType.TASK_COMPLETED.value,
+    EventType.TASK_FAILED.value,
+    EventType.TASK_BLOCKED.value,
+    EventType.TASK_DELETED.value,
 }
 _GOAL_EVENTS = {EventType.TASK_CREATED.value, EventType.TASK_STARTED.value, EventType.TASK_UPDATED.value}
+_CLOSING_EVENTS = {"success": EventType.TASK_COMPLETED.value, "failed": EventType.TASK_FAILED.value}
 _OUTCOME_EVENT_TYPES = {
     EventType.TASK_COMPLETED.value,
     EventType.TASK_FAILED.value,
@@ -438,6 +457,7 @@ _ATTEMPT_START_EVENTS = {
     EventType.TASK_ASSIGNED.value,
     EventType.TASK_STARTED.value,
     EventType.TASK_REQUEUED.value,
+    EventType.LEASE_EXPIRED.value,
     EventType.AGENT_EXECUTION_STARTED.value,
 }
 _OUTCOME_FIELDS = (

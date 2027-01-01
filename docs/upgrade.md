@@ -177,7 +177,7 @@ from allbrain.security.redaction import sanitize_payload
 ```
 
 #### Step 3: Run Architecture & Import Verification
-Use the provided architecture check script to ensure no forbidden cross-context imports or legacy shims remain in your codebase:
+Use the provided architecture check script. It fails on a cross-context import that is not in `scripts/architecture_edge_baseline.txt`:
 ```bash
 uv run python scripts/check_architecture.py
 ```

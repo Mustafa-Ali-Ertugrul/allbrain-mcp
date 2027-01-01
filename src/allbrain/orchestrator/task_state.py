@@ -44,6 +44,8 @@ TASK_EVENT_TYPES = {
     EventType.LEASE_ACQUIRED.value,
     EventType.WORKER_STARTED.value,
     EventType.WORKER_STOPPED.value,
+    EventType.LEASE_EXPIRED.value,
+    EventType.TASK_REQUEUED.value,
 }
 
 
@@ -155,6 +157,8 @@ class TaskStateReducer:
             EventType.TASK_PRIORITY_CHANGED.value: self._handle_priority_changed,
             EventType.TASK_UPDATED.value: self._handle_task_updated,
             EventType.TASK_DELETED.value: self._handle_task_deleted,
+            EventType.LEASE_EXPIRED.value: self._handle_task_requeued,
+            EventType.TASK_REQUEUED.value: self._handle_task_requeued,
             EventType.TASK_DEPENDENCY_ADDED.value: self._handle_dependency_added,
             EventType.HANDOFF_CREATED.value: self._handle_handoff_created,
             EventType.SUBTASK_CREATED.value: self._handle_subtask,
@@ -175,33 +179,33 @@ class TaskStateReducer:
         }
 
     def build(self, events: list[EventRead]) -> dict[str, Any]:
-        tasks: dict[str, dict[str, Any]] = {}
-        dependencies: list[dict[str, str]] = []
-        handoffs: list[dict[str, Any]] = []
+        state: dict[str, Any] = {"tasks": {}, "dependencies": [], "handoffs": []}
         for event in events:
-            if event.type not in TASK_EVENT_TYPES:
-                continue
-            payload = event.payload
-            task_id = payload.get("task_id")
-            if not isinstance(task_id, str) or not task_id:
-                continue
-            task = tasks.setdefault(task_id, self._new_task(task_id))
-            self._apply_event(task, event, dependencies, handoffs)
-        return self._finalize(tasks=tasks, dependencies=dependencies, handoffs=handoffs)
+            self.apply_event(state, event)
+        return self._finalize(**state)
 
     def apply_events(self, base_state: dict[str, Any], events: list[EventRead]) -> dict[str, Any]:
-        tasks = deepcopy(base_state.get("tasks", {}))
-        dependencies = deepcopy(base_state.get("dependencies", []))
-        handoffs = deepcopy(base_state.get("handoffs", []))
+        state = {
+            "tasks": deepcopy(base_state.get("tasks", {})),
+            "dependencies": deepcopy(base_state.get("dependencies", [])),
+            "handoffs": deepcopy(base_state.get("handoffs", [])),
+        }
         for event in events:
-            if event.type not in TASK_EVENT_TYPES:
-                continue
-            task_id = event.payload.get("task_id")
-            if not isinstance(task_id, str) or not task_id:
-                continue
-            task = tasks.setdefault(task_id, self._new_task(task_id))
-            self._apply_event(task, event, dependencies, handoffs)
-        return self._finalize(tasks=tasks, dependencies=dependencies, handoffs=handoffs)
+            self.apply_event(state, event)
+        return self._finalize(**state)
+
+    def apply_event(self, state: dict[str, Any], event: EventRead) -> None:
+        """Apply one event to a reducer-owned state in place."""
+        if event.type not in TASK_EVENT_TYPES:
+            return
+        task_id = event.payload.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return
+        tasks = state.setdefault("tasks", {})
+        dependencies = state.setdefault("dependencies", [])
+        handoffs = state.setdefault("handoffs", [])
+        task = tasks.setdefault(task_id, self._new_task(task_id))
+        self._apply_event(task, event, dependencies, handoffs)
 
     @staticmethod
     def new_task_id() -> str:
@@ -358,6 +362,14 @@ class TaskStateReducer:
         task["status"] = "deleted"
         task["progress"] = task["last_handoff"] = None
         task["deleted_reason"] = event.payload.get("reason")
+
+    def _handle_task_requeued(
+        self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]
+    ) -> None:
+        """Handle queue recovery events without reopening terminal tasks."""
+        if task.get("status") not in {"completed", "deleted"}:
+            task["status"] = "started"
+            task["failure"] = None
 
     def _handle_dependency_added(
         self, task: dict[str, Any], event: EventRead, deps: list[dict[str, str]], handoffs: list[dict[str, Any]]

@@ -60,7 +60,14 @@ def test_import_into_a_project_with_history_keeps_the_chain_valid(tmp_path: Path
 
         import_project_jsonl(target.engine, tmp_path / "x.jsonl", second)
 
-        assert target.verify_integrity(second) == {"ok": True, "total_events": 6, "mismatches": []}
+        assert target.verify_integrity(second) == {
+            "ok": True,
+            "total_events": 6,
+            "mismatches": [],
+            "row_mismatches": [],
+            "unhashed_events": 0,
+            "unsealed_events": 0,
+        }
         moved = target.list_events(project_path=second)[3]
         with target.engine.connect() as connection:
             row = connection.execute(
@@ -90,7 +97,14 @@ def test_repair_merge_keeps_the_chain_valid(tmp_path: Path, target_events: int) 
         HistoryRepairer(target.engine, project_path=str(project), target_path=tmp_path / "dst.db")._merge_sources(
             [tmp_path / "src.db"]
         )
-        assert target.verify_integrity(project) == {"ok": True, "total_events": target_events + 3, "mismatches": []}
+        assert target.verify_integrity(project) == {
+            "ok": True,
+            "total_events": target_events + 3,
+            "mismatches": [],
+            "row_mismatches": [],
+            "unhashed_events": 0,
+            "unsealed_events": 0,
+        }
     finally:
         target.close()
 

@@ -161,6 +161,20 @@ def _print_line(console: Console, text: str, style: str | None = None) -> None:
     console.print(text, style=style, markup=False, highlight=False, soft_wrap=True)
 
 
+def print_foreign_key_warnings(engine: Engine, console: Console) -> None:
+    """Report SQLite foreign-key violations without changing the doctor result."""
+    if engine.dialect.name != "sqlite":
+        return
+    with engine.connect() as connection:
+        rows = connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+    counts: dict[str, int] = {}
+    for row in rows:
+        table = str(row[0])
+        counts[table] = counts.get(table, 0) + 1
+    for table, count in sorted(counts.items()):
+        _print_line(console, f"WARNING Foreign key: {table}: {count} violation(s)", "yellow")
+
+
 def print_report(console: Console, report: DatabaseReport) -> None:
     """Print why an existing database is not ready and what to do about it."""
     _print_line(console, f"State:    {report.state}", "red")

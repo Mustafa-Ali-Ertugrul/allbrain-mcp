@@ -221,7 +221,7 @@ def test_snapshot_v7_stores_intent_and_contradiction_summaries(tmp_path: Path) -
     assert snapshot.data["state"]["contradiction_view"]["count"] == 1
 
 
-def test_v4_snapshot_adapter_adds_empty_intent_defaults(tmp_path: Path) -> None:
+def test_v4_snapshot_is_replayed_instead_of_used(tmp_path: Path) -> None:
     repo, project_root = make_repo(tmp_path)
     context = make_context_from_repo(repo, project_root, "codex")
     save_event_impl(context, type="task_started", payload={"task": "JWT"})
@@ -242,7 +242,8 @@ def test_v4_snapshot_adapter_adds_empty_intent_defaults(tmp_path: Path) -> None:
     result = resume_with_intent_impl(context, include_git=False, use_snapshot=True)
 
     assert result.ok
-    assert result.data["global_state"]["snapshot_used"] is True
+    assert result.data["global_state"]["snapshot_used"] is False
+    assert result.data["intent_view"]["intents"]
 
 
 def test_intent_drift_collapses_file_churn_into_main_task_intent(tmp_path: Path) -> None:

@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.events.relations import KnowledgeRelation, KnowledgeRelationRetraction
 from allbrain.models.schemas import EventRead
 

@@ -18,7 +18,12 @@ from allbrain.models.schemas import (
     UserInputError,
 )
 from allbrain.server.context import BrainContext
-from allbrain.server.tools._events import load_events_through_cursor, load_task_projection
+from allbrain.server.tools._events import (
+    load_events_through_cursor,
+    load_resume_conflict_window,
+    load_task_projection,
+    select_resume_conflict_window,
+)
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
@@ -56,20 +61,17 @@ class _ResumeEventReader:
 
 
 class _ResumeSnapshotStore:
-    def __init__(self, snapshot, *, raw_events, visible_events):
+    def __init__(self, snapshot, *, raw_events, snapshot_rebuild_required: bool = False):
         self.snapshot = snapshot
         self.positions = {event.id: event.stream_position for event in raw_events}
-        visible_ids = {event.id for event in visible_events}
-        self.excluded_positions = [event.stream_position for event in raw_events if event.id not in visible_ids]
+        self.snapshot_rebuild_required = snapshot_rebuild_required
 
     def get_latest(self, project_id):
         snapshot = self.snapshot
         if snapshot is None:
             return snapshot
         position = self.positions.get(snapshot.event_cursor)
-        if not self.excluded_positions and (position is not None or snapshot.event_cursor is None):
-            return snapshot
-        if position is None or any(excluded <= position for excluded in self.excluded_positions):
+        if position is None and snapshot.event_cursor is not None:
             return None
         return snapshot
 
@@ -93,25 +95,6 @@ def _extract_valid_summary_source_id(
     ):
         return None
     return source_id
-
-
-def _filter_visible_events(context: BrainContext, *, project_id: int, raw: list) -> list:
-    from allbrain.security.quarantine import filter_quarantined
-    from allbrain.storage.database import open_session
-
-    promoted_ids = context.repository.get_promoted_event_ids(project_path=context.project_path)
-    visible = filter_quarantined(raw, promoted_ids)
-    tainted_sessions = {event.session_id for event in raw if event.quarantined and event.id not in promoted_ids}
-    with open_session(context.repository.engine) as db:
-        source_sessions = set(db.exec(select(SessionRecord.id).where(SessionRecord.project_id == project_id)).all())
-    safe = []
-    for event in visible:
-        if event.type == "session_summary":
-            source_id = _extract_valid_summary_source_id(event.payload, event.session_id, source_sessions)
-            if source_id is None or {source_id, event.session_id} & tainted_sessions:
-                continue
-        safe.append(event)
-    return safe
 
 
 def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapshot: Any):
@@ -167,7 +150,7 @@ def _fast_sqlite_resume_inputs(context: BrainContext, *, project_id: int, snapsh
     return (
         events,
         _ResumeEventReader(events, raw, delta_only=True),
-        _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=raw),
+        _ResumeSnapshotStore(snapshot, raw_events=raw),
     )
 
 
@@ -184,16 +167,14 @@ def _load_task_projection_from_snapshot_delta(
     """
     from allbrain.orchestrator import TaskStateReducer
     from allbrain.orchestrator.metrics import AgentPerformanceReducer
-    from allbrain.snapshot.adapters import SnapshotAdapter
     from allbrain.snapshot.versions import is_compatible
 
     if snapshot is None:
         return None
-    adapted = SnapshotAdapter().adapt(snapshot)
-    if not is_compatible(adapted.metadata):
+    if not is_compatible(snapshot.metadata):
         return None
-    task_state = dict(adapted.state.get("task_view", {}))
-    metrics = dict(adapted.state.get("agent_metrics", {}))
+    task_state = dict(snapshot.state.get("task_view", {}))
+    metrics = dict(snapshot.state.get("agent_metrics", {}))
     if not events:
         return task_state, metrics
     return (
@@ -210,19 +191,16 @@ def _resume_inputs(
     include_quarantined: bool = False,
     full_history: bool = False,
 ):
-    from allbrain.snapshot.adapters import SnapshotAdapter
-    from allbrain.snapshot.versions import is_compatible
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    from allbrain.snapshot.visibility import select_visible_snapshot_events
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 
     snapshots = SnapshotRepo(context.repository.engine)
     project = context.repository.get_project_by_path(context.project_path)
     snapshot = snapshots.get_latest(project.id) if use_snapshot else None
-    if (
-        not full_history
-        and context.repository.engine.dialect.name == "sqlite"
-        and snapshot is not None
-        and is_compatible(SnapshotAdapter().adapt(snapshot).metadata)
-    ):
+    stale_snapshot = snapshot is not None and snapshot_is_stale(snapshot, engine=context.repository.engine)
+    if stale_snapshot:
+        snapshot = None
+    if not full_history and context.repository.engine.dialect.name == "sqlite" and snapshot is not None:
         fast = _fast_sqlite_resume_inputs(context, project_id=project.id, snapshot=snapshot)
         if fast is not None:
             return fast
@@ -233,11 +211,15 @@ def _resume_inputs(
         return (
             raw,
             _ResumeEventReader(raw, raw),
-            _ResumeSnapshotStore(effective_snapshot, raw_events=raw, visible_events=raw),
+            _ResumeSnapshotStore(
+                effective_snapshot,
+                raw_events=raw,
+                snapshot_rebuild_required=stale_snapshot,
+            ),
         )
 
-    visible = _filter_visible_events(context, project_id=project.id, raw=raw)
-    snapshot_store = _ResumeSnapshotStore(snapshot, raw_events=raw, visible_events=visible)
+    visible = select_visible_snapshot_events(raw, valid_sessions=snapshots.session_ids(project.id))
+    snapshot_store = _ResumeSnapshotStore(snapshot, raw_events=raw, snapshot_rebuild_required=stale_snapshot)
     return visible, _ResumeEventReader(visible, raw), snapshot_store
 
 
@@ -266,21 +248,35 @@ def resume_project_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     from allbrain.domains.memory.resume.multi_agent import MultiAgentResumeEngine
 
     events, reader, snapshots = _resume_inputs(
-        context, limit=data.limit, use_snapshot=data.use_snapshot, include_quarantined=data.include_quarantined
+        context,
+        limit=data.limit,
+        use_snapshot=data.use_snapshot,
+        include_quarantined=data.include_quarantined,
+        full_history=data.detail == "full",
     )
 
     incremental = IncrementalResumeEngine(
         repository=reader,
         snapshot_repo=snapshots,
     )
+    surface_events = [event for event in events if event.type not in _AUDIT_EVENT_TYPES]
+    if data.detail == "slim":
+        surface_events = (
+            load_resume_conflict_window(context, project_id=project.id)
+            if reader.delta_only
+            else select_resume_conflict_window(surface_events)
+        )
     resume = MultiAgentResumeEngine(incremental).resume(
         project_path=context.project_path,
         project_id=project.id,
-        events=events,
+        events=surface_events,
         limit=data.limit,
         include_git=data.include_git,
-        use_snapshot=data.use_snapshot,
+        # The snapshot store only exposes a snapshot when the caller requested one.
+        use_snapshot=True,
     )
+    if snapshots.snapshot_rebuild_required:
+        resume["snapshot_rebuild_required"] = True
     task_view: dict[str, Any] | None = None
     metrics: dict[str, Any] = {}
     if data.use_snapshot and reader.delta_only:
@@ -324,12 +320,12 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raise UserInputError("project does not exist")
 
     from allbrain.snapshot import SnapshotBuilder, SnapshotEngine
-    from allbrain.snapshot.adapters import is_outdated
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 
     snapshot_repo = SnapshotRepo(context.repository.engine)
     latest = snapshot_repo.get_latest(project.id)
-    if latest is not None and not data.force and not is_outdated(latest):
+    stale = snapshot_is_stale(latest, engine=context.repository.engine)
+    if latest is not None and not data.force and not stale:
         delta_events = context.repository.list_events_after(
             project_path=context.project_path,
             event_cursor=latest.event_cursor,
@@ -351,10 +347,9 @@ def create_snapshot_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     raw_events = load_events_through_cursor(
         context.repository, project_path=context.project_path, batch_size=data.limit
     )
-    events = _filter_visible_events(context, project_id=project.id, raw=raw_events)
     snapshot = SnapshotEngine(SnapshotBuilder(include_derived=data.include_derived), snapshot_repo).build_snapshot(
         project_id=project.id,
-        events=events,
+        events=raw_events,
     )
     audit_tool_call(
         context,

@@ -454,7 +454,7 @@ def test_fast_snapshot_resume_works_with_closed_session_summary(
 
     monkeypatch.setattr(snapshots_module, "load_events_through_cursor", fail_full_scan)
 
-    resumed = resume_project_impl(context, include_git=False, use_snapshot=True, detail="full")
+    resumed = resume_project_impl(context, include_git=False, use_snapshot=True)
     assert resumed.ok, resumed.error
     assert resumed.data["snapshot_used"] is True
     assert resumed.data["goal"] == "Fast resume goal"

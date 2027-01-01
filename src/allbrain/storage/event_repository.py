@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from sqlalchemy import func, inspect, or_, true, update
+from sqlalchemy import and_, func, inspect, or_, true, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session as DbSession
@@ -16,7 +17,16 @@ from uuid6 import uuid7
 
 from allbrain.domains.memory.foundations.versioning import current_payload_version
 from allbrain.events import EventType
-from allbrain.events.integrity import attach_integrity_hash, extract_integrity_hash, verify_hash_chain
+from allbrain.events.integrity import (
+    GENESIS,
+    ROW_DIGEST_COLUMNS,
+    attach_integrity_hash,
+    attach_row_digest,
+    compute_integrity_hash,
+    compute_row_digest,
+    extract_integrity_hash,
+    extract_row_digest,
+)
 from allbrain.events.relations import KnowledgeRelation, KnowledgeRelationRetraction
 from allbrain.events.schemas import normalize_event_type_name
 from allbrain.models.entities import Event, Project, utc_now
@@ -275,7 +285,6 @@ class EventRepository:
                 impact_score=impact_score,
                 caused_by=caused_by,
                 branch=branch,
-                commit=False,
             )
         with open_write_session(self.engine) as db:
             return self._append_event_in_session(
@@ -292,7 +301,6 @@ class EventRepository:
                 impact_score=impact_score,
                 caused_by=caused_by,
                 branch=branch,
-                commit=True,
             )
 
     def _append_event_in_session(
@@ -311,7 +319,6 @@ class EventRepository:
         impact_score: float | None,
         caused_by: str | None,
         branch: str | None,
-        commit: bool,
     ) -> Event:
         event = self._append_event_core(
             db,
@@ -328,10 +335,7 @@ class EventRepository:
             caused_by=caused_by,
             branch=branch,
         )
-        if commit:
-            db.commit()
-        else:
-            db.flush()
+        db.flush()
         if _status_column_available(db):
             db.refresh(event)
         return event
@@ -415,14 +419,28 @@ class EventRepository:
         if not isinstance(payload, dict):
             payload = {"value": payload}
 
-        # Lightweight tamper-evidence: chain hash over previous event payload.
+        bound_agent_id = agent_id or session.agent_name
+        row_values = {
+            "id": str(uuid7()),
+            "type": type,
+            "source": source,
+            "agent_id": bound_agent_id,
+            "file_path": file_path,
+            "task_hint": task_hint,
+            "importance": importance,
+            "impact_score": impact_score,
+            "branch": branch or bound_agent_id,
+            "created_at": utc_now(),
+            "payload_version": current_payload_version(),
+        }
+        # The digest covers stable columns and is included in the unchanged 1.2.x chain input.
+        payload = attach_row_digest(payload, row_values)
         prev_hash = self._latest_integrity_hash(db, project_id=project.id or 0)
         payload = attach_integrity_hash(payload, prev_hash)
         integrity_hash = extract_integrity_hash(payload)
         meta = payload.get("_meta")
         meta_json = _dumps_json(meta) if isinstance(meta, dict) else None
 
-        bound_agent_id = agent_id or session.agent_name
         # Atomically claim the next stream position: a single UPDATE ... RETURNING
         # both advances the per-project counter and yields the value to assign, so
         # concurrent appends can never observe the same position.
@@ -437,21 +455,11 @@ class EventRepository:
         )
 
         event = Event(
-            id=str(uuid7()),
+            **row_values,
             project_id=project.id or 0,
             session_id=session.id or 0,
-            agent_id=bound_agent_id,
-            type=type,
-            source=source,
-            file_path=file_path,
             payload_json=_dumps_json(payload),
-            payload_version=current_payload_version(),
-            task_hint=task_hint,
-            importance=importance,
-            impact_score=impact_score,
             caused_by=caused_by,
-            branch=branch or bound_agent_id,
-            created_at=utc_now(),
             stream_position=next_position,
             integrity_hash=integrity_hash,
             meta_json=meta_json,
@@ -1068,29 +1076,67 @@ class EventRepository:
                         latest[session_id] = read
             return latest
 
-    def verify_integrity(self, project_path: str | Path | None) -> dict[str, Any]:
-        """Recompute the per-project payload hash chain and report mismatches.
+    def _integrity_rows(self, project_id: int | None, page_size: int = 500) -> Iterator[Mapping[str, Any]]:
+        """Yield what the integrity check needs of every event, oldest first, one page in memory at a time."""
+        columns = [getattr(Event, name) for name in (*ROW_DIGEST_COLUMNS, "payload_json", "stream_position")]
+        after: tuple[Any, Any] | None = None
+        with open_session(self.engine) as db:
+            while True:
+                statement = select(*columns).where(Event.project_id == project_id)
+                if after is not None:
+                    position, event_id = after
+                    statement = statement.where(
+                        or_(
+                            Event.stream_position > position,
+                            and_(Event.stream_position == position, Event.id > event_id),
+                        )
+                    )
+                page = db.exec(statement.order_by(col(Event.stream_position), col(Event.id)).limit(page_size)).all()
+                if not page:
+                    return
+                yield from (row._mapping for row in page)
+                after = (page[-1].stream_position or 0, page[-1].id)
 
-        Returns ``{"ok": bool, "total_events": int, "mismatches": list[int]}``
-        where ``mismatches`` holds the stream positions of events whose stored
-        integrity hash does not match the recomputed chain. Legacy events
-        without an integrity hash are tolerated.
-        """
+    def verify_integrity(self, project_path: str | Path | None) -> dict[str, Any]:
+        """Verify the hash chain and stable row digests in bounded pages."""
         project = self.projects.get_project_by_path(project_path)
         if project is None:
-            return {"ok": True, "total_events": 0, "mismatches": []}
-        with open_session(self.engine) as db:
-            events = db.exec(
-                select(Event).where(Event.project_id == project.id).order_by(col(Event.stream_position), col(Event.id))
-            ).all()
-        payloads: list[Any] = []
-        positions: list[int] = []
-        for event in events:
+            return {
+                "ok": True,
+                "total_events": 0,
+                "mismatches": [],
+                "row_mismatches": [],
+                "unhashed_events": 0,
+                "unsealed_events": 0,
+            }
+        total_events = unhashed_events = unsealed_events = 0
+        mismatches: list[int] = []
+        row_mismatches: list[int] = []
+        prev_hash = GENESIS
+        for row in self._integrity_rows(project.id):
+            position = int(row["stream_position"] or 0)
+            total_events += 1
             try:
-                payloads.append(_loads_json(event.payload_json))
+                payload = _loads_json(row["payload_json"])
             except Exception:
-                payloads.append(None)
-            positions.append(int(event.stream_position or 0))
-        bad_indices = verify_hash_chain(payloads)
-        mismatches = sorted({positions[i] for i in bad_indices})
-        return {"ok": not mismatches, "total_events": len(events), "mismatches": mismatches}
+                payload = None
+            stored = extract_integrity_hash(payload) if isinstance(payload, dict) else None
+            row_digest = extract_row_digest(payload)
+            unhashed_events += stored is None
+            unsealed_events += row_digest is None
+            if not isinstance(payload, dict) or (
+                stored is not None and stored != compute_integrity_hash(prev_hash, payload)
+            ):
+                mismatches.append(position)
+            if row_digest is not None and row_digest != compute_row_digest(row):
+                row_mismatches.append(position)
+            prev_hash = stored or GENESIS
+
+        return {
+            "ok": not mismatches and not row_mismatches,
+            "total_events": total_events,
+            "mismatches": mismatches,
+            "row_mismatches": row_mismatches,
+            "unhashed_events": unhashed_events,
+            "unsealed_events": unsealed_events,
+        }

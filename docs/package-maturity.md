@@ -1,6 +1,6 @@
 # Package Maturity Inventory
 
-`src/allbrain/` holds **85 top-level packages** (plus infrastructure modules).  
+`src/allbrain/` holds **75 top-level packages** (plus infrastructure modules).
 They map to the **11 bounded contexts** in [ARCHITECTURE.md](ARCHITECTURE.md).  
 This page answers: **what is production-ready vs opt-in vs experimental.**
 
@@ -24,7 +24,7 @@ These are required for the supported product loop: install → MCP tools → eve
 | `models` | Entities + Pydantic tool schemas |
 | `security` | Redaction, rate limit, path guards, prompt rules |
 | `config` | *(module, not package)* defaults / paths |
-| `core` | State machine / merge primitives used by resume |
+| `core` | State machine / ordering / merge primitives used by resume |
 | `foundations` | Ordering helpers |
 | `replay` | Deterministic replay utilities |
 | `resume` | Project resume engines (incl. multi-agent, slim path) |
@@ -34,7 +34,6 @@ These are required for the supported product loop: install → MCP tools → eve
 | `gitbrain` | Safe git context for tools |
 | `context` | Context builder helpers |
 | `workflow` | Workflow state machine helpers used by tools |
-| `reducers` | Domain reducers used in projections |
 | `objective_system` | Objective helpers used by pipeline entry |
 | `runtime_core` | Decision pipeline, event bus, execution glue |
 | `observability` | Metrics / agent comparison views |
@@ -48,7 +47,6 @@ These are required for the supported product loop: install → MCP tools → eve
 | `ui` | Local dashboard (optional process, supported) |
 | `telemetry` | Tooling telemetry hooks |
 | `profiling` | *(module)* stage timers |
-| `utils` | *(module)* cross-cutting datetime/formatting helpers |
 
 **Default storage:** SQLite. **CI-validated alternate:** PostgreSQL (`storage` + integration tests).
 

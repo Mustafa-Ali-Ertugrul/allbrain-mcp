@@ -17,7 +17,14 @@ from sqlmodel import col, select
 
 from allbrain.config import PathTraversalError
 from allbrain.events import EventType
-from allbrain.events.integrity import attach_integrity_hash, compute_integrity_hash, extract_integrity_hash
+from allbrain.events.integrity import (
+    attach_integrity_hash,
+    attach_row_digest,
+    compute_integrity_hash,
+    compute_row_digest,
+    extract_integrity_hash,
+    extract_row_digest,
+)
 from allbrain.models.entities import Event, MemoryRecord, Project, Session, utc_now
 from allbrain.models.schemas import UserInputError
 from allbrain.models.session_summary import build_session_summary
@@ -719,6 +726,8 @@ def _readable_events(rows: Iterable[sqlite3.Row]) -> Iterator[dict[str, Any]]:
 def _screen_event_row(row: dict[str, Any]) -> bool:
     """Give an event from a file the checks ``save_event`` applies; return True when it was quarantined here."""
     payload = json.loads(str(row.get("payload_json") or "{}"))
+    old_row_digest = extract_row_digest(payload)
+    row_digest_was_valid = old_row_digest is not None and old_row_digest == compute_row_digest(row)
     texts = {name: row.get(name) for name in ("agent_id", "source", "file_path", "task_hint", "branch")}
     meta = payload.pop("_meta", None)
     suspicious = bool(scan_prompt_injection([payload, meta, texts, row.get("type")]))
@@ -729,7 +738,11 @@ def _screen_event_row(row: dict[str, Any]) -> bool:
     suspicious = suspicious and not is_quarantined(clean)
     if suspicious:
         clean = mark_quarantined(clean)
-    if suspicious or clean != {**payload, **({} if meta is None else {"_meta": meta})}:
+    row_changed = any(row.get(name) != value for name, value in texts.items())
+    if row_digest_was_valid and row_changed:
+        clean = attach_row_digest(clean, row)
+    original = {**payload, **({} if meta is None else {"_meta": meta})}
+    if suspicious or row_digest_was_valid and row_changed or clean != original:
         row["payload_json"] = _dumps_json(clean)
         row["meta_json"] = _dumps_json(clean["_meta"]) if "_meta" in clean else None
     return suspicious

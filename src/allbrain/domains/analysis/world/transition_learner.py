@@ -9,7 +9,7 @@ from typing import Any
 from allbrain.domains.analysis.world.models import WorldState
 
 MIN_SAMPLES = 3
-SIMILARITY_THRESHOLD = 0.3
+SIMILARITY_THRESHOLD = 0.6
 
 
 def _state_signature(environment_state: dict[str, str]) -> str:

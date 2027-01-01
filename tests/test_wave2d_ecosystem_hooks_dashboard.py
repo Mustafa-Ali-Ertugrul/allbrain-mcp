@@ -155,14 +155,17 @@ def test_install_hooks_claude_backup_merge_and_idempotency(tmp_path: Path) -> No
 
     merged = json.loads(settings_path.read_text(encoding="utf-8"))
     assert merged["permissions"] == {"allow": ["Read"]}
-    assert set(merged["hooks"].keys()) >= {"SessionStart", "PreToolUse", "PostToolUse", "Stop"}
+    assert set(merged["hooks"].keys()) >= {"SessionStart", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"}
     # Existing user hook preserved alongside AllBrain hook
     assert len(merged["hooks"]["PreToolUse"]) == 2
     assert any("echo user-hook" in json.dumps(item) for item in merged["hooks"]["PreToolUse"])
-    assert any("allbrain hook pre-edit" in json.dumps(item) for item in merged["hooks"]["PreToolUse"])
-    assert any("allbrain hook session-start" in json.dumps(item) for item in merged["hooks"]["SessionStart"])
-    assert any("allbrain hook post-tool" in json.dumps(item) for item in merged["hooks"]["PostToolUse"])
-    assert any("allbrain hook stop" in json.dumps(item) for item in merged["hooks"]["Stop"])
+    assert any("allbrain hook pre-edit --claude" in json.dumps(item) for item in merged["hooks"]["PreToolUse"])
+    assert any("allbrain hook session-start --claude" in json.dumps(item) for item in merged["hooks"]["SessionStart"])
+    assert any("allbrain hook post-tool --claude" in json.dumps(item) for item in merged["hooks"]["PostToolUse"])
+    assert any("allbrain hook stop --claude" in json.dumps(item) for item in merged["hooks"]["Stop"])
+    assert any("allbrain hook session-end --claude" in json.dumps(item) for item in merged["hooks"]["SessionEnd"])
+    assert merged["hooks"]["PreToolUse"][-1]["matcher"] == "Edit|Write|MultiEdit|NotebookEdit"
+    assert merged["hooks"]["PostToolUse"][0]["matcher"] == "Edit|Write|MultiEdit|NotebookEdit"
 
     # Idempotent on second call: no duplicate AllBrain entries
     second = install_hooks("claude", project, force=True)
@@ -172,6 +175,7 @@ def test_install_hooks_claude_backup_merge_and_idempotency(tmp_path: Path) -> No
     assert len(merged_again["hooks"]["SessionStart"]) == 1
     assert len(merged_again["hooks"]["PostToolUse"]) == 1
     assert len(merged_again["hooks"]["Stop"]) == 1
+    assert len(merged_again["hooks"]["SessionEnd"]) == 1
 
 
 def test_install_hooks_cursor_and_codex_templates_do_not_clobber(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.belief.estimator import (
     _stable_analysis_id,
     checkpoint_tally,
@@ -10,7 +11,6 @@ from allbrain.domains.analysis.belief.estimator import (
 )
 from allbrain.domains.analysis.belief.models import BeliefState
 from allbrain.domains.analysis.belief.updater import update_state
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

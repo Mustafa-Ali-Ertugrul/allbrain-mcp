@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.collaboration.routing.model import RoutingState
 from allbrain.domains.collaboration.routing.scorer import _stable_routing_id
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

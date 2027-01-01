@@ -820,12 +820,23 @@ def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True
     repository = BrainRepository(engine, owns_engine=False)
     audit = repository.verify_integrity(project)
     if audit["ok"]:
-        console.print(f"PASS  Integrity: {audit['total_events']} events, hash chain verified")
+        console.print(
+            f"PASS  Integrity: {audit['total_events']} events, hash chain verified; "
+            f"row_mismatches=0, unhashed_events={audit['unhashed_events']}, "
+            f"unsealed_events={audit['unsealed_events']}"
+        )
     else:
         mismatches = ", ".join(str(pos) for pos in audit["mismatches"])
+        row_mismatches = ", ".join(str(pos) for pos in audit["row_mismatches"])
+        details = []
+        if mismatches:
+            details.append(f"hash mismatch(es) at stream position(s) {mismatches}")
+        if row_mismatches:
+            details.append(f"row mismatch(es) at stream position(s) {row_mismatches}")
         console.print(
-            f"[red]FAIL  Integrity: {len(audit['mismatches'])} mismatch(es) at stream "
-            f"position(s) {mismatches} (of {audit['total_events']} events)[/red]"
+            f"[red]FAIL  Integrity: {'; '.join(details)} (of {audit['total_events']} events); "
+            f"row_mismatches={len(audit['row_mismatches'])}, unhashed_events={audit['unhashed_events']}, "
+            f"unsealed_events={audit['unsealed_events']}[/red]"
         )
         ok = False
     return ok
@@ -928,9 +939,11 @@ def doctor(
             engine = _open_checked_engine(check, resolved_db, effective_url)
         try:
             db_file = None if effective_url else resolved_db
-            return _run_doctor_db_checks(
+            healthy = _run_doctor_db_checks(
                 engine, db_file=db_file, project=project, verify_integrity=verify_integrity, console=out
             )
+            diagnostics.print_foreign_key_warnings(engine, out)
+            return healthy
         finally:
             engine.dispose()
 

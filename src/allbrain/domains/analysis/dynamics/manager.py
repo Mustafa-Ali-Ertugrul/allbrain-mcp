@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.dynamics.drift import detect_drift
 from allbrain.domains.analysis.dynamics.forecast import predict
 from allbrain.domains.analysis.dynamics.trend import classify_trend
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

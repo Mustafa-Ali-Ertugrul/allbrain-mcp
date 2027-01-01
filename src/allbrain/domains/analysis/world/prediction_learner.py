@@ -9,7 +9,7 @@ from allbrain.domains.analysis.world.models import Prediction, WorldState
 from allbrain.domains.analysis.world.prediction import PredictionBridge
 from allbrain.events.numbers import finite_number
 
-SIMILARITY_THRESHOLD = 0.3
+SIMILARITY_THRESHOLD = 0.6
 _CONFIDENCE_K: float = 10.0
 
 

@@ -6,10 +6,17 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import or_
+from sqlmodel import col, select
+
+from allbrain.domains.collaboration.conflict.detector import DETECTOR_EVENT_TYPES
 from allbrain.events import EventType
+from allbrain.models.entities import Event
 from allbrain.models.schemas import UserInputError
 from allbrain.security.quarantine import filter_quarantined
 from allbrain.server.context import BrainContext
+from allbrain.storage.database import open_session
+from allbrain.storage.event_read import event_to_read
 
 
 def iter_events_through_cursor(repository, *, project_path: str | Path, batch_size: int) -> Iterator:
@@ -57,6 +64,36 @@ def visible_session_events(context: BrainContext, session_id: int) -> list:
 def load_events_through_cursor(repository, *, project_path: str | Path, batch_size: int) -> list:
     """Load complete project history through a stable high-water event cursor."""
     return list(iter_events_through_cursor(repository, project_path=project_path, batch_size=batch_size))
+
+
+def select_resume_conflict_window(events: list, *, limit: int = 1_000) -> list:
+    """Keep the newest detector inputs while excluding observer and internal events."""
+    if limit < 1:
+        return []
+    candidates = [
+        event
+        for event in events
+        if event.type in DETECTOR_EVENT_TYPES and event.source != "git_observer" and event.agent_id != "allbrain"
+    ]
+    return candidates[-limit:]
+
+
+def load_resume_conflict_window(context: BrainContext, *, project_id: int, limit: int = 1_000) -> list:
+    """Read the newest detector inputs without letting observer noise consume the window."""
+    with open_session(context.repository.engine) as db:
+        rows = db.exec(
+            select(Event)
+            .where(
+                Event.project_id == project_id,
+                Event.status == "active",
+                col(Event.type).in_(DETECTOR_EVENT_TYPES),
+                Event.source != "git_observer",
+                or_(Event.agent_id.is_(None), Event.agent_id != "allbrain"),
+            )
+            .order_by(col(Event.stream_position).desc(), col(Event.id).desc())
+            .limit(limit)
+        ).all()
+    return [event_to_read(row) for row in reversed(rows)]
 
 
 def iter_event_pages_through_cursor(
@@ -108,24 +145,17 @@ def load_task_projection(
     from allbrain.orchestrator import TaskStateReducer
     from allbrain.orchestrator.metrics import AgentPerformanceReducer
     from allbrain.security.quarantine import filter_quarantined
-    from allbrain.snapshot.adapters import SnapshotAdapter
-    from allbrain.snapshot.versions import is_compatible
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 
     task_state: dict[str, Any] = {}
     metrics: dict[str, Any] = {}
     cursor: str | None = None
     snapshot = SnapshotRepo(context.repository.engine).get_latest(project_id) if use_snapshot else None
-    if snapshot is not None:
-        snapshot = SnapshotAdapter().adapt(snapshot)
-    if snapshot is not None and is_compatible(snapshot.metadata) and not include_quarantined:
-        # A promotion after the snapshot releases an event from before it: replay everything then.
-        later = context.repository.event_type_counts_after(project_id=project_id, event_cursor=snapshot.event_cursor)
-        if EventType.QUARANTINE_LIFTED.value in later:
-            snapshot = None
-    elif include_quarantined:
+    if snapshot is not None and snapshot_is_stale(snapshot, engine=context.repository.engine):
+        snapshot = None
+    if include_quarantined:
         snapshot = None  # Snapshots never hold quarantined events.
-    if snapshot is not None and is_compatible(snapshot.metadata):
+    if snapshot is not None:
         task_state = dict(snapshot.state.get("task_view", {}))
         metrics = dict(snapshot.state.get("agent_metrics", {}))
         cursor = snapshot.event_cursor
