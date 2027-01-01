@@ -20,17 +20,19 @@ if TYPE_CHECKING:
 class GitState:
     """Git bookkeeping of one active session, replaced as a whole when the session changes."""
 
-    __slots__ = ("session_id", "baseline", "recorded")
+    __slots__ = ("session_id", "baseline", "recorded", "started")
 
     def __init__(
         self,
         session_id: int | None = None,
         baseline: dict[str, Any] | None = None,
         recorded: set[tuple[str | None, str | None, str | None]] | None = None,
+        started: bool = False,
     ) -> None:
         self.session_id = session_id
         self.baseline = baseline
         self.recorded = recorded
+        self.started = started
 
 
 class BrainContext:
@@ -66,6 +68,8 @@ class BrainContext:
         self.__dict__["_session_create_lock"] = threading.Lock()
         self.__dict__["_session_init_lock"] = threading.Lock()
         self.__dict__["_git_record_lock"] = threading.RLock()
+        self.__dict__["_touch_lock"] = threading.Lock()
+        self.__dict__["_last_touch_at"]: dict[int, float] = {}
 
         # ── backing fields for property-backed attributes ──
         self.__dict__["_repository"] = repository

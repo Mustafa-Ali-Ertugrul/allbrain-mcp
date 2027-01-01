@@ -43,6 +43,8 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
+- Reading tools keep working during many parallel calls while another process holds the database lock.
+- After a session was closed as stale, the next call starts a new session instead of writing into the closed one.
 - When one step of a task failed, a new claim or assignment reopens only the failed step; completed steps stay completed and deleted queue rows are never brought back.
 - **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
 - **Suspicious text in handoffs and updates:** `handoff_task` and `update_task` now quarantine text that looks like a prompt injection, as `save_event` does. The task is still handed over; only the note is hidden. A later handoff no longer shows the note of an earlier one.

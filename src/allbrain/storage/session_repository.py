@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,25 @@ from allbrain.models.schemas import EventRead, UserInputError
 from allbrain.storage.database import open_light_write_session, open_session, open_write_session
 from allbrain.storage.event_read import event_to_read
 from allbrain.storage.project_repository import ProjectRepository
+
+logger = logging.getLogger(__name__)
+
+
+def _with_active_events(db: DbSession, statement: Any) -> Any:
+    from allbrain.storage.event_repository import _status_column_available
+
+    return statement.where(Event.status == "active") if _status_column_available(db) else statement
+
+
+def _has_active_events(db: DbSession, session_id: int) -> bool:
+    statement = _with_active_events(db, select(Event.id).where(Event.session_id == session_id))
+    return db.exec(statement.limit(1)).first() is not None
+
+
+def _active_session_events(db: DbSession, session_id: int) -> list[EventRead]:
+    statement = _with_active_events(db, select(Event).where(Event.session_id == session_id))
+    statement = statement.order_by(col(Event.stream_position), col(Event.id))
+    return [event_to_read(event) for event in db.exec(statement).all()]
 
 
 def _session_expired(
@@ -153,6 +173,63 @@ class SessionRepository:
             db.refresh(session)
             return session
 
+    def _reconcile_status_and_summary(
+        self,
+        db: DbSession,
+        session: Session,
+        *,
+        status: str,
+        session_id: int,
+        reason: str | None,
+        ended_at: datetime | None,
+        summary: dict[str, Any] | None,
+        project_path: str | Path | None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if status not in {"stale", "empty"}:
+            return status, summary
+        if not _has_active_events(db, session_id):
+            return "empty", None
+        if summary is None:
+            summary = self._build_reconcile_summary(
+                db,
+                session,
+                session_id=session_id,
+                reason=reason or "heartbeat_expired",
+                ended_at=ended_at,
+                project_path=project_path,
+            )
+        return "stale", summary
+
+    def _build_reconcile_summary(
+        self,
+        db: DbSession,
+        session: Session,
+        *,
+        session_id: int,
+        reason: str,
+        ended_at: datetime | None,
+        project_path: str | Path | None,
+    ) -> dict[str, Any] | None:
+        from allbrain.models.session_summary import build_session_summary
+        from allbrain.storage.event_repository import EventRepository
+
+        try:
+            events = _active_session_events(db, session_id)
+            event_repository = EventRepository(self.engine, owns_engine=False, projects=self.projects, sessions=self)
+            promoted_ids = event_repository.get_promoted_event_ids(project_path=project_path, _session=db)
+            return build_session_summary(
+                session,
+                events,
+                status="stale",
+                reason=reason,
+                git={},
+                ended_at=ended_at,
+                promoted_ids=promoted_ids,
+            )
+        except Exception:
+            logger.exception("Session summary could not be built for session %s", session_id)
+            return None
+
     def close_session_with_summary(
         self,
         session_id: int,
@@ -190,6 +267,16 @@ class SessionRepository:
                 hook_stale_before=hook_stale_before,
             ):
                 return session, False, False
+            status, summary = self._reconcile_status_and_summary(
+                db,
+                session,
+                status=status,
+                session_id=session_id,
+                reason=reason,
+                ended_at=ended_at,
+                summary=summary,
+                project_path=summary_project_path,
+            )
             summary_created = False
             if summary is not None:
                 from allbrain.storage.event_repository import EventRepository, _status_column_available

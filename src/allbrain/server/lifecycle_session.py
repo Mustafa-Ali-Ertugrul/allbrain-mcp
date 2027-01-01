@@ -9,53 +9,74 @@ from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.models.session_summary import build_session_summary
 from allbrain.server.constants import CLAUDE_HOOK_STALE_AFTER_SECONDS, STALE_AFTER_SECONDS
-from allbrain.server.context import BrainContext
+from allbrain.server.context import BrainContext, GitState
 
 logger = logging.getLogger(__name__)
 
+_SESSION_START_ATTEMPTS = 5
+
+
+def _active_git_state(context: BrainContext) -> tuple[Session | None, Any, bool]:
+    with context._session_lock:
+        session = context._active_session
+        if session is None or session.status != "active" or session.id is None:
+            return None, None, False
+        state = context._git_state
+        if state.session_id != session.id:
+            state = GitState(session.id)
+            context._git_state = state
+        return session, state, state.started
+
+
+def _write_session_started(context: BrainContext, session: Session, state: Any) -> bool:
+    git_baseline = GitBrain(context.project_path).build_fingerprint()
+    real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
+    effective_branch = str(real_branch) if real_branch else None
+    with context._session_lock:
+        if context._git_state is not state or context._active_session is not session:
+            return False
+    context.repository.append_event(
+        project_path=context.project_path,
+        session_id=session.id or 0,
+        type=EventType.SESSION_STARTED.value,
+        source="allbrain",
+        payload={
+            "session_id": session.id,
+            "agent": context.agent_name,
+            "client_name": context.client_name,
+            "client_version": context.client_version,
+            "server_instance_id": context.server_instance_id,
+            "git": git_baseline,
+        },
+        agent_id=context.agent_name,
+        branch=effective_branch,
+    )
+    with context._session_lock:
+        if context._git_state is not state or context._active_session is not session:
+            return False
+        state.baseline = git_baseline
+        state.started = True
+        return True
+
 
 def ensure_session_started(context: BrainContext) -> Session:
-    while True:
-        session = context.ensure_active_session()
-        with context._session_lock:
-            state = context._git_state
-            if state.baseline is not None:
-                return session
+    for _ in range(_SESSION_START_ATTEMPTS):
+        context.ensure_active_session()
+        session, state, started = _active_git_state(context)
+        if session is None:
+            continue
+        if started:
+            return session
         with context._session_init_lock:
-            session = context.ensure_active_session()
-            with context._session_lock:
-                state = context._git_state
-                if state.baseline is not None:
-                    return session
-                if context._active_session is None or context._active_session.id != state.session_id:
-                    continue
-            git_baseline = GitBrain(context.project_path).build_fingerprint()
-            real_branch = git_baseline.get("branch") if isinstance(git_baseline, dict) else None
-            effective_branch = str(real_branch) if real_branch else None
-            with context._session_lock:
-                if context._git_state is not state:
-                    continue
-            context.repository.append_event(
-                project_path=context.project_path,
-                session_id=session.id or 0,
-                type=EventType.SESSION_STARTED.value,
-                source="allbrain",
-                payload={
-                    "session_id": session.id,
-                    "agent": context.agent_name,
-                    "client_name": context.client_name,
-                    "client_version": context.client_version,
-                    "server_instance_id": context.server_instance_id,
-                    "git": git_baseline,
-                },
-                agent_id=context.agent_name,
-                branch=effective_branch,
-            )
-            with context._session_lock:
-                if context._git_state is not state:
-                    continue
-                state.baseline = git_baseline
+            context.ensure_active_session()
+            session, state, started = _active_git_state(context)
+            if session is None:
+                continue
+            if started:
                 return session
+            if _write_session_started(context, session, state):
+                return session
+    raise RuntimeError("Active session kept changing while starting")
 
 
 def _build_summary(
@@ -236,14 +257,12 @@ def reconcile_stale_sessions(
                     ended_at=ended_at,
                     project_path=project_path,
                 )
-            status = "stale"
         else:
             ended_at = session.started_at if events is not None else utc_now()
             summary = None
-            status = "empty" if events is not None else "stale"
         closed, _summary_created, changed = context.repository.sessions.close_session_with_summary(
             session.id,
-            status=status,
+            status="stale",
             reason="heartbeat_expired",
             ended_at=ended_at,
             summary=summary,
@@ -256,7 +275,15 @@ def reconcile_stale_sessions(
         )
         if changed and closed is not None:
             reconciled.append(closed)
+            _detach_if_active(context, closed.id)
     return reconciled
+
+
+def _detach_if_active(context: BrainContext, session_id: int | None) -> None:
+    with context._session_lock:
+        active = context._active_session
+        if active is not None and active.id == session_id:
+            context.active_session = None
 
 
 def _load_git_state(context: BrainContext, session_id: int) -> tuple[Any, dict[str, Any] | None, Any] | None:

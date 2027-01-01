@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 
 import anyio
@@ -462,6 +462,31 @@ def _record_trace_outcome(
     )
 
 
+POST_CALL_TOUCH_MIN_INTERVAL_SECONDS = 5.0
+
+
+def _touch_after_call(brain: BrainContext, session_id: int) -> None:
+    if not brain._touch_lock.acquire(blocking=False):
+        return
+    try:
+        now = monotonic()
+        with brain._session_lock:
+            last = brain._last_touch_at.get(session_id)
+            if last is not None and now - last < POST_CALL_TOUCH_MIN_INTERVAL_SECONDS:
+                return
+        try:
+            brain.repository.touch_session(session_id)
+        except Exception:
+            count, should_log = brain.note_failure("touch_session")
+            if should_log:
+                logger.warning("audit write failed (touch_session), failures=%d", count, exc_info=True)
+            return
+        with brain._session_lock:
+            brain._last_touch_at[session_id] = monotonic()
+    finally:
+        brain._touch_lock.release()
+
+
 def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str) -> None:
     if tool_name not in _READ_ONLY_TOOLS:
         try:
@@ -470,12 +495,7 @@ def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str)
             count, should_log = brain.note_failure("record_git_changes")
             if should_log:
                 logger.warning("audit write failed (record_git_changes), failures=%d", count, exc_info=True)
-    try:
-        brain.repository.touch_session(session.id or 0)
-    except Exception:
-        count, should_log = brain.note_failure("touch_session")
-        if should_log:
-            logger.warning("audit write failed (touch_session), failures=%d", count, exc_info=True)
+    _touch_after_call(brain, session.id or 0)
 
 
 def _record_outcome(
