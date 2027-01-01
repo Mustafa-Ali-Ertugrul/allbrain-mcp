@@ -138,7 +138,8 @@ def _reset_sqlite_connection(dbapi_conn, _connection_record, _reset_state) -> No
 def create_engine_for_url(database_url: str) -> Engine:
     """Create a pooled engine, applying SQLite-only connection policy locally."""
     url = make_url(database_url)
-    kwargs: dict[str, object] = {"poolclass": QueuePool, "pool_pre_ping": True}
+    # Errors are logged with their traceback; without hide_parameters that would print the stored text.
+    kwargs: dict[str, object] = {"poolclass": QueuePool, "pool_pre_ping": True, "hide_parameters": True}
     if url.get_backend_name() == "sqlite":
         # SQLite serializes writers via BEGIN IMMEDIATE, but a slightly larger
         # pool (with overflow) lets concurrent readers (list_events, resume,

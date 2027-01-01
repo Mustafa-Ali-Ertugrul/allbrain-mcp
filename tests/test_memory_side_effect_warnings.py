@@ -5,7 +5,12 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+
 from allbrain.server.tools.memory import _auto_assert_memory_relations, _emit_memory_side_effects
+from allbrain.storage.database import create_engine_for_path
 from tests._helpers import make_context
 
 
@@ -33,3 +38,14 @@ def test_failed_memory_side_effects_log_warnings(tmp_path: Path, monkeypatch, ca
     messages = [record.message for record in caplog.records if record.levelno == logging.WARNING]
     assert "Lightweight memory event write failed" in messages
     assert "Best-effort KG relation assertion for memory failed" in messages
+
+
+def test_database_errors_do_not_show_the_stored_text(tmp_path: Path) -> None:
+    engine = create_engine_for_path(tmp_path / "allbrain.db")
+    try:
+        with engine.connect() as db, pytest.raises(OperationalError) as caught:
+            db.execute(text("INSERT INTO missing_table VALUES (:note)"), {"note": "private note text"})
+    finally:
+        engine.dispose()
+    assert "missing_table" in str(caught.value)
+    assert "private note text" not in str(caught.value)
