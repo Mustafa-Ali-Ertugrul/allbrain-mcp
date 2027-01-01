@@ -52,9 +52,24 @@ def _session_id_for_write(
 
 def _find_existing_queue_item(db, key: str, project_id: int) -> QueueItemRecord | None:
     existing = db.exec(select(QueueItemRecord).where(QueueItemRecord.idempotency_key == key)).first()
-    if existing is not None and existing.project_id == project_id:
+    if existing is not None and existing.project_id == project_id and existing.state != "deleted":
         return existing
     return None
+
+
+def _free_deleted_idempotency_key(db, key: str, project_id: int) -> None:
+    """Move a deleted row off *key* so a recreated task can be enqueued under the same key."""
+    deleted = db.exec(
+        select(QueueItemRecord).where(
+            QueueItemRecord.idempotency_key == key,
+            QueueItemRecord.project_id == project_id,
+            QueueItemRecord.state == "deleted",
+        )
+    ).first()
+    if deleted is not None:
+        deleted.idempotency_key = f"{key}:deleted:{deleted.id}"
+        db.add(deleted)
+        db.flush()
 
 
 class QueueManager:
@@ -143,6 +158,7 @@ class QueueManager:
                 existing = _find_existing_queue_item(db, key, project_id)
                 if existing is not None:
                     return _record_data(existing)
+                _free_deleted_idempotency_key(db, key, project_id)
                 record = QueueItemRecord(
                     id=str(uuid7()),
                     project_id=project_id,
@@ -209,11 +225,12 @@ class QueueManager:
 
         While another row is still open the task never ended, so its finished steps stay finished.
         """
-        if self._task_rows(db, task_id, _OPEN_ROW_STATES):
+        records = self._task_rows(db, task_id, (*_OPEN_ROW_STATES, "completed", "failed"))
+        if any(record.state in _OPEN_ROW_STATES for record in records):
             return []
         return [
             record
-            for record in self._task_rows(db, task_id, ("completed", "failed"))
+            for record in _reopenable_rows(records)
             if self.reopen_completed_row(db, record, owner_agent=owner_agent, session_id=session_id, now=now)
         ]
 
@@ -351,11 +368,11 @@ class QueueManager:
                         .order_by(col(QueueItemRecord.created_at), col(QueueItemRecord.id))
                     ).all()
                 )
-                if records:
-                    for record in records:
+                live = [record for record in records if record.state != "deleted"]
+                if live:
+                    for record in live:
                         _release_active_leases(db, record.id, now)
-                    unfinished = [record for record in records if record.state not in {"completed", "deleted"}]
-                    targets = unfinished or [records[-1]]
+                    targets = _reassign_targets(live)
                     for record in targets:
                         old_lease = record.lease_id if record.state == "leased" else None
                         _apply_reassignment(record, to_agent, now, goal, metadata_update)
@@ -726,20 +743,25 @@ class QueueProcessor:
         """
         if project_id is None:
             return None, _missing_row_reason(None)
-        records = list(
-            db.exec(
+        records = [
+            record
+            for record in db.exec(
                 select(QueueItemRecord).where(
                     QueueItemRecord.task_id == task_id,
                     QueueItemRecord.project_id == project_id,
                 )
             ).all()
-        )
+            if record.state != "deleted"
+        ]
+        if not records:
+            return None, _missing_row_reason(task_projection.get(task_id))
         leased = {(record.task_id, record.node_id): record for record in records if record.state == "leased"}
         has_open_row = any(record.state in _OPEN_ROW_STATES for record in records)
+        reopenable = set() if has_open_row else {record.id for record in _reopenable_rows(records)}
         reasons: list[dict[str, Any]] = []
         for record in sorted(records, key=_claim_sort_key):
             # While another row is open the task never ended, so a finished step is not done again.
-            candidate = (None if has_open_row else _reopen_candidate(record, task_projection)) or record
+            candidate = (_reopen_candidate(record, task_projection) if record.id in reopenable else None) or record
             reason = self._unclaimable_reason(
                 candidate,
                 agent_id,
@@ -1390,6 +1412,24 @@ def _release_row_leases(
 
 _OPEN_ROW_STATES = ("queued", "leased")
 _OPEN_TASK_STATUSES = frozenset({"created", "assigned", "started", "in_progress"})
+
+
+def _reopenable_rows(records: list[QueueItemRecord]) -> list[QueueItemRecord]:
+    """Finished rows a caller may reopen: only failed rows when any failed exists, never deleted."""
+    failed = [record for record in records if record.state == "failed"]
+    if failed:
+        return failed
+    return [record for record in records if record.state == "completed"]
+
+
+def _reassign_targets(records: list[QueueItemRecord]) -> list[QueueItemRecord]:
+    """Rows a reassignment takes over, in their existing order; deleted rows never take part."""
+    reopenable = _reopenable_rows(records)
+    failed = {record.id for record in reopenable if record.state == "failed"}
+    targets = [record for record in records if record.state in _OPEN_ROW_STATES or record.id in failed]
+    if targets:
+        return targets
+    return reopenable[-1:] or records[-1:]
 
 
 def _task_for_record(record: QueueItemRecord, task_projection: dict[str, Any]) -> dict[str, Any] | None:

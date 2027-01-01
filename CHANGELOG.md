@@ -43,6 +43,7 @@ No database migration. The next automatic snapshot (at the latest after about te
 - **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
 
 ### Fixed
+- When one step of a task failed, a new claim or assignment reopens only the failed step; completed steps stay completed and deleted queue rows are never brought back.
 - **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
 - **Suspicious text in handoffs and updates:** `handoff_task` and `update_task` now quarantine text that looks like a prompt injection, as `save_event` does. The task is still handed over; only the note is hidden. A later handoff no longer shows the note of an earlier one.
 - **Suspicious text in labels:** `remember` and `supersede_memory` also check tags, files and `task_id`, and `handoff_task` refuses agent names that look like an instruction.
