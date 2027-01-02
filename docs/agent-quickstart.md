@@ -43,6 +43,7 @@ get_context_pack(window_hours=168)
 
 The pack combines:
 
+- `resume_point`: where to continue (see below)
 - slim project resume: goal, open/blocked/completed tasks, `next_step`,
   working files, git branch/head
 - pinned durable memories and memory hits for the query
@@ -54,6 +55,54 @@ The pack combines:
 
 Use it to continue from where the last agent stopped instead of repeating
 discovery work.
+
+`resume_point` describes one task: the one the project's `next_step`
+recommends, the task that was blocked last when there are blockers, or the
+task given as `task_id`. `resume_project` returns it too. It is `null` when
+there is nothing to continue. Empty fields are left out:
+
+| field | meaning |
+|---|---|
+| `task_id`, `goal`, `status`, `owner` | the task |
+| `next_step` | what to do next |
+| `progress`, `progress_by`, `progress_at` | the last `done` note, who wrote it and when |
+| `blocked_reason` | why the task is blocked |
+| `handoff` | the last handoff: `from_agent`, `to_agent`, `reason`, `at`, and the `commit_sha` and lists given to `handoff_task` |
+
+Record your own progress the same way. The goal does not have to be repeated:
+
+```text
+save_event(
+    type="task_updated",
+    payload={
+        "task_id": "task_csv",
+        "done": "found the cause: cp1254 bytes in the header",
+        "next_step": "add the fallback in csv.py and a test",
+    },
+)
+```
+
+`update_task(task_id=..., next_step=...)` changes only the step; an empty
+string removes it. The older form, a goal ending in `| next: <step>`, still
+works. Agents that share a database should run the same AllBrain version:
+1.2 ignores `next_step`.
+
+Three more helpers for work that spans sessions:
+
+- `project.stale_open_tasks` names open tasks without activity for 7 days or
+  more. Ask the user before closing any of them.
+- `remember(..., task_id="task_csv")` ties a note to a task. The pack shows it
+  first when that task is continued.
+- After `claim_task`, `complete_task(task_id="task_csv", output="...")` is
+  enough; the queue item and lease ids are only needed when the session holds
+  several leases for the task.
+- After `fail_task(requeue=true)` the task waits for its owner. Other agents can
+  take a task with `rescue_expired=true` only when its lease ran out.
+- A finished task that gets new work can be claimed again with
+  `claim_task(task_id="task_csv")` after `update_task`; the attempts start at 0.
+
+Answers repeat long texts only in part (`payload_shortened: true`);
+`get_event(event_id)` and `list_events` return stored events as a whole.
 
 ## Flow 2: Human-selected handoff
 
@@ -117,7 +166,7 @@ verification evidence instead of guessing.
 ## File history and path locks
 
 - `file_history` — up to 8 files, most recently touched first, each with up
-  to 5 latest events (`id`, `type`, `source`, `created_at`, `task_hint`) and
+  to 3 latest events (`id`, `type`, `source`, `created_at`, `task_hint`) and
   `latest_event_id`. Derived from visible events only; ids are real and no
   raw payload content is exposed.
 - `active_locks` — path locks claimed with `claim_paths` (`path_pattern`,
@@ -141,11 +190,19 @@ byte-identical. Trimming never removes `next_step_provenance` or
 `verification`; recent-event previews are dropped before per-file history is
 capped. Long texts are shortened before entries are dropped. Events, file history
 and search results go first; pinned memories, open tasks and, last of all, path
-locks go only when nothing else is left. About 800 tokens of the pack are fixed,
-so a smaller `max_tokens` is always reported as exceeded.
+locks go only when nothing else is left. `resume_point` is shortened but never
+removed. About 1,100 to 1,300 tokens of the pack are fixed, so a smaller `max_tokens` may
+be reported as exceeded.
 
 ## Status notes
 
+- **Global memories:** one database has one owner, so every project attached
+  to that database can read and manage `scope=global` notes.
+- **Approvals are advisory:** any agent other than the requester can resolve
+  an approval, AllBrain does not enforce the decision, and approval answers
+  carry `enforced: false` with a short note. Suspicious text in messages and
+  approvals is replaced with `[REDACTED]` and marked `flagged: true`; the rest
+  of the text is still delivered.
 - **Sandbox:** `allbrain start --sandbox` uses a fresh temporary SQLite
   database with synthetic examples and cleans it up on exit. It is database
   isolation, not an operating-system sandbox.

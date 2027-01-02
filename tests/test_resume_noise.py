@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from allbrain.cli.main import _claude_session_start, _open_task_lines
+from allbrain.cli._hooks import _claude_session_start, _open_task_lines
 from allbrain.server.tools.context_pack import _shrink_project_lists
 from allbrain.server.tools.events import save_event_impl
 from allbrain.server.tools.orchestrator import orchestrate_project_impl
@@ -77,6 +77,7 @@ def test_slim_states_each_task_once(context) -> None:
     _seed(context)
     slim = resume_project_impl(context, detail="slim", include_git=False).data
 
+    assert slim.pop("resume_point")["next_step"] == "finish it"
     assert str(slim).count("finish it") == 1
     assert "stale step" not in str(slim)
 

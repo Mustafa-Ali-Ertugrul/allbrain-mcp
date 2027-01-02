@@ -144,7 +144,7 @@ def test_conflict_tools_return_detected_and_resolved_conflicts(tmp_path: Path) -
     assert resolved.data["count"] == 1
 
 
-def test_v3_snapshot_adapter_maps_legacy_state(tmp_path: Path) -> None:
+def test_v3_snapshot_is_replayed_instead_of_used(tmp_path: Path) -> None:
     repo, project_root = make_repo(tmp_path)
     context = make_context_from_repo(repo, project_root, "codex")
     save_event_impl(context, type="task_started", payload={"task": "JWT"})
@@ -172,8 +172,8 @@ def test_v3_snapshot_adapter_maps_legacy_state(tmp_path: Path) -> None:
     result = resume_project_impl(context, detail="full", include_git=False, use_snapshot=True)
 
     assert result.ok
-    assert result.data["snapshot_used"] is True
-    assert "global_view" in result.data
+    assert result.data["snapshot_used"] is False
+    assert result.data["open_tasks"] == ["JWT"]
 
 
 def test_resolver_does_not_pretend_to_resolve_low_margin_conflict(tmp_path: Path) -> None:

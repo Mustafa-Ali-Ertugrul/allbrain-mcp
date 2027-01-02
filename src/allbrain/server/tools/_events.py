@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy import bindparam, or_, text
+from sqlmodel import col, select
+
+from allbrain.domains.collaboration.conflict.detector import DETECTOR_EVENT_TYPES, SESSION_END_EVENT_TYPES
 from allbrain.events import EventType
+from allbrain.models.entities import Event
 from allbrain.models.schemas import UserInputError
 from allbrain.security.quarantine import filter_quarantined
 from allbrain.server.context import BrainContext
+from allbrain.storage.database import open_session
+from allbrain.storage.event_read import event_to_read
 
 
 def iter_events_through_cursor(repository, *, project_path: str | Path, batch_size: int) -> Iterator:
@@ -59,6 +68,75 @@ def load_events_through_cursor(repository, *, project_path: str | Path, batch_si
     return list(iter_events_through_cursor(repository, project_path=project_path, batch_size=batch_size))
 
 
+def select_resume_conflict_window(events: list, *, limit: int = 1_000) -> list:
+    """Keep the newest detector inputs while excluding observer and internal events."""
+    if limit < 1:
+        return []
+    candidates = [
+        event
+        for event in events
+        if event.type in DETECTOR_EVENT_TYPES
+        and event.source != "git_observer"
+        and (event.agent_id != "allbrain" or event.type in SESSION_END_EVENT_TYPES)
+    ]
+    return candidates[-limit:]
+
+
+def load_resume_conflict_window(context: BrainContext, *, project_id: int, limit: int = 1_000) -> list:
+    """Read the newest detector inputs without letting observer noise consume the window."""
+    with open_session(context.repository.engine) as db:
+        rows = db.exec(
+            select(Event)
+            .where(
+                Event.project_id == project_id,
+                Event.status == "active",
+                col(Event.type).in_(_stored_types(DETECTOR_EVENT_TYPES)),
+                Event.source != "git_observer",
+                or_(
+                    Event.agent_id.is_(None),
+                    Event.agent_id != "allbrain",
+                    col(Event.type).in_(_stored_types(SESSION_END_EVENT_TYPES)),
+                ),
+            )
+            .order_by(col(Event.stream_position).desc(), col(Event.id).desc())
+            .limit(limit)
+        ).all()
+    return [event_to_read(row) for row in reversed(rows)]
+
+
+def _stored_types(event_types: set[str]) -> set[str]:
+    """Old rows may hold a type in capitals; reading an event changes it to lower case."""
+    return event_types | {event_type.upper() for event_type in event_types}
+
+
+def newest_activity_at(context: BrainContext, *, project_id: int, excluded_types: set[str]) -> datetime | None:
+    """Return the time of the newest active event that is not one of the excluded types."""
+    excluded = sorted(_stored_types(excluded_types))
+    if context.repository.engine.dialect.name == "sqlite":
+        sql = (
+            # The unary + keeps SQLite on the created_at order; without that index it sorts instead of failing.
+            "SELECT created_at FROM event "
+            "WHERE +project_id = :project_id AND +status = 'active' "
+            "AND type NOT IN :excluded_types ORDER BY created_at DESC LIMIT 1"
+        )
+        statement = text(sql).bindparams(bindparam("excluded_types", expanding=True)).columns(Event.created_at)
+        with open_session(context.repository.engine) as db:
+            row = db.exec(statement, params={"project_id": project_id, "excluded_types": excluded}).first()
+        return None if row is None else row[0]
+    statement = (
+        select(Event.created_at)
+        .where(
+            Event.project_id == project_id,
+            Event.status == "active",
+            col(Event.type).not_in(excluded),
+        )
+        .order_by(col(Event.created_at).desc())
+        .limit(1)
+    )
+    with open_session(context.repository.engine) as db:
+        return db.exec(statement).first()
+
+
 def iter_event_pages_through_cursor(
     repository,
     *,
@@ -92,6 +170,129 @@ def iter_event_pages_through_cursor(
 _MIN_PROJECTION_PAGE = 5000
 
 
+def _load_task_events(
+    context: BrainContext,
+    db: Any,
+    *,
+    project_id: int,
+    include_quarantined: bool,
+    since_position: int | None = None,
+) -> list[Any]:
+    """Read only task-event columns from the caller's transaction and apply the visible-event rule."""
+    from allbrain.orchestrator.task_state import TASK_EVENT_TYPES
+    from allbrain.storage.event_read import event_to_read
+    from allbrain.storage.event_repository import _active_clause
+
+    statement = select(
+        Event.id,
+        Event.type,
+        Event.payload_json,
+        Event.payload_version,
+        Event.agent_id,
+        Event.session_id,
+        Event.created_at,
+        Event.stream_position,
+    ).where(
+        Event.project_id == project_id,
+        _active_clause(db),
+        col(Event.type).in_(sorted(_stored_types(set(TASK_EVENT_TYPES)))),
+    )
+    if since_position is not None:
+        statement = statement.where(col(Event.stream_position) > since_position)
+    rows = db.execute(statement.order_by(col(Event.stream_position), col(Event.id))).all()
+    promoted_ids = (
+        set()
+        if include_quarantined
+        else context.repository.get_promoted_event_ids(project_path=context.project_path, _session=db)
+    )
+    events: list[Any] = []
+    for row in rows:
+        read = event_to_read(
+            SimpleNamespace(
+                id=row.id,
+                project_id=project_id,
+                session_id=row.session_id,
+                agent_id=row.agent_id,
+                type=row.type,
+                source="",
+                file_path=None,
+                payload_json=row.payload_json,
+                payload_version=row.payload_version,
+                task_hint=None,
+                importance=None,
+                impact_score=None,
+                caused_by=None,
+                branch=None,
+                created_at=row.created_at,
+                stream_position=row.stream_position,
+            )
+        )
+        if include_quarantined or not read.quarantined or read.id in promoted_ids:
+            events.append(read)
+    return events
+
+
+def _snapshot_tail_start(db: Any, snapshot: Any, project_id: int) -> tuple[bool, int | None]:
+    if snapshot.event_cursor is None:
+        return True, None
+    position = db.exec(
+        select(Event.stream_position).where(
+            Event.id == snapshot.event_cursor,
+            Event.project_id == project_id,
+            Event.status == "active",
+        )
+    ).first()
+    return position is not None, position
+
+
+def load_task_state(
+    context: BrainContext,
+    *,
+    project_id: int,
+    include_quarantined: bool = False,
+    use_snapshot: bool = True,
+    _session: Any | None = None,
+) -> dict[str, Any]:
+    """Build task state from a valid snapshot and its visible task-event tail."""
+    from allbrain.orchestrator import TaskStateReducer
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
+
+    if _session is None:
+        with open_session(context.repository.engine) as db:
+            return load_task_state(
+                context,
+                project_id=project_id,
+                include_quarantined=include_quarantined,
+                use_snapshot=use_snapshot,
+                _session=db,
+            )
+
+    reducer = TaskStateReducer()
+    if use_snapshot and not include_quarantined:
+        snapshot = SnapshotRepo(context.repository.engine).get_latest(project_id, _session=_session)
+        if snapshot is not None and snapshot_is_stale(snapshot, _session=_session):
+            snapshot = None
+        if snapshot is not None:
+            valid_cursor, cursor_position = _snapshot_tail_start(_session, snapshot, project_id)
+            task_state = snapshot.state.get("task_view")
+            if valid_cursor and isinstance(task_state, dict):
+                tail = _load_task_events(
+                    context,
+                    _session,
+                    project_id=project_id,
+                    include_quarantined=False,
+                    since_position=cursor_position,
+                )
+                return reducer.apply_events(task_state, tail)
+    events = _load_task_events(
+        context,
+        _session,
+        project_id=project_id,
+        include_quarantined=include_quarantined,
+    )
+    return reducer.build(events)
+
+
 def load_task_projection(
     context: BrainContext,
     *,
@@ -108,24 +309,17 @@ def load_task_projection(
     from allbrain.orchestrator import TaskStateReducer
     from allbrain.orchestrator.metrics import AgentPerformanceReducer
     from allbrain.security.quarantine import filter_quarantined
-    from allbrain.snapshot.adapters import SnapshotAdapter
-    from allbrain.snapshot.versions import is_compatible
-    from allbrain.storage.snapshot_repo import SnapshotRepo
+    from allbrain.storage.snapshot_repo import SnapshotRepo, snapshot_is_stale
 
     task_state: dict[str, Any] = {}
     metrics: dict[str, Any] = {}
     cursor: str | None = None
     snapshot = SnapshotRepo(context.repository.engine).get_latest(project_id) if use_snapshot else None
-    if snapshot is not None:
-        snapshot = SnapshotAdapter().adapt(snapshot)
-    if snapshot is not None and is_compatible(snapshot.metadata) and not include_quarantined:
-        # A promotion after the snapshot releases an event from before it: replay everything then.
-        later = context.repository.event_type_counts_after(project_id=project_id, event_cursor=snapshot.event_cursor)
-        if EventType.QUARANTINE_LIFTED.value in later:
-            snapshot = None
-    elif include_quarantined:
+    if snapshot is not None and snapshot_is_stale(snapshot, engine=context.repository.engine):
+        snapshot = None
+    if include_quarantined:
         snapshot = None  # Snapshots never hold quarantined events.
-    if snapshot is not None and is_compatible(snapshot.metadata):
+    if snapshot is not None:
         task_state = dict(snapshot.state.get("task_view", {}))
         metrics = dict(snapshot.state.get("agent_metrics", {}))
         cursor = snapshot.event_cursor

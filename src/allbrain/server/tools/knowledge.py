@@ -297,6 +297,7 @@ def estimate_information_gain_impl(context: BrainContext, **kwargs: Any) -> Tool
             "voi": max(0.0, base["gain"] - base["cost"]),
             "rationale": rationale,
             "template_version": INFORMATION_SEEKING_TEMPLATE_VERSION,
+            "basis": "default_formula",
         },
     )
 
@@ -347,7 +348,6 @@ def estimate_information_gain_v2_impl(context: BrainContext, **kwargs: Any) -> T
         events = []
     manager = BeliefManager(prior_alpha=data.prior_alpha, prior_beta=data.prior_beta)
     belief = manager.query(events, context_key=data.context_key)
-    ACTION_VOI_TABLE.get(action_enum.value, {"gain": 0.0, "cost": 0.0})
     evaluator = InformationSeekingEvaluator()
     gain, cost, voi = evaluator.evaluate(action_enum, [], belief=belief)
     rationale = (
@@ -477,7 +477,8 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Models the expected information gain from performing the specified action,
         based on the Value of Information (VOI) table. Returns gain, cost, and net
-        value of information.
+        value of information. The table is fixed, so the answer reports
+        ``basis: "default_formula"``.
 
         Use this to prioritize actions by their learning value. Supported actions are
         'request_feedback', 'collect_history', 'run_simulation', 'gather_samples',
@@ -488,7 +489,7 @@ def register_tools(mcp, context: BrainContext) -> None:
         Args:
             action: One of 'request_feedback', 'collect_history', 'run_simulation',
                    'gather_samples', or 'observe_environment'.
-            limit: Max events to consider (default 5000).
+            limit: Accepted for compatibility; has no effect (default 5000).
 
         Returns:
             Information gain estimate with expected gain, cost, net VOI,

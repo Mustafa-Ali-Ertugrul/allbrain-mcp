@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.fusion.analyzer import (
     _shared_event_lineage,
     compute_overlap_matrix,
@@ -10,7 +11,6 @@ from allbrain.domains.analysis.fusion.analyzer import (
 from allbrain.domains.analysis.fusion.calibration import normalize_signal
 from allbrain.domains.analysis.fusion.fusion import build_signal_vector, unified_decision_score
 from allbrain.domains.analysis.fusion.weights import calibrate_weights
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

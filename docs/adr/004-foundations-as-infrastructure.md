@@ -19,7 +19,7 @@ It has 37 importers across the codebase — more than most domain modules.
 
 `foundations/` is classified as infrastructure, not a domain module.
 It sits alongside `core/`, `events/`, `models/`, `storage/`, `security/`,
-`server/`, `snapshot/`, `orchestrator/`, `reducers/`, `config.py`, `cli/`,
+`server/`, `snapshot/`, `orchestrator/`, `config.py`, `cli/`,
 `install/`, `ops/`.
 
 ## Consequences

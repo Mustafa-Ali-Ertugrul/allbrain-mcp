@@ -5,9 +5,11 @@ import os
 import re
 from collections.abc import Mapping
 from contextvars import ContextVar
-from time import perf_counter
+from dataclasses import dataclass
+from time import monotonic, perf_counter
 from typing import Any
 
+import anyio
 from fastmcp.server.context import Context as FastMCPContext
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult as FastMCPToolResult
@@ -30,24 +32,6 @@ logger = logging.getLogger(__name__)
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 _ORIG_CHECK_TOOL_RATE = check_tool_rate
-_SELF_RATE_LIMITED_TOOLS = frozenset(
-    {
-        "save_event",
-        "save_events",
-        "list_events",
-        "get_event",
-        "review_quarantined",
-        "promote_event",
-        "create_task",
-        "assign_task",
-        "update_task",
-        "delete_task",
-        "claim_task",
-        "renew_task_lease",
-        "complete_task",
-        "fail_task",
-    }
-)
 
 _READ_ONLY_TOOLS = frozenset(
     {
@@ -180,18 +164,21 @@ def _unusable_argument(value: Any) -> str | None:
 _MAX_ARGUMENT_CHARS = 5_000_000
 
 
-def _refuse_unusable_arguments(context: MiddlewareContext[Any], tool_args: dict[str, Any]) -> Any | None:
+def _unusable_arguments_error(tool_args: dict[str, Any]) -> str | None:
     for name, value in tool_args.items():
         why = _unusable_argument(value)
         if why is not None:
             field = name if name.isidentifier() and name.isascii() else "argument"
-            return _error_response(context, f"{field}: {why}", "user_input_error")
+            return f"{field}: {why}"
     return None
 
 
+def _refuse_unusable_arguments(context: MiddlewareContext[Any], tool_args: dict[str, Any]) -> Any | None:
+    message = _unusable_arguments_error(tool_args)
+    return None if message is None else _error_response(context, message, "user_input_error")
+
+
 def _enforce_rate_limit(context: MiddlewareContext[Any], tool_name: str) -> Any | None:
-    if tool_name in _SELF_RATE_LIMITED_TOOLS:
-        return None
     check_fn = check_tool_rate if check_tool_rate is not _ORIG_CHECK_TOOL_RATE else _rate_limit.check_tool_rate
     try:
         check_fn(tool_name)
@@ -230,6 +217,72 @@ def _build_tool_call_audit_payload(
     return payload
 
 
+@dataclass(frozen=True)
+class _PreCall:
+    session: Any = None
+    started: float = 0.0
+    audited_start: bool = False
+    error: str | None = None
+    error_code: str | None = None
+
+
+def _pre_call(brain: BrainContext, tool_name: str, tool_args: dict[str, Any], call_id: str) -> _PreCall:
+    unusable = _unusable_arguments_error(tool_args)
+    if unusable is not None:
+        return _PreCall(error=unusable, error_code="user_input_error")
+    session = ensure_session_started(brain)
+    started = perf_counter()
+    audited_start = _should_audit_start(tool_name, tool_args)
+    if tool_name in _READ_ONLY_TOOLS and audited_start:
+        # Read-only tools still write their forensic started row when the
+        # arguments trigger prompt-injection detection; write tools never
+        # write a started row (the single combined outcome row suffices).
+        audited_start = _maybe_record_start(
+            brain,
+            session,
+            call_id=call_id,
+            tool_name=tool_name,
+            tool_args=tool_args,
+        )
+    return _PreCall(session=session, started=started, audited_start=audited_start)
+
+
+def _post_call(
+    brain: BrainContext,
+    session: Any,
+    call_id: str,
+    tool_name: str,
+    audited_start: bool,
+    ok: bool,
+    duration_ms: int,
+    error_type: str | None,
+    error: str | None,
+    trace_labels: dict[str, str] | None,
+    tool_args: dict[str, Any] | None,
+    run_maintenance: bool,
+) -> None:
+    _maybe_record_outcome(
+        brain,
+        session,
+        call_id=call_id,
+        tool_name=tool_name,
+        audited_start=audited_start,
+        ok=ok,
+        duration_ms=duration_ms,
+        error_type=error_type,
+        error=error,
+        trace_labels=trace_labels,
+        tool_args=tool_args,
+    )
+    if run_maintenance:
+        _post_call_maintenance(brain, session, tool_name=tool_name)
+
+
+async def _post_call_off_loop(*args: Any) -> None:
+    with anyio.CancelScope(shield=True):
+        await anyio.to_thread.run_sync(_post_call, *args)
+
+
 class AllBrainMiddleware(Middleware):
     """Create useful sessions lazily and audit every actual MCP tool call."""
 
@@ -246,74 +299,70 @@ class AllBrainMiddleware(Middleware):
         limited = _enforce_rate_limit(context, tool_name)
         if limited is not None:
             return limited
-        refused = _refuse_unusable_arguments(context, tool_args)
-        if refused is not None:
-            return refused
-        session = ensure_session_started(self.brain)
-        call_id = str(uuid7())
-        started = perf_counter()
-        trace_labels = _extract_trace_labels(_call_request_meta(context))
-        label_token = _trace_labels.set(trace_labels) if trace_labels else None
-        audited_start = _should_audit_start(tool_name, tool_args)
-        if tool_name in _READ_ONLY_TOOLS and audited_start:
-            # Read-only tools still write their forensic started row when the
-            # arguments trigger prompt-injection detection; write tools never
-            # write a started row (the single combined outcome row suffices).
-            audited_start = _maybe_record_start(
-                self.brain,
-                session,
-                call_id=call_id,
-                tool_name=tool_name,
-                tool_args=tool_args,
-            )
-        call_token = tool_call_id.set(call_id)
+        counted_token = _rate_limit._counted_tool.set(tool_name)
+        label_token = None
         try:
-            result = await call_next(context)
-        except BaseException as exc:
-            _maybe_record_outcome(
+            call_id = str(uuid7())
+            trace_labels = _extract_trace_labels(_call_request_meta(context))
+            label_token = _trace_labels.set(trace_labels) if trace_labels else None
+            pre = await anyio.to_thread.run_sync(_pre_call, self.brain, tool_name, tool_args, call_id)
+            if pre.error is not None:
+                return _error_response(context, pre.error, pre.error_code or "error")
+            session = pre.session
+            started = pre.started
+            audited_start = pre.audited_start
+            call_token = tool_call_id.set(call_id)
+            try:
+                try:
+                    result = await call_next(context)
+                finally:
+                    tool_call_id.reset(call_token)
+            except BaseException as exc:
+                await _post_call_off_loop(
+                    self.brain,
+                    session,
+                    call_id,
+                    tool_name,
+                    audited_start,
+                    False,
+                    int((perf_counter() - started) * 1000),
+                    type(exc).__name__,
+                    None if tool_name == "save_events" else str(exc),
+                    trace_labels,
+                    tool_args,
+                    False,
+                )
+                if _is_rate_limit_error(exc):
+                    return _rate_limit_response(context, exc)
+                raise
+            ok, error = _result_outcome(result)
+            if not ok and _error_code(result) in {"database_busy", "rate_limited"}:
+                # The audit rows need the same lock; each would block the caller for another timeout.
+                _flag_mcp_error(result)
+                return result
+            await _post_call_off_loop(
                 self.brain,
                 session,
-                call_id=call_id,
-                tool_name=tool_name,
-                audited_start=audited_start,
-                ok=False,
-                duration_ms=int((perf_counter() - started) * 1000),
-                error_type=type(exc).__name__,
-                error=None if tool_name == "save_events" else str(exc),
-                trace_labels=trace_labels,
-                tool_args=tool_args,
+                call_id,
+                tool_name,
+                audited_start,
+                ok,
+                int((perf_counter() - started) * 1000),
+                None if ok else "tool_error",
+                None if tool_name == "save_events" else error,
+                trace_labels,
+                tool_args,
+                True,
             )
-            if _is_rate_limit_error(exc):
-                return _rate_limit_response(context, exc)
-            raise
+            if not ok:
+                _flag_mcp_error(result)
+            # Auto-snapshot is owned by write-tool paths (maybe_auto_snapshot after
+            # append_event), not middleware — avoids double checks on every call.
+            return result
         finally:
-            tool_call_id.reset(call_token)
+            _rate_limit._counted_tool.reset(counted_token)
             if label_token is not None:
                 _trace_labels.reset(label_token)
-        ok, error = _result_outcome(result)
-        if not ok and _error_code(result) == "database_busy":
-            # The audit rows need the same lock; each would block the caller for another timeout.
-            _flag_mcp_error(result)
-            return result
-        _maybe_record_outcome(
-            self.brain,
-            session,
-            call_id=call_id,
-            tool_name=tool_name,
-            audited_start=audited_start,
-            ok=ok,
-            duration_ms=int((perf_counter() - started) * 1000),
-            error_type=None if ok else "tool_error",
-            error=None if tool_name == "save_events" else error,
-            trace_labels=trace_labels,
-            tool_args=tool_args,
-        )
-        _post_call_maintenance(self.brain, session, tool_name=tool_name)
-        if not ok:
-            _flag_mcp_error(result)
-        # Auto-snapshot is owned by write-tool paths (maybe_auto_snapshot after
-        # append_event), not middleware — avoids double checks on every call.
-        return result
 
 
 def _maybe_record_start(
@@ -341,7 +390,9 @@ def _maybe_record_start(
         )
         return True
     except Exception:
-        logger.debug("audit write failed (tool_call_started)", exc_info=True)
+        count, should_log = brain.note_failure("tool_call_started")
+        if should_log:
+            logger.error("audit write failed (tool_call_started), failures=%d", count, exc_info=True)
         return False
 
 
@@ -380,7 +431,9 @@ def _maybe_record_outcome(
             tool_args=tool_args if (audited_start and tool_name not in _READ_ONLY_TOOLS) else None,
         )
     except Exception:
-        logger.debug("audit write failed (tool_call_outcome)", exc_info=True)
+        count, should_log = brain.note_failure("tool_call_outcome")
+        if should_log:
+            logger.error("audit write failed (tool_call_outcome), failures=%d", count, exc_info=True)
 
 
 def _record_trace_outcome(
@@ -409,16 +462,40 @@ def _record_trace_outcome(
     )
 
 
+POST_CALL_TOUCH_MIN_INTERVAL_SECONDS = 5.0
+
+
+def _touch_after_call(brain: BrainContext, session_id: int) -> None:
+    if not brain._touch_lock.acquire(blocking=False):
+        return
+    try:
+        now = monotonic()
+        with brain._session_lock:
+            last = brain._last_touch_at.get(session_id)
+            if last is not None and now - last < POST_CALL_TOUCH_MIN_INTERVAL_SECONDS:
+                return
+        try:
+            brain.repository.touch_session(session_id)
+        except Exception:
+            count, should_log = brain.note_failure("touch_session")
+            if should_log:
+                logger.warning("audit write failed (touch_session), failures=%d", count, exc_info=True)
+            return
+        with brain._session_lock:
+            brain._last_touch_at[session_id] = monotonic()
+    finally:
+        brain._touch_lock.release()
+
+
 def _post_call_maintenance(brain: BrainContext, session: Any, *, tool_name: str) -> None:
     if tool_name not in _READ_ONLY_TOOLS:
         try:
             record_git_changes(brain, session, confidence="medium")
         except Exception:
-            logger.debug("audit write failed (record_git_changes)", exc_info=True)
-    try:
-        brain.repository.touch_session(session.id or 0)
-    except Exception:
-        logger.debug("audit write failed (touch_session)", exc_info=True)
+            count, should_log = brain.note_failure("record_git_changes")
+            if should_log:
+                logger.warning("audit write failed (record_git_changes), failures=%d", count, exc_info=True)
+    _touch_after_call(brain, session.id or 0)
 
 
 def _record_outcome(

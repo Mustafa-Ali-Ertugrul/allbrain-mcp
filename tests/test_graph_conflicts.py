@@ -560,6 +560,7 @@ def test_conflict_truncation_metadata_reaches_tools(tmp_path: Path, monkeypatch)
         for index in range(50)
     ]
     monkeypatch.setattr(context.repository, "list_visible_events", lambda **kwargs: events)
+    monkeypatch.setattr(context.repository.events, "list_graph_events", lambda **kwargs: (events, len(events)))
     detected = detect_conflicts_impl(context)
     assert detected.ok
     assert detected.data["conflicts_truncated"] is True

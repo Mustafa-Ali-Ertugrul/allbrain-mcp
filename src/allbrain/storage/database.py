@@ -5,7 +5,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import quote
@@ -39,8 +39,57 @@ _POSTGRES_WRITE_LOCK = threading.RLock()
 _POSTGRES_WRITE_LOCK_KEY = int.from_bytes(b"allbrain", "big")
 
 
+def _lock_with_deadline(attempt: Callable[[], None], deadline: float) -> None:
+    while True:
+        try:
+            attempt()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _acquire_init_lock(fd: int, wait_seconds: float | None) -> Callable[[], None]:
+    deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
+    if os.name == "nt":
+        import msvcrt
+
+        if deadline is None:
+            # LK_LOCK retries for ~10 s per call; keep its 60 s fallback when no deadline was given.
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    if deadline is None:
+                        deadline = time.monotonic() + 60
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+        else:
+            _lock_with_deadline(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1), deadline)
+
+        def _unlock() -> None:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+        return _unlock
+
+    import fcntl
+
+    if deadline is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        _lock_with_deadline(lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB), deadline)
+
+    def _unlock() -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    return _unlock
+
+
 @contextmanager
-def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
+def _serialize_db_init(db_path: str | Path | None = None, *, wait_seconds: float | None = None) -> Iterator[None]:
     """Cross-process file lock serializing schema init on fresh SQLite DBs.
 
     Multiple MCP servers started at once against a brand-new SQLite database all
@@ -67,35 +116,11 @@ def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            deadline = None
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    if deadline is None:
-                        deadline = time.monotonic() + 60
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-
-            def _unlock() -> None:
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-
-            def _unlock() -> None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-
+        unlock = _acquire_init_lock(fd, wait_seconds)
         try:
             yield
         finally:
-            _unlock()
+            unlock()
     finally:
         with suppress(OSError):
             os.close(fd)
@@ -104,18 +129,56 @@ def _serialize_db_init(db_path: str | Path | None = None) -> Iterator[None]:
         # older process still believes it holds the init lock (POSIX inode race).
 
 
-def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
+def _apply_sqlite_pragmas(dbapi_conn, busy_timeout_ms: int) -> None:
     cursor = dbapi_conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA synchronous=NORMAL")
-    cursor.execute("PRAGMA busy_timeout=30000")
-    cursor.execute("PRAGMA wal_autocheckpoint=1000")
-    # App baseline: foreign-key enforcement is OFF (the SQLite default this
-    # codebase has always run with). Pin it explicitly so a connection that
-    # previously ran a table-rebuild migration can never leak FK=ON (or any
-    # other pragma drift) into unrelated later work on the pooled connection.
-    cursor.execute("PRAGMA foreign_keys=OFF")
-    cursor.close()
+    try:
+        cursor.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA wal_autocheckpoint=1000")
+        # App baseline: foreign-key enforcement is OFF (the SQLite default this
+        # codebase has always run with). Pin it explicitly so a connection that
+        # previously ran a table-rebuild migration can never leak FK=ON (or any
+        # other pragma drift) into unrelated later work on the pooled connection.
+        cursor.execute("PRAGMA foreign_keys=OFF")
+    finally:
+        cursor.close()
+
+
+def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
+    _apply_sqlite_pragmas(dbapi_conn, 30000)
+
+
+def _wait_deadline(engine: Engine) -> float | None:
+    return getattr(engine, "_allbrain_wait_deadline", None)
+
+
+def _remaining_wait(engine: Engine) -> float | None:
+    deadline = _wait_deadline(engine)
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _remaining_timeout_ms(engine: Engine) -> int:
+    remaining = _remaining_wait(engine)
+    return 30000 if remaining is None else int(remaining * 1000)
+
+
+def _listen_sqlite_wait(engine: Engine) -> None:
+    """Bound every wait of this engine by its shared deadline, not per statement."""
+
+    def on_connect(dbapi_connection, _connection_record) -> None:
+        _apply_sqlite_pragmas(dbapi_connection, _remaining_timeout_ms(engine))
+
+    def before_execute(connection, _cursor, _statement, _parameters, _context, _executemany) -> None:
+        raw = connection.connection.driver_connection
+        cursor = raw.cursor()
+        try:
+            cursor.execute(f"PRAGMA busy_timeout={_remaining_timeout_ms(engine)}")
+        finally:
+            cursor.close()
+
+    event.listen(engine, "connect", on_connect)
+    event.listen(engine, "before_cursor_execute", before_execute)
 
 
 def _reset_sqlite_connection(dbapi_conn, _connection_record, _reset_state) -> None:
@@ -135,20 +198,22 @@ def _reset_sqlite_connection(dbapi_conn, _connection_record, _reset_state) -> No
             cursor.close()
 
 
-def create_engine_for_url(database_url: str) -> Engine:
+def create_engine_for_url(database_url: str, *, wait_seconds: float | None = None) -> Engine:
     """Create a pooled engine, applying SQLite-only connection policy locally."""
     url = make_url(database_url)
-    kwargs: dict[str, object] = {"poolclass": QueuePool, "pool_pre_ping": True}
+    # Errors are logged with their traceback; without hide_parameters that would print the stored text.
+    kwargs: dict[str, object] = {"poolclass": QueuePool, "pool_pre_ping": True, "hide_parameters": True}
     if url.get_backend_name() == "sqlite":
         # SQLite serializes writers via BEGIN IMMEDIATE, but a slightly larger
         # pool (with overflow) lets concurrent readers (list_events, resume,
         # resource handlers) avoid contending for the two hard-coded
         # connections the old config allowed. busy_timeout still bounds waits.
+        timeout = 30 if wait_seconds is None else max(0.0, wait_seconds)
         kwargs.update(
             {
                 "pool_size": 5,
                 "max_overflow": 3,
-                "connect_args": {"check_same_thread": False, "timeout": 30},
+                "connect_args": {"check_same_thread": False, "timeout": timeout},
             }
         )
     else:
@@ -167,13 +232,18 @@ def create_engine_for_url(database_url: str) -> Engine:
             options = [pgoptions] if pgoptions else []
         kwargs["connect_args"] = {"options": " ".join([*options, "-c timezone=UTC"])}
     engine = create_engine(database_url, **kwargs)
+    if wait_seconds is not None:
+        engine._allbrain_wait_deadline = time.monotonic() + max(0.0, wait_seconds)
     if url.get_backend_name() == "sqlite":
-        event.listen(engine, "connect", _set_sqlite_pragmas)
+        if wait_seconds is None:
+            event.listen(engine, "connect", _set_sqlite_pragmas)
+        else:
+            _listen_sqlite_wait(engine)
         event.listen(engine, "reset", _reset_sqlite_connection)
     return engine
 
 
-def create_engine_for_path(db_path: str | Path) -> Engine:
+def create_engine_for_path(db_path: str | Path, *, wait_seconds: float | None = None) -> Engine:
     """Backward-compatible SQLite engine factory.
 
     Security: creates the parent directory with mode 0o700 and the DB file
@@ -203,7 +273,10 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
     # Set restrictive umask for engine creation so WAL/SHM files inherit 0o600
     prev_umask = os.umask(0o077)
     try:
-        engine = create_engine_for_url(f"sqlite:///{path}")
+        if wait_seconds is None:
+            engine = create_engine_for_url(f"sqlite:///{path}")
+        else:
+            engine = create_engine_for_url(f"sqlite:///{path}", wait_seconds=wait_seconds)
     finally:
         os.umask(prev_umask)
 
@@ -218,12 +291,18 @@ def create_engine_for_path(db_path: str | Path) -> Engine:
 def resolve_engine(
     db_path: str | Path | None = None,
     database_url: str | None = None,
+    *,
+    wait_seconds: float | None = None,
 ) -> Engine:
     """Resolve an engine from an explicit URL, ``ALLBRAIN_DATABASE_URL``, or a SQLite path."""
     url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
     if url:
-        return create_engine_for_url(url)
-    return create_engine_for_path(db_path or default_db_path())
+        if wait_seconds is None:
+            return create_engine_for_url(url)
+        return create_engine_for_url(url, wait_seconds=wait_seconds)
+    if wait_seconds is None:
+        return create_engine_for_path(db_path or default_db_path())
+    return create_engine_for_path(db_path or default_db_path(), wait_seconds=wait_seconds)
 
 
 def _alembic_config(engine: Engine) -> Config:
@@ -263,9 +342,6 @@ def _revision_known_to_script_directory(script_dir: ScriptDirectory, revision_id
 
 LIVE_MIGRATION_ENV_VAR = "ALLBRAIN_ALLOW_LIVE_MIGRATION"
 """Opt-in override that permits ``init_db`` to migrate a protected database."""
-
-_KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
-"""Absolute paths of real runtime databases that must never migrate implicitly."""
 
 
 _PRE_0013_KEY_REVISIONS = frozenset(
@@ -439,7 +515,6 @@ def _find_repo_root() -> Path | None:
 
 _REPO_ROOT = _find_repo_root()
 _REPO_ROOT_NORMALIZED = _normalize_db_path(_REPO_ROOT) if _REPO_ROOT is not None else None
-_KNOWN_LIVE_NORMALIZED = frozenset(_normalize_db_path(p) for p in _KNOWN_LIVE_DB_PATHS)
 
 
 def _protected_db_reason(db_path: str | Path | None) -> str | None:
@@ -453,8 +528,6 @@ def _protected_db_reason(db_path: str | Path | None) -> str | None:
         target = _normalize_db_path(db_str)
     except (OSError, ValueError):
         return None
-    if target in _KNOWN_LIVE_NORMALIZED:
-        return f"the live runtime database at {db_str}"
     if (
         _REPO_ROOT_NORMALIZED is not None
         and Path(db_str).suffix.lower() == ".db"
@@ -531,16 +604,15 @@ def init_db(engine: Engine) -> None:
     find a fully initialized DB. ``scalar_one_or_none`` tolerates an empty
     ``alembic_version`` table (row not yet inserted by a concurrent process).
 
-    Guard: refuses to migrate a known live runtime database (e.g.
-    ``C:\\ABMCP\\.allbrain.db``) or a ``*.db`` file inside the repository
-    working tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an
-    accidental test/migration run can never implicitly migrate a real database.
+    Guard: refuses to migrate a ``*.db`` file inside the repository working
+    tree unless ``ALLBRAIN_ALLOW_LIVE_MIGRATION`` is set, so an accidental
+    test/migration run can never implicitly migrate a repository database.
     """
     _refuse_protected_db(engine)
     config = _alembic_config(engine)
     is_sqlite = engine.dialect.name == "sqlite"
     db_path = engine.url.database if is_sqlite else None
-    with _serialize_db_init(db_path=db_path):
+    with _serialize_db_init(db_path=db_path, wait_seconds=_remaining_wait(engine)):
         tables = set(inspect(engine).get_table_names())
         if tables and "alembic_version" not in tables:
             if not is_sqlite:
@@ -676,6 +748,15 @@ def read_session(engine: Engine, session: Session | None = None) -> Iterator[Ses
         yield db
 
 
+def _set_postgres_wait_timeout(db: Session, engine: Engine) -> None:
+    remaining = _remaining_wait(engine)
+    if remaining is None:
+        return
+    ms = max(1, int(remaining * 1000))
+    db.connection().exec_driver_sql(f"SET LOCAL lock_timeout = '{ms}ms'")
+    db.connection().exec_driver_sql(f"SET LOCAL statement_timeout = '{ms}ms'")
+
+
 @contextmanager
 def open_light_write_session(engine: Engine) -> Iterator[Session]:
     """Open a write-capable session that does NOT pre-acquire the writer lock.
@@ -695,6 +776,8 @@ def open_light_write_session(engine: Engine) -> Iterator[Session]:
     try:
         if engine.dialect.name == "sqlite":
             db.connection().exec_driver_sql("BEGIN DEFERRED")
+        elif engine.dialect.name == "postgresql":
+            _set_postgres_wait_timeout(db, engine)
         yield db
         db.commit()
     except Exception:
@@ -736,7 +819,10 @@ def open_write_session(engine: Engine) -> Iterator[Session]:
             if is_sqlite:
                 db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             elif is_postgres:
-                db.connection().exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+                if _remaining_wait(engine) is None:
+                    db.connection().exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+                else:
+                    _set_postgres_wait_timeout(db, engine)
                 db.connection().exec_driver_sql(f"SELECT pg_advisory_xact_lock({_POSTGRES_WRITE_LOCK_KEY})")
             yield db
             db.commit()

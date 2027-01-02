@@ -77,6 +77,7 @@ class DecisionPreparationStep:
             engine_id=getattr(services.economics, "engine_id", type(services.economics).__name__),
             timeout_ms=services.bridge_timeout_ms,
         )
+        state.economic["basis"] = "default_formula"
         state.publish(EventType.ECONOMIC_EVALUATION_COMPLETED.value, state.economic, caused_by=state.last_event_id)
         economic = EconomicEvaluation.model_validate(state.economic)
         state.strategic_plan = execute_bridge(

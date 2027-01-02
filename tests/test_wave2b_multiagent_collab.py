@@ -342,7 +342,7 @@ def test_state_machine_tracks_task_created_and_clears_completed_task_failures(tm
 
     resumed_failed = _data(resume_project_impl(context, detail="full", include_git=False, use_snapshot=False))
     assert resumed_failed["failures"]
-    assert resumed_failed["next_step"] == "Investigate the latest failure"
+    assert resumed_failed["next_step"] == "continue task t-retry"
 
     reclaimed = _data(claim_task_impl(context))
     assert complete_task_impl(

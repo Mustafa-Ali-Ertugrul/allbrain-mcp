@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from allbrain.models.entities import Session
-from allbrain.server.context import BrainContext
+from allbrain.server.context import BrainContext, GitState
 from allbrain.server.lifecycle_session import (
     build_session_summary,
     ensure_session_started,
@@ -15,13 +15,15 @@ from allbrain.server.lifecycle_session import (
 
 
 def test_ensure_session_started_existing():
-    """Branch where session already exists (created=False)."""
+    """Branch where session already exists and its started event was written."""
     ctx = MagicMock(spec=BrainContext)
-    ctx.active_session = Session(id=1, agent_name="a", status="active")
+    active = Session(id=1, agent_name="a", status="active")
+    ctx.active_session = active
+    ctx._active_session = active
     ctx.agent_name = "test-agent"
     ctx._session_lock = MagicMock()
+    ctx._git_state = GitState(1, baseline={}, started=True)
     ctx.repository = MagicMock()
-    ctx.git_baseline = {}
 
     def ensure_active():
         return ctx.active_session
@@ -38,6 +40,7 @@ def test_finalize_session_none():
     ctx = MagicMock(spec=BrainContext)
     ctx.active_session = None
     ctx._session_lock = MagicMock()
+    ctx._git_record_lock = MagicMock()
     result = finalize_active_session(ctx)
     assert result is None
 
@@ -47,6 +50,7 @@ def test_finalize_session_no_id():
     ctx = MagicMock(spec=BrainContext)
     ctx.active_session = Session(id=None, agent_name="a", status="active")
     ctx._session_lock = MagicMock()
+    ctx._git_record_lock = MagicMock()
     result = finalize_active_session(ctx)
     assert result is None
 

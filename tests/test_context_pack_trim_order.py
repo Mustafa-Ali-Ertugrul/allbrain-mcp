@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import copy
-import math
+import json
 from typing import Any
 
 import pytest
 
-from allbrain.server.tools.context_pack import _pack_size, _trim_pack_to_budget
+from allbrain.core.tokens import estimate_tokens
+from allbrain.server.tools.context_pack import _trim_pack_to_budget
 
 
 def _pack() -> dict[str, Any]:
@@ -61,7 +62,7 @@ def test_parts_are_given_up_in_order_and_a_larger_budget_never_keeps_less() -> N
         assert not (memories and not pinned), budget
         assert not (pinned and not tasks), budget
         assert not (tasks and not locks), budget
-        assert pack["token_count"] == math.ceil(_pack_size(pack) / 4)
+        assert pack["token_count"] == estimate_tokens(json.dumps(pack, ensure_ascii=False, default=str))
         assert pack["token_budget_exceeded"] == (pack["token_count"] > budget)
         assert pack["next_step_provenance"] == _pack()["next_step_provenance"]
         assert pack["verification"] == _pack()["verification"]
@@ -83,7 +84,7 @@ def test_content_and_rationale_are_shortened_without_changing_the_caller_s_items
 
 
 def test_pinned_memories_stay_whole_when_other_cuts_are_enough() -> None:
-    pack = _trim_pack_to_budget(_pack(), 2300)
+    pack = _trim_pack_to_budget(_pack(), 2800)
 
     assert pack["trimmed"] is True
     assert pack["pinned_memories"] == _pack()["pinned_memories"]

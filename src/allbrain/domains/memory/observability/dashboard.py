@@ -11,6 +11,7 @@ from allbrain.domains.memory.observability.tracer import Tracer
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
 from allbrain.orchestrator.metrics import AgentPerformanceReducer
+from allbrain.security.redaction import sanitize_payload
 
 
 class ObservabilityBuilder:
@@ -147,7 +148,7 @@ class ObservabilityBuilder:
         }
 
     def _summary(self, event: EventRead) -> str:
-        payload = event.payload
+        payload = sanitize_payload(event.payload)
         if event.type == EventType.TASK_CREATED.value:
             return f"created: {payload.get('goal')}"
         if event.type == EventType.TASK_ASSIGNED.value:

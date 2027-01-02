@@ -1,6 +1,6 @@
 from allbrain.orchestrator.capabilities import CapabilityRegistry
 from allbrain.orchestrator.handoff import HandoffEngine
-from allbrain.orchestrator.metrics import AgentPerformanceReducer, TaskOutcomeReducer
+from allbrain.orchestrator.metrics import AgentPerformanceReducer
 from allbrain.orchestrator.scheduler import DeterministicScheduler
 from allbrain.orchestrator.scoring import SchedulerV1
 from allbrain.orchestrator.state import AgentStateBuilder
@@ -15,6 +15,5 @@ __all__ = [
     "HandoffEngine",
     "SchedulerV1",
     "TaskGraphBuilder",
-    "TaskOutcomeReducer",
     "TaskStateReducer",
 ]

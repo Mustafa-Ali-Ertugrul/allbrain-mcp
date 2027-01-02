@@ -20,7 +20,7 @@ import re
 from typing import Any
 
 from allbrain.security._prompt_rules import CODE_LITERAL_PATTERNS, PROMPT_INJECTION_PATTERNS
-from allbrain.security.input_guard import _BACKTICK_SPAN_RE, visible_text
+from allbrain.security.input_guard import _BACKTICK_SPAN_RE, visible_readings
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ def scan_prompt_injection(payload: Any) -> list[str]:
     """
     # The JSON form shows directives written as keys; the raw strings show text that JSON escapes (newlines, quotes).
     texts = [json.dumps(payload, default=str, ensure_ascii=False), *_raw_strings(payload)]
-    texts += [visible_text(text) for text in texts if not text.isascii()]
+    texts += [reading for text in list(texts) for reading in visible_readings(text) if reading != text]
     return [p.pattern for p in PROMPT_INJECTION_PATTERNS if any(p.search(text) for text in texts)]
 
 
@@ -59,18 +59,26 @@ def _raw_strings(value: Any) -> list[str]:
     return found
 
 
-def classify_memory_payload(*, title: str, content: str, rationale: str | None, tool_name: str) -> bool:
+def _scan_outside_quoted_code(value: Any) -> list[str]:
+    """Scan like ``scan_prompt_injection``, but allow code in backticks; a directive counts there too."""
+    matches = scan_prompt_injection(value)
+    if matches and {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}.issuperset(matches):
+        return scan_prompt_injection([_BACKTICK_SPAN_RE.sub("``", text) for text in _raw_strings(value)])
+    return matches
+
+
+def classify_memory_payload(
+    *, title: str, content: str, rationale: str | None, tool_name: str, labels: Any = None
+) -> bool:
     """Classify a durable-memory write for prompt-injection quarantine.
 
     Code quoted in backticks (`` `DROP TABLE x` ``) is a note about code, the
     same rule as in ``sanitize_user_text``. A directive still counts inside
-    backticks.
+    backticks. ``labels`` are the short texts stored with the note: tags, files and its task.
     """
-    fields = {"content": content, "title": title, "rationale": rationale}
-    injection_matches = scan_prompt_injection(fields)
-    code_patterns = {pattern.pattern for pattern in CODE_LITERAL_PATTERNS}
-    if injection_matches and code_patterns.issuperset(injection_matches):
-        injection_matches = scan_prompt_injection([_BACKTICK_SPAN_RE.sub("``", text) for text in _raw_strings(fields)])
+    injection_matches = _scan_outside_quoted_code(
+        {"content": content, "title": title, "rationale": rationale, "labels": labels}
+    )
     if injection_matches:
         logger.warning(
             "security_event",
@@ -84,6 +92,20 @@ def classify_memory_payload(*, title: str, content: str, rationale: str | None, 
     return bool(injection_matches)
 
 
+_INJECTION_MASK = "[REDACTED]"
+_URL_USERINFO_MASK = "[REDACTED]@"
+
+
+def contains_injection_mask(text: str) -> bool:
+    """True when sanitization replaced a directive; a masked URL userinfo is not one."""
+    return _INJECTION_MASK in text.replace(_URL_USERINFO_MASK, "")
+
+
+def is_flagged_text(value: Any) -> bool:
+    """True when text matches an injection pattern or carries the sanitizer's mask."""
+    return bool(_scan_outside_quoted_code(value)) or any(contains_injection_mask(text) for text in _raw_strings(value))
+
+
 def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of payload with quarantine metadata embedded.
 
@@ -95,6 +117,26 @@ def mark_quarantined(payload: dict[str, Any]) -> dict[str, Any]:
     meta[_QUARANTINE_KEY] = True
     result[_META_KEY] = meta
     return result
+
+
+def quarantine_if_suspicious(payload: dict[str, Any], raw: Any, *, tool_name: str) -> dict[str, Any]:
+    """Return the payload, marked as quarantined when the raw input looks like a prompt injection.
+
+    Validation masks such text, so the validated payload alone no longer shows it.
+    """
+    matches = scan_prompt_injection(raw)
+    if not matches:
+        return payload
+    logger.warning(
+        "security_event",
+        extra={
+            "event": "prompt_injection_detected",
+            "matched_patterns": matches,
+            "tool": tool_name,
+            "action": "quarantined",
+        },
+    )
+    return mark_quarantined(payload)
 
 
 def is_quarantined(payload: dict[str, Any]) -> bool:

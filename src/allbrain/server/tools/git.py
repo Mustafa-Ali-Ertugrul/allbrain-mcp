@@ -9,9 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from git.exc import GitCommandError
-
-from allbrain.domains.memory.gitbrain.parser import GitBrain
+from allbrain.domains.memory.gitbrain.parser import GitBrain, GitCommandError, git_time_budget
 from allbrain.models.schemas import (
     GitContextInput,
     RecentChangesInput,
@@ -292,7 +290,7 @@ def _work_summary_log(
 def get_work_summary_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = WorkSummaryInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
-    with GitBrain(context.project_path) as brain:
+    with git_time_budget(), GitBrain(context.project_path) as brain:
         stash_shas = _stash_commit_shas(brain)
         summary = None
         stash_exclusion_applied = True
@@ -345,7 +343,7 @@ def _git_info_all(
     limit: int,
     include_diff: bool,
 ) -> ToolResult:
-    with _git_info_batch_scope() as scope:
+    with git_time_budget(), _git_info_batch_scope() as scope:
         ctx_result = get_git_context_impl(context, **extra_kwargs) if extra_kwargs else get_git_context_impl(context)
         if not ctx_result.ok:
             return ctx_result

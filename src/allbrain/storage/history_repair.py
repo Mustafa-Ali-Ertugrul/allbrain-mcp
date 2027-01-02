@@ -17,7 +17,14 @@ from sqlmodel import col, select
 
 from allbrain.config import PathTraversalError
 from allbrain.events import EventType
-from allbrain.events.integrity import attach_integrity_hash, compute_integrity_hash, extract_integrity_hash
+from allbrain.events.integrity import (
+    attach_integrity_hash,
+    attach_row_digest,
+    compute_integrity_hash,
+    compute_row_digest,
+    extract_integrity_hash,
+    extract_row_digest,
+)
 from allbrain.models.entities import Event, MemoryRecord, Project, Session, utc_now
 from allbrain.models.schemas import UserInputError
 from allbrain.models.session_summary import build_session_summary
@@ -157,8 +164,8 @@ class HistoryRepairer:
                                 canonical_project_path=source_path,
                                 key=_compute_project_key(source_path),
                                 name=row["name"],
-                                created_at=_datetime(row["created_at"]),
-                                updated_at=_datetime(row["updated_at"]),
+                                created_at=_parse_utc_naive(row["created_at"]),
+                                updated_at=_parse_utc_naive(row["updated_at"]),
                             )
                             target.add(existing)
                             target.flush()
@@ -183,13 +190,13 @@ class HistoryRepairer:
                                 ),
                                 client_name=row["client_name"] if "client_name" in source_columns else None,
                                 client_version=row["client_version"] if "client_version" in source_columns else None,
-                                started_at=_datetime(row["started_at"]),
+                                started_at=_parse_utc_naive(row["started_at"]),
                                 last_heartbeat_at=(
-                                    _datetime(row["last_heartbeat_at"])
+                                    _parse_utc_naive(row["last_heartbeat_at"])
                                     if "last_heartbeat_at" in source_columns and row["last_heartbeat_at"]
-                                    else _datetime(row["started_at"])
+                                    else _parse_utc_naive(row["started_at"])
                                 ),
-                                ended_at=_datetime(row["ended_at"]) if row["ended_at"] else None,
+                                ended_at=_parse_utc_naive(row["ended_at"]) if row["ended_at"] else None,
                                 status=row["status"],
                                 close_reason=row["close_reason"] if "close_reason" in source_columns else None,
                             )
@@ -393,10 +400,6 @@ def backup_sqlite(path: Path) -> Path:
             _remove_backup_artifacts(temp_path)
 
 
-def _datetime(value: str | datetime) -> datetime:
-    return value if isinstance(value, datetime) else datetime.fromisoformat(value)
-
-
 def _remap_payload_session_id(payload_json: str, *, source_session_id: int, target_session_id: int) -> str:
     """Keep imported payload session references aligned with their target row."""
     try:
@@ -439,7 +442,7 @@ def _build_merged_event(
         impact_score=row["impact_score"],
         caused_by=row["caused_by"],
         branch=row["branch"],
-        created_at=_datetime(row["created_at"]),
+        created_at=_parse_utc_naive(row["created_at"]),
         stream_position=stream_position,
         integrity_hash=row["integrity_hash"] if "integrity_hash" in event_columns else None,
         meta_json=row["meta_json"] if "meta_json" in event_columns else None,
@@ -682,7 +685,7 @@ def _import_event_line(
         session_id=target_sid,
         agent_id=row.get("agent_id"),
         type=str(row["type"]),
-        source=str(row.get("source") or "jsonl_import"),
+        source="jsonl_import" if row.get("source") is None else str(row["source"]),
         file_path=row.get("file_path"),
         payload_json=str(row.get("payload_json") or "{}"),
         payload_version=int(row.get("payload_version") or 1),
@@ -719,6 +722,8 @@ def _readable_events(rows: Iterable[sqlite3.Row]) -> Iterator[dict[str, Any]]:
 def _screen_event_row(row: dict[str, Any]) -> bool:
     """Give an event from a file the checks ``save_event`` applies; return True when it was quarantined here."""
     payload = json.loads(str(row.get("payload_json") or "{}"))
+    old_row_digest = extract_row_digest(payload)
+    row_digest_was_valid = old_row_digest is not None and old_row_digest == compute_row_digest(row)
     texts = {name: row.get(name) for name in ("agent_id", "source", "file_path", "task_hint", "branch")}
     meta = payload.pop("_meta", None)
     suspicious = bool(scan_prompt_injection([payload, meta, texts, row.get("type")]))
@@ -729,7 +734,11 @@ def _screen_event_row(row: dict[str, Any]) -> bool:
     suspicious = suspicious and not is_quarantined(clean)
     if suspicious:
         clean = mark_quarantined(clean)
-    if suspicious or clean != {**payload, **({} if meta is None else {"_meta": meta})}:
+    row_changed = any(row.get(name) != value for name, value in texts.items())
+    if row_digest_was_valid and row_changed:
+        clean = attach_row_digest(clean, row)
+    original = {**payload, **({} if meta is None else {"_meta": meta})}
+    if suspicious or row_digest_was_valid and row_changed or clean != original:
         row["payload_json"] = _dumps_json(clean)
         row["meta_json"] = _dumps_json(clean["_meta"]) if "_meta" in clean else None
     return suspicious

@@ -24,7 +24,27 @@ def _insert(conn, sql: str, params: dict) -> None:
     conn.execute(text(sql), params)
 
 
-def test_sweep_expired_state_reclaims_leases_locks_and_closes_stale_sessions(tmp_path):
+def _seed_expired_lease_and_item(conn, *, pid: int, now) -> None:
+    past = now - timedelta(days=5)
+    _insert(
+        conn,
+        "INSERT INTO workerleaserecord "
+        "(id, queue_item_id, worker_id, state, acquired_at, renewed_at, expires_at, released_at) "
+        "VALUES ('lease-expired', 'qi-expired', 'worker-1', 'active', :now, :now, :past, NULL)",
+        {"now": now, "past": past},
+    )
+    _insert(
+        conn,
+        "INSERT INTO queueitemrecord "
+        "(id, project_id, idempotency_key, workflow_id, task_id, node_id, agent_id, "
+        "state, payload_json, attempts, lease_id, leased_by, lease_expires_at, created_at, updated_at) "
+        "VALUES ('qi-expired', :pid, 'k-expired', 'wf-1', 't-1', 'n-1', 'codex', 'leased', '{}', 1, "
+        "'lease-expired', 'worker-1', :past, :now, :now)",
+        {"pid": pid, "past": past, "now": now},
+    )
+
+
+def test_sweep_expired_state_releases_locks_and_closes_stale_sessions(tmp_path):
     repo = _make_repo(tmp_path)
     engine = repo.engine
     project_root = tmp_path / "proj"
@@ -39,22 +59,7 @@ def test_sweep_expired_state_reclaims_leases_locks_and_closes_stale_sessions(tmp
     # Seed all rows on an auto-committing connection so no ORM session is held
     # open while the sweep acquires the SQLite write lock.
     with engine.begin() as conn:
-        _insert(
-            conn,
-            "INSERT INTO workerleaserecord "
-            "(id, queue_item_id, worker_id, state, acquired_at, renewed_at, expires_at, released_at) "
-            "VALUES ('lease-expired', 'qi-expired', 'worker-1', 'active', :now, :now, :past, NULL)",
-            {"now": now, "past": now - timedelta(days=5)},
-        )
-        _insert(
-            conn,
-            "INSERT INTO queueitemrecord "
-            "(id, project_id, idempotency_key, workflow_id, task_id, node_id, agent_id, "
-            "state, payload_json, attempts, lease_id, leased_by, lease_expires_at, created_at, updated_at) "
-            "VALUES ('qi-expired', :pid, 'k-expired', 'wf-1', 't-1', 'n-1', 'codex', 'leased', '{}', 1, "
-            "'lease-expired', 'worker-1', :past, :now, :now)",
-            {"pid": pid, "past": now - timedelta(days=5), "now": now},
-        )
+        _seed_expired_lease_and_item(conn, pid=pid, now=now)
         _insert(
             conn,
             "INSERT INTO pathlockrecord "
@@ -70,26 +75,25 @@ def test_sweep_expired_state_reclaims_leases_locks_and_closes_stale_sessions(tmp
 
     counts = _sweep_expired_state(engine, now=now)
 
-    assert counts["leases_expired"] == 1, counts
-    assert counts["items_requeued"] == 1, counts
-    assert counts["locks_expired"] == 1, counts
-    assert counts["sessions_closed"] == 1, counts
+    assert counts == {"locks_expired": 1, "sessions_closed": 1}, counts
+    assert "leases_expired" not in counts
+    assert "items_requeued" not in counts
 
     with open_session(engine) as db:
         lease = db.execute(
             text("SELECT state, released_at FROM workerleaserecord WHERE id = 'lease-expired'")
         ).fetchone()
         assert lease is not None
-        assert lease[0] == "expired"
-        assert lease[1] is not None
+        assert lease[0] == "active"
+        assert lease[1] is None
 
         item = db.execute(
             text("SELECT state, lease_id, lease_expires_at FROM queueitemrecord WHERE id = 'qi-expired'")
         ).fetchone()
         assert item is not None
-        assert item[0] == "queued"
-        assert item[1] is None
-        assert item[2] is None
+        assert item[0] == "leased"
+        assert item[1] == "lease-expired"
+        assert item[2] is not None
 
         lock = db.execute(text("SELECT released_at FROM pathlockrecord WHERE id = 'lock-expired'")).fetchone()
         assert lock is not None
@@ -113,138 +117,27 @@ def test_sweep_expired_state_is_idempotent(tmp_path):
     pid = project.id or 0
 
     with engine.begin() as conn:
+        _seed_expired_lease_and_item(conn, pid=pid, now=now)
         _insert(
             conn,
-            "INSERT INTO workerleaserecord "
-            "(id, queue_item_id, worker_id, state, acquired_at, renewed_at, expires_at, released_at) "
-            "VALUES ('lease-expired', 'qi-expired', 'worker-1', 'active', :now, :now, :past, NULL)",
-            {"now": now, "past": past},
-        )
-        _insert(
-            conn,
-            "INSERT INTO queueitemrecord "
-            "(id, project_id, idempotency_key, workflow_id, task_id, node_id, agent_id, "
-            "state, payload_json, attempts, lease_id, leased_by, lease_expires_at, created_at, updated_at) "
-            "VALUES ('qi-expired', :pid, 'k-expired', 'wf-1', 't-1', 'n-1', 'codex', 'leased', '{}', 1, "
-            "'lease-expired', 'worker-1', :past, :now, :now)",
-            {"pid": pid, "past": past, "now": now},
+            "INSERT INTO pathlockrecord "
+            "(id, project_id, path_pattern, owner_agent, task_id, reason, acquired_at, expires_at, released_at) "
+            "VALUES ('lock-expired', :pid, 'src/app.py', 'codex', 't-1', 'editing', :now, :past, NULL)",
+            {"pid": pid, "now": now, "past": past},
         )
 
     first = _sweep_expired_state(engine, now=now)
     second = _sweep_expired_state(engine, now=now)
 
-    assert first["leases_expired"] == 1
-    assert first["items_requeued"] == 1
+    assert first == {"locks_expired": 1, "sessions_closed": 0}, first
     # Second sweep is a no-op: nothing left expired.
-    assert second["leases_expired"] == 0
-    assert second["items_requeued"] == 0
-
-
-def test_sweep_expired_state_fences_lease_with_fresh_heartbeat(tmp_path):
-    """An expired lease whose worker has a fresh heartbeat is not reclaimed.
-
-    Fencing rule: a lease is reclaimed only when it is past its TTL by more
-    than the grace buffer AND its worker shows no recent heartbeat
-    (WorkerHeartbeatRecord.last_seen_at within WORKER_LIVENESS_SECONDS).
-    """
-    repo = _make_repo(tmp_path)
-    engine = repo.engine
-    project_root = tmp_path / "proj"
-    project_root.mkdir()
-    session = repo.create_session(project_root, "codex")
-    session_id = session.id or 0
-    project = repo.get_project_by_path(project_root)
-    pid = project.id or 0
-    now = utc_now()
-    past = now - timedelta(days=5)
-
-    with engine.begin() as conn:
-        _insert(
-            conn,
-            "INSERT INTO workerleaserecord "
-            "(id, queue_item_id, worker_id, state, acquired_at, renewed_at, expires_at, released_at) "
-            "VALUES ('lease-fenced', 'qi-fenced', 'worker-live', 'active', :now, :now, :past, NULL)",
-            {"now": now, "past": past},
-        )
-        _insert(
-            conn,
-            "INSERT INTO queueitemrecord "
-            "(id, project_id, idempotency_key, workflow_id, task_id, node_id, agent_id, "
-            "state, payload_json, attempts, lease_id, leased_by, lease_expires_at, created_at, updated_at) "
-            "VALUES ('qi-fenced', :pid, 'k-fenced', 'wf-1', 't-1', 'n-1', 'codex', 'leased', '{}', 1, "
-            "'lease-fenced', 'worker-live', :past, :now, :now)",
-            {"pid": pid, "past": past, "now": now},
-        )
-        _insert(
-            conn,
-            "INSERT INTO workerheartbeatrecord "
-            "(worker_id, status, started_at, last_seen_at, metadata_json) "
-            "VALUES ('worker-live', 'active', :now, :fresh, '{}')",
-            {"now": now, "fresh": now},
-        )
-
-    counts = _sweep_expired_state(engine, now=now)
-
-    assert counts["leases_expired"] == 0, counts
-    assert counts["items_requeued"] == 0, counts
+    assert second == {"locks_expired": 0, "sessions_closed": 0}, second
 
     with open_session(engine) as db:
-        state = db.execute(text("SELECT state FROM workerleaserecord WHERE id = 'lease-fenced'")).scalar_one()
+        state = db.execute(text("SELECT state FROM workerleaserecord WHERE id = 'lease-expired'")).scalar_one()
         assert state == "active"
-        item_state = db.execute(text("SELECT state FROM queueitemrecord WHERE id = 'qi-fenced'")).scalar_one()
+        item_state = db.execute(text("SELECT state FROM queueitemrecord WHERE id = 'qi-expired'")).scalar_one()
         assert item_state == "leased"
-        session_state = db.execute(text("SELECT status FROM session WHERE id = :sid"), {"sid": session_id}).scalar_one()
-        assert session_state == "active"
-
-
-def test_sweep_expired_state_reclaims_lease_when_worker_heartbeat_is_stale(tmp_path):
-    """A stale heartbeat does not fence: an old expired lease is reclaimed."""
-    repo = _make_repo(tmp_path)
-    engine = repo.engine
-    project_root = tmp_path / "proj"
-    project_root.mkdir()
-    repo.create_session(project_root, "codex")
-    project = repo.get_project_by_path(project_root)
-    pid = project.id or 0
-    now = utc_now()
-    past = now - timedelta(days=5)
-    stale = now - timedelta(days=2)
-
-    with engine.begin() as conn:
-        _insert(
-            conn,
-            "INSERT INTO workerleaserecord "
-            "(id, queue_item_id, worker_id, state, acquired_at, renewed_at, expires_at, released_at) "
-            "VALUES ('lease-stale', 'qi-stale', 'worker-dead', 'active', :now, :now, :past, NULL)",
-            {"now": now, "past": past},
-        )
-        _insert(
-            conn,
-            "INSERT INTO queueitemrecord "
-            "(id, project_id, idempotency_key, workflow_id, task_id, node_id, agent_id, "
-            "state, payload_json, attempts, lease_id, leased_by, lease_expires_at, created_at, updated_at) "
-            "VALUES ('qi-stale', :pid, 'k-stale', 'wf-1', 't-1', 'n-1', 'codex', 'leased', '{}', 1, "
-            "'lease-stale', 'worker-dead', :past, :now, :now)",
-            {"pid": pid, "past": past, "now": now},
-        )
-        _insert(
-            conn,
-            "INSERT INTO workerheartbeatrecord "
-            "(worker_id, status, started_at, last_seen_at, metadata_json) "
-            "VALUES ('worker-dead', 'active', :stale, :stale, '{}')",
-            {"stale": stale},
-        )
-
-    counts = _sweep_expired_state(engine, now=now)
-
-    assert counts["leases_expired"] == 1, counts
-    assert counts["items_requeued"] == 1, counts
-
-    with open_session(engine) as db:
-        state = db.execute(text("SELECT state FROM workerleaserecord WHERE id = 'lease-stale'")).scalar_one()
-        assert state == "expired"
-        item_state = db.execute(text("SELECT state FROM queueitemrecord WHERE id = 'qi-stale'")).scalar_one()
-        assert item_state == "queued"
 
 
 def test_sweep_expired_state_leaves_active_rows_untouched(tmp_path):
@@ -291,6 +184,6 @@ def test_sweep_expired_state_leaves_active_rows_untouched(tmp_path):
         )
 
     counts = _sweep_expired_state(engine, now=now)
-    assert all(v == 0 for v in counts.values()), counts
+    assert counts == {"locks_expired": 0, "sessions_closed": 0}, counts
     assert _row_count(engine, "workerleaserecord") == 1
     assert _row_count(engine, "pathlockrecord") == 1

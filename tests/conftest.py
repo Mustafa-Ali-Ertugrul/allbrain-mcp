@@ -42,9 +42,6 @@ def anyio_backend() -> str:
 # allbrain.storage.database.init_db).
 # ---------------------------------------------------------------------------
 
-# Known live runtime database path (mirrors _KNOWN_LIVE_DB_PATHS in database.py).
-_KNOWN_LIVE_DB_PATHS = (r"C:\ABMCP\.allbrain.db",)
-
 # Repository working tree (this conftest lives at <root>/tests/conftest.py).
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,8 +62,8 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
       SQLite file inside a per-session temp directory, so in-process code that
       resolves the default path never touches a real database.
     - ``create_engine_for_path``, ``resolve_engine`` and ``init_db`` are wrapped
-      to fail the test with a clear message if a SQLite path resolves to the
-      live runtime database or to a ``*.db`` file inside the repo working tree.
+      to fail the test with a clear message if a SQLite path resolves to a
+      ``*.db`` file inside the repo working tree.
     """
     import allbrain.storage.database as db_module
 
@@ -75,7 +72,6 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
     default_db = session_dir / "allbrain.db"
     mp.setattr(db_module, "default_db_path", lambda: default_db)
 
-    live_paths = db_module._KNOWN_LIVE_NORMALIZED
     repo_root = db_module._normalize_db_path(_REPO_ROOT)
 
     def _fail_if_protected(db_path: object, where: str) -> None:
@@ -88,12 +84,6 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
             normalized = db_module._normalize_db_path(db_str)
         except (OSError, ValueError):
             return
-        if normalized in live_paths:
-            pytest.fail(
-                f"{where} resolved to the protected live runtime database {db_str!r}. "
-                f"Tests must use a throwaway DB path under the OS temp directory, "
-                f"never the live database (override: {db_module.LIVE_MIGRATION_ENV_VAR})."
-            )
         if Path(db_str).suffix.lower() == ".db" and normalized.is_relative_to(repo_root):
             pytest.fail(
                 f"{where} resolved to a *.db file inside the repo working tree ({db_str!r}). "
@@ -109,11 +99,11 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
             _fail_if_protected(engine.url.database, "init_db")
         return real_init_db(engine)
 
-    def create_engine_for_path_guarded(db_path):
+    def create_engine_for_path_guarded(db_path, **kwargs):
         _fail_if_protected(db_path, "create_engine_for_path")
-        return real_create_engine_for_path(db_path)
+        return real_create_engine_for_path(db_path, **kwargs)
 
-    def resolve_engine_guarded(db_path=None, database_url=None):
+    def resolve_engine_guarded(db_path=None, database_url=None, **kwargs):
         _fail_if_protected(db_path, "resolve_engine")
         url = (database_url or "").strip() or os.environ.get("ALLBRAIN_DATABASE_URL", "").strip()
         if url:
@@ -126,7 +116,7 @@ def _keep_tests_off_live_databases(tmp_path_factory: pytest.TempPathFactory):
                 parsed = None
             if parsed is not None and parsed.get_backend_name() == "sqlite":
                 _fail_if_protected(parsed.database, "resolve_engine (ALLBRAIN_DATABASE_URL)")
-        return real_resolve_engine(db_path=db_path, database_url=database_url)
+        return real_resolve_engine(db_path=db_path, database_url=database_url, **kwargs)
 
     mp.setattr(db_module, "init_db", init_db_guarded)
     mp.setattr(db_module, "create_engine_for_path", create_engine_for_path_guarded)

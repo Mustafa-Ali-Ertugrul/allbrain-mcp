@@ -44,7 +44,7 @@ def test_file_history_survives_session_noise_starvation(tmp_path: Path) -> None:
 
     # The bounded recent-event page is fully consumed by session noise.
     assert len(pack["recent_events"]) == 5
-    assert all(event["file_path"] is None for event in pack["recent_events"])
+    assert all("file_path" not in event for event in pack["recent_events"])
 
     # File history must still see the earlier visible file event.
     assert pack["file_history"], "file history was starved by session noise"

@@ -65,7 +65,7 @@ def test_claim_just_before_a_handoff_keeps_its_lease(tmp_path: Path, monkeypatch
     assert claims and claims[0]["lease_id"]
     assert not result.ok
     assert "agent_1 is working on t" in (result.error or "")
-    assert QueueCoordinator(context).manager.lease_holder("t") == "agent_1"
+    assert QueueCoordinator(context).manager.lease_holders("t") == ["agent_1"]
     assert _handoff_events(context) == []
 
 

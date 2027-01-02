@@ -113,9 +113,9 @@ class TestParetoDominanceMatrixAtScale:
             for i in range(500)
         ]
 
-        start = time.perf_counter()
+        start = time.process_time()  # processor time: other tests run at the same moment
         frontier = ParetoAnalyzer.analyze(candidates)
-        elapsed_ms = (time.perf_counter() - start) * 1000
+        elapsed_ms = (time.process_time() - start) * 1000
 
         # Time budget: 500ms for n=500 on typical CI hardware
         assert elapsed_ms < 500, f"Pareto analyze took {elapsed_ms:.1f}ms, budget 500ms"

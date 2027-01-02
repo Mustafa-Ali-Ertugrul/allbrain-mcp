@@ -305,7 +305,7 @@ def test_middleware_audit_payload_redacts_save_event_and_quarantines_others(tmp_
     assert "ignore all previous instructions" not in json.dumps([e.model_dump(mode="json") for e in visible])
 
 
-def test_middleware_enforce_rate_limit_skips_self_checked_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_middleware_enforce_rate_limit_checks_every_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from fastmcp.server.middleware import MiddlewareContext
@@ -322,20 +322,23 @@ def test_middleware_enforce_rate_limit_skips_self_checked_tools(monkeypatch: pyt
     monkeypatch.setattr(lm, "check_tool_rate", fake_check)
     ctx_self = MiddlewareContext(message=SimpleNamespace(name="save_event", arguments={}))
     assert _enforce_rate_limit(ctx_self, "save_event") is None
-    assert calls == []
+    assert calls == ["save_event"]
 
     ctx_other = MiddlewareContext(message=SimpleNamespace(name="get_observability_dashboard", arguments={}))
     blocked = _enforce_rate_limit(ctx_other, "get_observability_dashboard")
     assert isinstance(blocked, dict)
     assert blocked["ok"] is False
     assert blocked["error_code"] == "rate_limited"
-    assert calls == ["get_observability_dashboard"]
+    assert calls == ["save_event", "get_observability_dashboard"]
 
 
 @pytest.mark.anyio
 async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Freeze the clock so a slow runner cannot let the 1-second burst window slide.
+    monkeypatch.setattr(rate_limit._BURST_LIMITER, "_clock", lambda: 0.0)
+    monkeypatch.setattr(rate_limit._MINUTE_LIMITER, "_clock", lambda: 0.0)
     rate_limit.reset_rate_limits()
     ctx = make_context(tmp_path)
     ctx.central_audit_enabled = True

@@ -150,13 +150,10 @@ def _reject_int_overflow(obj: Any, *, _depth: int = 0) -> None:
 # silently dropped or rewritten by the storage layer (integrity hash chain,
 # quarantine metadata), so they are rejected up front instead.
 _RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset({"integrity_hash", "_meta"})
-# The only server-injected _meta shape that reaches save_event validation:
-# events.py injects ``_meta.quarantined = True`` before validation.
-_QUARANTINE_META_KEYS: frozenset[str] = frozenset({"quarantined"})
 
 # Task kinds honoured by create_task (docstring + peer scoring table).
-_TASK_KINDS: frozenset[str] = frozenset(
-    {"architecture", "design", "implementation", "refactor", "research", "review", "reasoning", "testing"}
+TASK_KINDS: frozenset[str] = frozenset(
+    {"architecture", "bugfix", "design", "implementation", "refactor", "research", "review", "reasoning", "testing"}
 )
 
 
@@ -285,8 +282,9 @@ class SaveEventInput(BaseInputModel):
 
         ``integrity_hash`` is dropped by the integrity hash chain and ``_meta``
         is rewritten by it, so a client-supplied value can never be stored
-        faithfully. Nesting beyond the sanitize depth limit is silently masked,
-        so it is rejected instead of stored under false pretences.
+        faithfully. The server adds quarantine metadata after validation.
+        Nesting beyond the sanitize depth limit is silently masked, so it is
+        rejected instead of stored under false pretences.
         """
         if not isinstance(data, dict):
             return data
@@ -299,13 +297,10 @@ class SaveEventInput(BaseInputModel):
                 "deeper values would be silently masked"
             )
         for key in _RESERVED_PAYLOAD_KEYS:
-            if key not in payload:
-                continue
-            if key == "_meta":
-                meta = payload["_meta"]
-                if isinstance(meta, dict) and set(meta) <= _QUARANTINE_META_KEYS:
-                    continue  # server-injected quarantine mark only
-            raise ValueError(f"reserved top-level payload key {key!r} is managed by the server and cannot be supplied")
+            if key in payload:
+                raise ValueError(
+                    f"reserved top-level payload key {key!r} is managed by the server and cannot be supplied"
+                )
         return data
 
     @field_validator("payload")
@@ -528,8 +523,8 @@ class CreateTaskInput(BaseInputModel):
     @field_validator("kind")
     @classmethod
     def validate_kind(cls, value: str) -> str:
-        if value not in _TASK_KINDS:
-            raise UserInputError(f"invalid kind '{value}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
+        if value not in TASK_KINDS:
+            raise UserInputError(f"invalid kind '{value}'; allowed: {', '.join(sorted(TASK_KINDS))}")
         return value
 
     @field_validator("related_files")
@@ -583,13 +578,14 @@ class UpdateTaskInput(BaseInputModel):
     goal: str | None = Field(default=None, min_length=1, max_length=10000)
     kind: str | None = Field(default=None, min_length=1, max_length=50)
     related_files: list[str] | None = Field(default=None, max_length=50)
+    next_step: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
     def validate_change(self) -> UpdateTaskInput:
-        if self.goal is None and self.kind is None and self.related_files is None:
-            raise UserInputError("update_task needs goal, kind or related_files")
-        if self.kind is not None and self.kind not in _TASK_KINDS:
-            raise UserInputError(f"invalid kind '{self.kind}'; allowed: {', '.join(sorted(_TASK_KINDS))}")
+        if self.goal is None and self.kind is None and self.related_files is None and self.next_step is None:
+            raise UserInputError("update_task needs goal, kind, related_files or next_step")
+        if self.kind is not None and self.kind not in TASK_KINDS:
+            raise UserInputError(f"invalid kind '{self.kind}'; allowed: {', '.join(sorted(TASK_KINDS))}")
         return self
 
     @field_validator("related_files")

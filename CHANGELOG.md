@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - Unreleased
+
+No database migration. The next automatic snapshot (at the latest after about ten writes of one agent or at the end of its session) replaces the one of the older version; until then calls replay the whole history. Agents that share a database should be upgraded together, because 1.2 ignores `next_step`. If you use the Claude Code hooks, install them again in every project (`allbrain install --claude --hooks`); see *Fixed*.
+
+### Added
+- **Where to continue, in one call:** `get_context_pack` and `resume_project` return `resume_point`: the task, its next step, the last progress note with its author, why it is blocked and the reason of the last handoff. A small `max_tokens` shortens it but never removes it.
+- **`next_step` is a field of its own:** in the payload of `task_started` and `task_updated` events and as an argument of `update_task`. It changes the step without repeating the goal. Goals that end in `| next: <step>` still work.
+- **Forgotten tasks:** `resume_project`, `get_context_pack` and the Claude Code session-start hook name open tasks without activity for 7 days or more (`stale_open_tasks`, `stale_open_task_count`). Nothing is closed by itself; the hook tells the agent to ask you first.
+- **Finish a task by its id:** `complete_task`, `fail_task` and `renew_task_lease` accept `task_id` alone when this session holds exactly one lease for the task.
+- **Notes tied to a task:** `remember` takes `task_id`; `get_context_pack` shows these notes first when the task is continued.
+- **Task kind `bugfix`**, and the allowed kinds of `create_task`, `update_task` and `remember` are part of the tool schema.
+- **Edited events are noticed:** every new event carries a digest of its own fields. `allbrain doctor --verify-integrity` lists events whose stored fields no longer match (`row_mismatches`). This finds careless edits, not someone who recomputes the hashes. `allbrain doctor` also warns about rows that point to missing rows.
+- **Why a memory ranks where it does:** `retrieve_memory` returns `relevance` for finished work and failures, the number that decides their order. Saved notes (`memories`) are ordered by `score`.
+- **Formula or history:** the simulation, scenario, planning and ranking tools return `basis`; `default_formula` means that the numbers come from fixed rules and not from your event log.
+- **Installer switches on Windows:** `install-mcp.ps1` accepts `-Hooks`, `-Portable` and `-ToolProfile`.
+
+### Changed
+- The Claude Code session-start hook shows up to 200 characters of the next step of the recommended task on a line of its own instead of cutting it off with the goal, and removes control characters from stored text.
+- **Shorter answers.** What is stored does not change, and `get_event`, `list_events` and `retrieve_memory` still return whole texts:
+  - `save_event`, `save_events`, `create_task`, `update_task`, `assign_task` and `handoff_task` return payload texts over 300 characters and lists over 20 entries shortened, marked with `payload_shortened: true`.
+  - `assign_task` and `handoff_task` describe the assignment once, in `assignment`, and no longer repeat it in the returned events.
+  - `retrieve_memory` names the 3 newest source events of a hit; `source_event_count` has the total when there are more.
+  - `get_context_pack` leaves queue, lease and selection bookkeeping out of `recent_events` (`exclude_audit=false` shows it), shows payload previews for the 10 newest events, 3 events per file and the 5 newest completed tasks, cuts long memory texts, and omits fields without a value in its event lists.
+- **Finished queue tasks can be reopened:** `update_task` on a finished task and `assign_task` on a failed or reopened one put its queue row back, and `claim_task` with a `task_id` takes a task that another event reopened. Before, the answer was `not_queued` and nobody could claim it.
+- **A returned task stays with its owner:** after `fail_task(requeue=true)` only the owner (or the shared pool) can take the task; `rescue_expired` is for leases that ran out.
+- **`claim_task` names the reason** also when called without a `task_id`, for example `waiting_for_dependencies`, if there are tasks for the agent but none can be claimed.
+- **Conflicts only when they are recent:** a conflict takes over the next step only when it is at most 24 hours older than the newest event, and `resume_point` is always there. `resume_project` looks for conflicts in the newest 1,000 relevant events; `detail="full"` still reads the whole history.
+- **Token budgets count bytes:** `max_tokens` is measured by the size of the text in UTF-8, which is closer to the truth for Turkish and other non-English text. Packs become a little smaller.
+- **Approvals say that they are advisory:** approval answers carry `enforced: false` and a note, because AllBrain does not enforce the decision.
+- **Suspicious messages are marked:** messages and approvals whose text looks like a prompt injection come with `flagged: true`. `create_task` stores such a task as quarantined and does not queue it.
+- `save_event` and `save_events` refuse a `_meta` key in the payload; only the server sets it.
+- **Calls with invalid arguments count:** `save_event`, `claim_paths` and the other tools that check their own rate limit are counted once by the middleware before argument validation; a refused call writes no audit row and starts no session.
+- **Expired task leases stay in their project:** only the project that owns an expired lease requeues it, with a task event, and `ALLBRAIN_WORKER_LIVENESS_SECONDS` is gone.
+- **Failed audit and git records are counted:** the first and every 100th failure is logged, and the counts appear in `get_reliability_status` as `middleware_failure_counts`.
+
+### Fixed
+- Secrets that are already stored are masked in every answer: tools, resources, prompts, dashboard, hooks and the command line. Numbers, lists and objects stored under names like `db_password` are masked too; counters like `max_token` stay readable. The file that `allbrain export` writes is a backup and keeps the stored text as it is.
+- Long texts are masked before they are shortened, so that no part of a secret is left at the cut, and previews mask the stored fields before they become one line.
+- Text masking knows the same names as field masking (also `credential`), names after a hyphen (`agent-dbPassword=...`, `--db-password=...`) and quotes that are escaped with backslashes. JSON that is stored as text stays valid.
+- The command line masks secrets in the paths and command lines it shows, also in error messages and during `install` and `uninstall`.
+- Masking finds an assignment inside another one (`note=password=...`), stays fast on very long texts, and hidden instructions are masked in place without changing the rest of the text.
+- Repositories without commits: staged files are recorded, and `git add` or the first commit no longer writes false "deleted" events.
+- The Claude session-start hook shows the open tasks, and the server starts, also on a computer without git.
+- `resume_project` and `get_context_pack` read each row once per call and copy only the tasks that changed, so that the new fields do not make them slower than in 1.2.1.
+- When the project folder or its `.git` disappears during a session, no false "deleted" events are written; when it is back, the real changes are recorded.
+- A git program that never answers no longer blocks the start of the server; it then works as on a computer without git.
+- Claude Code hooks treat input that is not valid UTF-8 like other broken input instead of ending with a traceback.
+- When git fails or runs out of time while changes are recorded, no false "deleted" or "added" events are written; the last complete state is kept and the next complete read records the real changes.
+- Session start, work summaries and other reads that need several git commands share one 10-second limit.
+- Claude session-start hook: a failed read is no longer reported as "no open tasks", stored text and tracebacks stay out of stderr, and the hook no longer runs git.
+- Hooks on Windows keep their time limit while another process creates the database, and the pre-edit check reads the path locks before it writes anything.
+- `allbrain uninstall` goes on when one client's settings are broken or read-only, names the client, path and reason, exits with code 1, and leaves no temporary files behind.
+- `allbrain uninstall` removes a client's AllBrain hooks even when the same client's server configuration is broken or read-only, and reports every part that failed.
+- Hooks wait at most about 4 seconds for a locked database and then give a neutral answer; before, they stopped the agent for about 35 seconds or ended with an error.
+- `allbrain uninstall` also removes the hooks and hook templates of AllBrain; hooks of other programs and the stored data stay.
+- A git command that hangs is ended together with the programs it started, and recording git changes takes at most 10 seconds in total, so a session is closed with its summary even when git hangs.
+- When the project folder no longer exists, git calls fail instead of reading the repository of the current folder.
+- Reading tools keep working during many parallel calls while another process holds the database lock.
+- After a session was closed as stale, the next call starts a new session instead of writing into the closed one.
+- When one step of a task failed, a new claim or assignment reopens only the failed step; completed steps stay completed and deleted queue rows are never brought back.
+- **Old snapshots were kept:** after an upgrade that changes the snapshot format, `create_snapshot` returned the unusable old snapshot, and automatic snapshots waited for enough new events. Until then every call replayed the whole history.
+- **Suspicious text in handoffs and updates:** `handoff_task` and `update_task` now quarantine text that looks like a prompt injection, as `save_event` does. The task is still handed over; only the note is hidden. A later handoff no longer shows the note of an earlier one.
+- **Suspicious text in labels:** `remember` and `supersede_memory` also check tags, files and `task_id`, and `handoff_task` refuses agent names that look like an instruction.
+- **A finished step came back:** reopening a completed task showed the next step from before it was finished.
+- **Claude Code hooks ran in the wrong mode:** `allbrain install --hooks` left out `--claude`. So no open tasks were shown at session start, all sessions shared one row, and every turn closed it. Installing again replaces the old entries and keeps your own hooks.
+- **Finished work that memory did not find:** `retrieve_memory` and `get_context_pack` looked at the newest 500 events of any kind, so tool calls and file changes pushed finished tasks out. They now read the events that memories are made of, and the knowledge graph of a pack uses the whole history.
+- **Secrets in plain text:** `password=...`, `token: ...` and `Authorization: Basic ...` inside notes, commands and diffs are masked, also in events stored by older versions when they are read. Ordinary code such as `password = get_password()` stays as it is. Passwords made only of letters, and several words with spaces, are mostly not recognised, because they look like ordinary text or code.
+- **Secrets at the edge of a diff:** diffs are masked before they are shortened. Instructions hidden in code marks, with look-alike letters or between hidden control characters are found.
+- **Stored text in the server log:** a failed database write no longer prints the values it tried to write.
+- **Queue and tasks disagreed:** a lease that ran out left the task "failed" or "in progress", deleted tasks kept their queue rows, leases and path locks, and a deleted task blocked the tasks that waited for it. `create_task` with `enqueue=true` now stores the task and its queue row together or not at all.
+- **Path locks ran out during long work:** `renew_task_lease` also extends the agent's locks for that task.
+- **Snapshots with outdated content:** a snapshot is rebuilt when an event before it was withdrawn or released from quarantine.
+- **Different status in different places:** memories, the task list and history replay now take the status of a task from the same code.
+- **Imports and merges** keep the time zone of events and the row digest.
+- **The server stays responsive:** a slow git command or a locked database no longer blocks other tool calls, and git recording no longer deadlocks with a write transaction.
+- **One session summary:** a session closed by several callers or a hook gets exactly one summary; a call after `close_session` starts a new session with its own session-start event and git baseline.
+- **Git commands have a time limit:** a git command that runs longer than 10 seconds is stopped with an error instead of blocking the call.
+- **Finished steps stay finished:** reopening a task does not reopen a completed step while another step of the same task is open.
+- **`handoff_task` checks every step's lease:** a handoff is refused while another agent holds an unexpired lease on any step of the task.
+- **Credential names in any spelling:** `dbPassword`, `PGPASSWORD`, `passPhrase` and similar names are masked, and every tool answer masks credentials stored by older versions.
+
+### Removed
+- Internal modules that only tests used: `allbrain.reducers`, `allbrain.utils`, `allbrain.core.reducer`, `allbrain.models.constants`, and the snapshot helpers for compression, conflicts, diffs, merging and triggers. Five unused scripts are gone too. [ARCHITECTURE.md](docs/ARCHITECTURE.md) lists what 2.0 will remove.
+
 ## [1.2.1] - 2027-01-01
 
 No database change: 1.2.0 and 1.2.1 can open the same database.

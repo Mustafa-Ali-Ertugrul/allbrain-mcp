@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlmodel import Session as DbSession
 from sqlmodel import col, select
 
+from allbrain.core.tokens import estimate_tokens
 from allbrain.models.entities import Session
 from allbrain.server.context import BrainContext
 from allbrain.server.tools.context_pack import _pack_size, _trim_pack_to_budget, get_context_pack_impl
@@ -58,7 +58,7 @@ def test_budget_fields_reported_when_requested_budget_is_roomy(tmp_path: Path) -
     assert pack["trimmed"] is False
     assert pack["token_budget_exceeded"] is False
     assert pack["trimmed_sections"] == []
-    assert abs(pack["token_count"] - math.ceil(_pack_size(pack) / 4)) <= 1
+    assert pack["token_count"] == estimate_tokens(json.dumps(pack, ensure_ascii=False, default=str))
 
 
 def test_budget_fields_reported_without_max_tokens(tmp_path: Path) -> None:
@@ -185,7 +185,7 @@ def test_budget_exceeded_flag_uses_final_size(tmp_path: Path) -> None:
         result = get_context_pack_impl(context, include_git=False, max_tokens=max_tokens)
         assert result.ok is True, result.error
         pack = result.data
-        assert pack["token_count"] == math.ceil(_pack_size(pack) / 4)
+        assert pack["token_count"] == estimate_tokens(json.dumps(pack, ensure_ascii=False, default=str))
         assert pack["token_budget_exceeded"] == (pack["token_count"] > max_tokens)
 
 
@@ -196,7 +196,7 @@ def test_untrimmable_pack_reports_why_budget_is_exceeded() -> None:
 
     assert trimmed["trimmed"] is False
     assert trimmed["trimmed_sections"] == []
-    assert trimmed["token_count"] == math.ceil(_pack_size(trimmed) / 4)
+    assert trimmed["token_count"] == estimate_tokens(json.dumps(trimmed, ensure_ascii=False, default=str))
     assert trimmed["token_count"] > 100
     assert trimmed["token_budget_exceeded"] is True
     assert trimmed["budget_exceeded_reason"] == "no_trimmable_sections"
@@ -249,5 +249,5 @@ def test_session_detail_returned_after_budget_trim(tmp_path: Path) -> None:
         assert selection["backfilled_from_outside_window"] is False
         assert selection["shortfall_reason"] == "trimmed_by_budget"
 
-        assert pack["token_count"] == math.ceil(_pack_size(pack) / 4)
+        assert pack["token_count"] == estimate_tokens(json.dumps(pack, ensure_ascii=False, default=str))
         assert pack["token_budget_exceeded"] == (pack["token_count"] > max_tokens)

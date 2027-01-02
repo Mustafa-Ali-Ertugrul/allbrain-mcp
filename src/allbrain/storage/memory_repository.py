@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ _QUERY_SCOPES: frozenset[str] = frozenset({"project", "global", "all"})
 # Word stored in every index row. Rows without it were written by an older tokenizer and are indexed again.
 _FTS_TOKENIZER_MARK = "allbrainindexv2"
 
+_TASK_TAG_PREFIX = "task:"
 _CHUNK_RE = re.compile(r"\w+")
 _CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
@@ -61,6 +63,9 @@ def tokenize_code_aware(text_value: str) -> list[str]:
     for chunk in _CHUNK_RE.findall(normalize_search_text(text_value)):
         for piece in chunk.split("_"):
             if not piece:
+                continue
+            if piece == piece.lower():  # no capital letter, so nothing to split
+                tokens.append(piece)
                 continue
             expanded = _CAMEL_BOUNDARY_2.sub(" ", _CAMEL_BOUNDARY_1.sub(r"\1 \2", piece))
             for part in expanded.split():
@@ -115,6 +120,11 @@ def _normalize_tags(tags: list[str] | None) -> list[str]:
             seen.add(cleaned)
             result.append(cleaned)
     return result
+
+
+def _task_tag(task_id: str) -> str:
+    """Return the stored tag that ties a note to a task (tags are sanitized when they are stored)."""
+    return _normalize_tags([f"{_TASK_TAG_PREFIX}{task_id}"])[0]
 
 
 def _parse_json_list(raw: str | None) -> list[str]:
@@ -224,6 +234,11 @@ def _record_tokens(record: MemoryRecord) -> set[str]:
     for part in parts:
         tokens.update(tokenize_code_aware(part))
     return tokens
+
+
+def _keep_task_tags(tags: list[str], old: MemoryRecord) -> list[str]:
+    """Add the task ties of the note that is being replaced, so the new version stays with its task."""
+    return _normalize_tags([*tags, *(t for t in _parse_json_list(old.tags_json) if t.startswith(_TASK_TAG_PREFIX))])
 
 
 def _require_replaceable(old: MemoryRecord) -> None:
@@ -390,6 +405,7 @@ class MemoryRepository:
                 if old is None or not self._check_record_ownership(db, old, project_path):
                     raise UserInputError(f"memory {supersedes} does not exist in project")
                 _require_replaceable(old)
+                norm_tags = _keep_task_tags(norm_tags, old)
                 # Suspicious text waits for review, so it must not hide the memory it wants to replace.
                 if not quarantined:
                     old.status = "superseded"
@@ -541,8 +557,10 @@ class MemoryRepository:
         status: str | None = "active",
         file_path: str | None = None,
         pinned_only: bool = False,
+        tag: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        """List notes; ``tag`` keeps rows whose stored tags contain it, upper and lower case may be mixed up."""
         if limit < 1:
             raise UserInputError("limit must be positive")
         if kind is not None and kind not in VALID_MEMORY_KINDS:
@@ -560,6 +578,8 @@ class MemoryRepository:
                 statement = statement.where(MemoryRecord.status == status)
             if pinned_only:
                 statement = statement.where(col(MemoryRecord.pinned).is_(True))
+            if tag is not None:
+                statement = statement.where(col(MemoryRecord.tags_json).contains(_dumps_json(tag), autoescape=True))
             statement = statement.order_by(
                 col(MemoryRecord.pinned).desc(),
                 col(MemoryRecord.importance).desc(),
@@ -574,6 +594,12 @@ class MemoryRepository:
                 statement = statement.limit(limit)
             rows = list(db.exec(statement).all())
         return self._filter_listed_rows(rows, status=status, file_filter=file_filter, now=now, limit=limit)
+
+    def list_task_notes(self, project_path: str | Path | None, task_id: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Return the project's active notes that were stored for exactly this task."""
+        tag = _task_tag(task_id)
+        notes = self.list_memories(project_path, tag=tag, limit=sys.maxsize)
+        return [note for note in notes if tag in note["tags"]][:limit]
 
     def list_quarantined_memories(
         self,
@@ -661,6 +687,7 @@ class MemoryRepository:
         raw_title: str | None = None,
         raw_content: str | None = None,
         raw_rationale: str | None = None,
+        raw_labels: list[Any] | None = None,
     ) -> dict[str, Any]:
         with open_write_session(self.engine) as db:
             old = db.get(MemoryRecord, old_memory_id)
@@ -672,6 +699,7 @@ class MemoryRepository:
                 title=raw_title if raw_title is not None else title,
                 content=raw_content if raw_content is not None else content,
                 rationale=raw_rationale if raw_rationale is not None else rationale,
+                labels=raw_labels if raw_labels is not None else [tags, files],
                 tool_name="supersede_memory",
             )
             effective_importance = old.importance if importance is None else importance
@@ -684,7 +712,7 @@ class MemoryRepository:
             )
             clean_rationale = sanitize_text(rationale).strip() if rationale is not None else old.rationale
             norm_files = _normalize_files(files) if files is not None else _parse_json_list(old.files_json)
-            norm_tags = _normalize_tags(tags) if tags is not None else _parse_json_list(old.tags_json)
+            norm_tags = _keep_task_tags(tags, old) if tags is not None else _parse_json_list(old.tags_json)
             effective_pinned = old.pinned if pinned is None else bool(pinned)
 
             now = utc_now()
@@ -789,7 +817,6 @@ class MemoryRepository:
         unique_tokens: list[str],
         since_utc: datetime | None,
         now: datetime,
-        limit: int | None,
     ) -> tuple[list[MemoryRecord], dict[str, float] | None]:
         use_fts = bool(unique_tokens) and self._refresh_fts_index()
         with open_session(self.engine) as db:
@@ -819,7 +846,6 @@ class MemoryRepository:
                     statement.add_columns(hits.c.rank)
                     .join(hits, hits.c.memory_id == MemoryRecord.id)
                     .order_by(hits.c.rank)
-                    .limit(limit)
                 )
                 try:
                     rows = db.execute(ranked).all()
@@ -907,7 +933,6 @@ class MemoryRepository:
             unique_tokens=unique_tokens,
             since_utc=since_utc,
             now=now,
-            limit=None if file_filter else max(top_k * 25, 250),
         )
         if not candidates:
             return []

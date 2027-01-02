@@ -89,6 +89,8 @@ Install only selected clients (the same pattern works for every name below):
 .\scripts\install-mcp.ps1 -VSCode -Cursor -Gemini -Kiro
 ```
 
+The PowerShell script accepts the same installer switches as the CLI: `-Hooks`, `-Portable`, `-ToolProfile <name>`, `-Verify`, `-Isolate`, `-DryRun`, `-Force`, `-Project <path>` and `-DbPath <file>`.
+
 After installation, completely restart the affected clients.
 
 ### macOS and Linux
@@ -122,6 +124,17 @@ After installation, completely restart the affected clients.
 The installer uses absolute repository and project paths, merges the `allbrain` entry without deleting other MCP servers, and points every client at the shared database by default. Add `--isolate` (or `-Isolate` on Windows) only when cross-client memory is not desired.
 
 New installs write `--tool-profile coding` (29 tools) into each client config. Existing entries that already specify a profile keep it; existing entries without `--tool-profile` keep their implicit `full` behavior and print a note, so re-installing never silently reduces tools. Pass `--tool-profile coding` or `--tool-profile full` to switch a client explicitly. Starting the server directly with `allbrain start` still defaults to `full`. See the [tool profiles table in the README](../README.md#tool-profiles) for the profile list.
+
+### Lifecycle hooks
+
+`allbrain install --hooks` (or `-Hooks` on Windows, `--hooks` on macOS and Linux) installs IDE lifecycle hooks for Claude Code, Cursor and Codex:
+
+- **Claude Code** merges command hooks into `<project>/.claude/settings.json`, keeps unrelated settings and hooks, and writes a `.bak` backup first. The entries are `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`, and every command runs `allbrain hook <event> --claude`. In this Claude mode the hook reads the event JSON from stdin and answers with Claude Code hook JSON: it keeps one hook session per Claude session, shows open tasks at session start, checks the edit tools `Edit|Write|MultiEdit|NotebookEdit` against path locks before an edit and records them as `file_modified` afterwards, lets `Stop` ask the agent once to save its task when an edited turn has no task record (it never closes the session there), and closes the session with its summary at `SessionEnd`.
+- **Cursor** and **Codex** receive a template under `<project>/.allbrain/hooks/<client>-hooks.json`; the installer leaves their settings untouched.
+
+Hooks installed by an older version used the generic command without `--claude` and had no `SessionEnd` entry, so they started no open tasks, shared one session row and closed it at every turn. Existing users must run the hook installation again, for example `allbrain install --claude --hooks` (or `.\scripts\install-mcp.ps1 -Claude -Hooks`, `./scripts/install-mcp.sh --claude --hooks`). Re-installing replaces the old AllBrain entries and keeps your own hooks.
+
+A hook never blocks the agent when the database is locked or unusable. Hook runs share one short database wait budget of about 5 seconds in total instead of the server's 30-second busy timeout; when the database still cannot be used, every hook (with and without `--claude`) prints the neutral JSON answer of its event, writes one short line to stderr without stored text, SQL or a traceback, and exits with code 0. Usage errors such as an unknown hook event still exit with code 2. A `Stop` hook never blocks because its database could not be read. `allbrain uninstall` also removes these hooks and the Cursor/Codex template files again, keeping foreign hooks and the rest of `.allbrain`; see the [uninstall guide](uninstall.md#remove-lifecycle-hooks).
 
 For another standards-compliant MCP client, use this universal stdio server entry and substitute absolute paths:
 

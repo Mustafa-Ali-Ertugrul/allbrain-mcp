@@ -23,7 +23,7 @@ from allbrain.events import EventType
 from allbrain.models.schemas import UserInputError
 from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 from allbrain.security.quarantine import is_effectively_quarantined
-from allbrain.security.redaction import sanitize_payload
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage import BrainRepository, init_db
 from allbrain.storage.collab_repository import VALID_APPROVAL_DECISIONS, VALID_APPROVAL_STATUSES
 from allbrain.storage.database import resolve_engine
@@ -386,7 +386,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_cors_headers()
         self._send_security_headers()
         self.end_headers()
-        self.wfile.write(json.dumps(data, default=str, indent=2).encode())
+        self.wfile.write(json.dumps(sanitize_payload(data), default=str, indent=2).encode())
 
     def _send_security_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -631,6 +631,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         handler(body or {})
 
     def do_OPTIONS(self) -> None:
+        self._guarded(self._route_options)
+
+    def _route_options(self) -> None:
         """CORS preflight: grant GET/POST + Authorization/Content-Type only to allowlisted origins."""
         self.send_response(204)
         if self._send_cors_headers():
@@ -909,6 +912,9 @@ def _redacted_event(event: Any) -> dict[str, Any]:
     """Dump an event; rows written before redaction existed can still hold secrets."""
     data = event.model_dump(mode="json")
     data["payload"] = sanitize_payload(data.get("payload"))
+    for key in ("task_hint", "file_path"):
+        if isinstance(data.get(key), str):
+            data[key] = sanitize_text(data[key])
     return data
 
 

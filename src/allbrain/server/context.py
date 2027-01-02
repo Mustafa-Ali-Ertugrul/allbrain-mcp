@@ -17,10 +17,29 @@ if TYPE_CHECKING:
     from allbrain.storage.repository import BrainRepository
 
 
+class GitState:
+    """Git bookkeeping of one active session, replaced as a whole when the session changes."""
+
+    __slots__ = ("session_id", "baseline", "recorded", "started")
+
+    def __init__(
+        self,
+        session_id: int | None = None,
+        baseline: dict[str, Any] | None = None,
+        recorded: set[tuple[str | None, str | None, str | None]] | None = None,
+        started: bool = False,
+    ) -> None:
+        self.session_id = session_id
+        self.baseline = baseline
+        self.recorded = recorded
+        self.started = started
+
+
 class BrainContext:
     """Thread-safe brain execution context.
 
-    Every mutable attribute is guarded by ``_session_lock`` (RLock).
+    Every mutable attribute is guarded by ``_session_lock`` (RLock); it is a
+    leaf lock, so no database, git or other lock is taken while it is held.
     ``repository`` is read-only.  Immutable-after-init attributes
     (``project_path``, ``server_instance_id``, ``central_audit_enabled``,
     ``auto_snapshot_threshold``, ``snapshot_check_interval``,
@@ -46,10 +65,16 @@ class BrainContext:
         # ── thread synchronisation (must be created first) ──
         self.__dict__["_session_lock"] = threading.RLock()
         self.__dict__["_count_lock"] = threading.Lock()
+        self.__dict__["_session_create_lock"] = threading.Lock()
+        self.__dict__["_session_init_lock"] = threading.Lock()
+        self.__dict__["_git_record_lock"] = threading.RLock()
+        self.__dict__["_touch_lock"] = threading.Lock()
+        self.__dict__["_last_touch_at"]: dict[int, float] = {}
 
         # ── backing fields for property-backed attributes ──
         self.__dict__["_repository"] = repository
         self.__dict__["_active_session"] = active_session
+        self.__dict__["_git_state"] = GitState(active_session.id if active_session is not None else None)
 
         # Immutable-after-init attributes (plain, never mutated outside __init__).
         self.project_path = project_path
@@ -64,8 +89,6 @@ class BrainContext:
         self.__dict__["_agent_name"] = resolved_agent_name
         self.__dict__["_client_name"] = client_name
         self.__dict__["_client_version"] = client_version
-        self.__dict__["_git_baseline"]: dict[str, Any] | None = None
-        self.__dict__["_recorded_git_keys"]: set[tuple[str | None, str | None, str | None]] | None = None
         self.__dict__["_event_count"]: int = 0
         # ── promoted_ids cache (invalidated on each save_event) ──
         self.__dict__["_promoted_ids"]: set[str] | None = None
@@ -75,6 +98,7 @@ class BrainContext:
         self.__dict__["_last_cleanup_at"]: str | None = None
         self.__dict__["_last_cleanup_reconciled"]: int = 0
         self.__dict__["_last_cleanup_deleted"]: int = 0
+        self.__dict__["_failure_counts"]: dict[str, int] = {}
 
     # ── properties ──
 
@@ -94,8 +118,7 @@ class BrainContext:
         """Set the current active session (thread-safe, locked)."""
         with self._session_lock:
             self._active_session = value
-            self._recorded_git_keys = None
-            self._git_baseline = None
+            self._git_state = GitState(value.id if value is not None else None)
             self._promoted_ids = None
             self._promoted_ids_version = 0
 
@@ -145,12 +168,12 @@ class BrainContext:
     def git_baseline(self) -> dict[str, Any] | None:
         """Git fingerprint baseline (thread-safe)."""
         with self._session_lock:
-            return self._git_baseline
+            return self._git_state.baseline
 
     @git_baseline.setter
     def git_baseline(self, value: dict[str, Any] | None) -> None:
         with self._session_lock:
-            self._git_baseline = value
+            self._git_state.baseline = value
 
     # ── public methods ──
 
@@ -164,25 +187,35 @@ class BrainContext:
     def ensure_active_session(self) -> Any:
         """Return active session; create outside the lock to avoid holding it on DB I/O."""
         with self._session_lock:
-            if self._active_session is not None:
-                return self._active_session
-            project_path = self.project_path
-            agent_name = self._agent_name
-            server_instance_id = self.server_instance_id
-            client_name = self._client_name
-            client_version = self._client_version
-        # DB write outside lock (SQLite busy_timeout serializes writers).
-        created = self._repository.create_session(
-            project_path=project_path,
-            agent_name=agent_name,
-            server_instance_id=server_instance_id,
-            client_name=client_name,
-            client_version=client_version,
-        )
-        with self._session_lock:
-            if self._active_session is None:
-                self._active_session = created
-            return self._active_session
+            session = self._active_session
+            if session is not None:
+                if session.status == "active":
+                    return session
+                self.active_session = None
+        with self._session_create_lock:
+            with self._session_lock:
+                session = self._active_session
+                if session is not None and session.status == "active":
+                    return session
+                project_path = self.project_path
+                agent_name = self._agent_name
+                server_instance_id = self.server_instance_id
+                client_name = self._client_name
+                client_version = self._client_version
+            # DB write outside lock (SQLite busy_timeout serializes writers).
+            created = self._repository.create_session(
+                project_path=project_path,
+                agent_name=agent_name,
+                server_instance_id=server_instance_id,
+                client_name=client_name,
+                client_version=client_version,
+            )
+            with self._session_lock:
+                session = self._active_session
+                if session is None or session.status != "active":
+                    self.active_session = created
+                    return created
+                return session
 
     def increment_and_check_event_count(self) -> bool:
         with self._count_lock:
@@ -231,3 +264,15 @@ class BrainContext:
             self._last_cleanup_at = utc_now().isoformat()
             self._last_cleanup_reconciled = int(reconciled)
             self._last_cleanup_deleted = int(deleted)
+
+    def note_failure(self, kind: str, *, log_every: int = 100) -> tuple[int, bool]:
+        """Count a best-effort failure and say whether it should be logged now (thread-safe)."""
+        with self._count_lock:
+            count = self._failure_counts.get(kind, 0) + 1
+            self._failure_counts[kind] = count
+            return count, (count == 1 or count % log_every == 0)
+
+    def failure_counts(self) -> dict[str, int]:
+        """Snapshot of best-effort failure counters for this process (thread-safe)."""
+        with self._count_lock:
+            return dict(self._failure_counts)

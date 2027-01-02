@@ -8,6 +8,7 @@ from typing import Any
 from sqlmodel import Session as DbSession
 from typer.testing import CliRunner
 
+from allbrain.cli import _hooks as cli_hooks
 from allbrain.cli import main as cli_main
 from allbrain.events import EventType
 from allbrain.models.entities import Event
@@ -246,7 +247,7 @@ def test_scope_block_kept_when_prompt_names_only_one_completed_task(tmp_path: Pa
 
 
 def _stale_text(files: str = '"parser.py"') -> str:
-    return cli_main._CLAUDE_STALE_READ_REASON.format(files=files)
+    return cli_hooks._CLAUDE_STALE_READ_REASON.format(files=files)
 
 
 def _record_other_change(db_file: Path, project: Path, file_path: str = "parser.py") -> None:
@@ -267,7 +268,7 @@ def test_stop_combines_edit_without_record_and_stale_read(tmp_path: Path) -> Non
     data = _stop(db_file, project, transcript)
 
     assert data["decision"] == "block"
-    assert data["reason"] == f"1) {cli_main._CLAUDE_STOP_REASON}\n\n2) {_stale_text()}"
+    assert data["reason"] == f"1) {cli_hooks._CLAUDE_STOP_REASON}\n\n2) {_stale_text()}"
 
 
 def test_stop_stale_read_alone_is_the_only_reason(tmp_path: Path) -> None:
@@ -292,7 +293,7 @@ def test_stop_edit_alone_is_the_only_reason(tmp_path: Path) -> None:
 
     data = _stop(db_file, project, transcript)
 
-    assert data == {"decision": "block", "reason": cli_main._CLAUDE_STOP_REASON}
+    assert data == {"decision": "block", "reason": cli_hooks._CLAUDE_STOP_REASON}
 
 
 def test_stop_combines_scope_and_stale_read(tmp_path: Path) -> None:
@@ -338,4 +339,4 @@ def test_stop_edit_kept_when_stale_read_db_fails(tmp_path: Path, monkeypatch: An
 
     monkeypatch.setattr(cli_main, "resolve_engine", broken_engine)
 
-    assert _stop(db_file, project, transcript) == {"decision": "block", "reason": cli_main._CLAUDE_STOP_REASON}
+    assert _stop(db_file, project, transcript) == {"decision": "block", "reason": cli_hooks._CLAUDE_STOP_REASON}

@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from allbrain.models.schemas import ToolResult, UserInputError
-from allbrain.security.redaction import sanitize_text, sanitize_valerr_msg
+from allbrain.security.redaction import redact_strings, sanitize_text, sanitize_valerr_msg
 
 try:
     from allbrain.security.rate_limit import RateLimitError
@@ -72,12 +72,26 @@ def _is_database_busy(exc: Exception) -> bool:
     return type(exc).__name__ == "OperationalError" and "database is locked" in str(exc)
 
 
+def cache_project_lookups(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Reuse project path and row lookups for the duration of one tool call."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from allbrain.storage.project_repository import project_lookup_cache
+
+        with project_lookup_cache():
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
 def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
     """Standardize error handling for all MCP tool implementations.
 
     Catches common exceptions and converts them to ToolResult with
     appropriate error messages. Sanitizes ValidationError messages
-    to prevent information leakage.
+    to prevent information leakage. Credentials in the text of an answer are
+    masked here, once for every tool: rows of older versions can hold them.
 
     Usage:
         @handle_tool_errors
@@ -99,7 +113,9 @@ def handle_tool_errors(func: Callable[..., ToolResult]) -> Callable[..., ToolRes
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> ToolResult:
         try:
-            return func(*args, **kwargs)
+            result = func(*args, **kwargs)
+            texts = {name: value for name, value in result if name not in ("ok", "error_code")}
+            return result.model_copy(update=redact_strings(texts))
         except Exception as exc:
             mapped = _client_error_result(exc)
             if mapped is not None:

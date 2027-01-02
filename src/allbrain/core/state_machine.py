@@ -73,7 +73,12 @@ class StateMachine:
         EventType.TASK_CREATED: "_apply_task_created",
         EventType.TASK_STARTED: "_apply_task_started",
         EventType.TASK_COMPLETED: "_apply_task_completed",
-        EventType.TASK_FAILED: "_apply_failure",
+        EventType.TASK_FAILED: "_apply_task_failed",
+        EventType.TASK_ASSIGNED: "_apply_task_unblocked",
+        EventType.TASK_REQUEUED: "_apply_task_unblocked",
+        EventType.LEASE_ACQUIRED: "_apply_task_unblocked",
+        EventType.LEASE_EXPIRED: "_apply_task_unblocked",
+        EventType.QUEUE_ITEM_DEQUEUED: "_apply_task_unblocked",
         EventType.TASK_UPDATED: "_apply_task_updated",
         EventType.TASK_DELETED: "_apply_task_deleted",
         EventType.FILE_MODIFIED: "_apply_file_modified",
@@ -217,6 +222,16 @@ class StateMachine:
         file_path = event.file_path or event.payload.get("file_path") or event.payload.get("file")
         if isinstance(file_path, str) and file_path:
             self._mark_working_file(file_path)
+
+    def _apply_task_unblocked(self, event: EventRead) -> None:
+        """Work on the task goes on, or it ended in another way: it no longer waits for its blocker."""
+        task_id = event.payload.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            self._clear_task_blockers(keys={f"id:{task_id}"}, labels=set())
+
+    def _apply_task_failed(self, event: EventRead) -> None:
+        self._apply_task_unblocked(event)
+        self._apply_failure(event)
 
     def _apply_failure(self, event: EventRead) -> None:
         self.state.failures.append(event.payload)

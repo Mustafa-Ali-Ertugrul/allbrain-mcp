@@ -311,9 +311,10 @@ def test_finalize_does_not_duplicate_summary_after_external_reconcile(tmp_path: 
         db.add(stored)
         db.commit()
 
-    reconciled = reconcile_stale_sessions(context, stale_after_seconds=120)
+    # Another process reconciles the session; this context still thinks it is active.
+    other = BrainContext(repository=context.repository, project_path=context.project_path, agent_name="other")
+    reconciled = reconcile_stale_sessions(other, stale_after_seconds=120)
     assert len(reconciled) == 1
-    # The zombie's in-memory copy still reads "active".
     assert context.active_session is not None
     assert context.active_session.status == "active"
 

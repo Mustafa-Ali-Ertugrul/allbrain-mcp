@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+import allbrain.install as installer
 from allbrain.install import (
     allbrain_server,
     backup_config_file,
@@ -50,6 +53,30 @@ def test_mcp_json_install_does_not_silently_overwrite(tmp_path: Path) -> None:
 def test_backup_config_file_noop_when_missing(tmp_path: Path) -> None:
     missing = tmp_path / ".mcp.json"
     assert backup_config_file(missing, dry_run=False) is None
+
+
+def test_backup_config_file_reports_success_only_after_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / ".mcp.json"
+    path.write_text("{}", encoding="utf-8")
+    real_copy = installer.shutil.copy2
+
+    def fail_copy(_source: Path, _target: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(installer.shutil, "copy2", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        backup_config_file(path, dry_run=False)
+    assert "Backed up" not in capsys.readouterr().out
+
+    monkeypatch.setattr(installer.shutil, "copy2", real_copy)
+    backup = backup_config_file(path, dry_run=True)
+    out = capsys.readouterr().out
+    assert backup == path.with_name(".mcp.json.bak")
+    assert f"  Would backup {path} -> {backup}" in out
+    assert "Backed up" not in out
+    assert not backup.exists()
 
 
 def test_write_mcp_json_hash_creates_parent(tmp_path: Path) -> None:

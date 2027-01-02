@@ -88,12 +88,10 @@ def path_is_allowed(project_path: str | Path | None, roots: list[Path] | None = 
 
 
 def assert_path_still_allowed(project_path: str | Path | None) -> str:
-    """Re-check containment immediately before a file open.
+    """Alias of :func:`canonicalize_project_path` kept for import compatibility.
 
-    Known Limitation: TOCTOU on Windows symlinks — a path can still change
-    between this check and a subsequent open() if an attacker races a
-    reparse-point swap. Prefer opening via O_NOFOLLOW-equivalent APIs where
-    available; this second check only shrinks the race window.
+    It checks containment only at the moment it is called; no source call site
+    uses it as a re-check before a file open.
     """
     return canonicalize_project_path(project_path)
 

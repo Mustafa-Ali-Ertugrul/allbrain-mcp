@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from allbrain.orchestrator.task_state import task_last_activity, task_priority
+from allbrain.orchestrator.task_state import split_goal, task_last_activity, task_priority
+from allbrain.security.redaction import mask_before_cut
 
 _SLIM_LIST_CAP = 20
 _SLIM_FILES_CAP = 30
 _SLIM_TASKS_CAP = 25
 _SLIM_CONFLICTS_CAP = 10
+_RECENT_CONFLICT_ACTIONS = frozenset({"manual_conflict_review", "resolve_conflict"})
+_STALE_TASK_DAYS = 7
+_STALE_TASKS_CAP = 5
 
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "deleted"})
 _RECOVERY_TASK_STATUSES = frozenset({"blocked", "failed"})
@@ -66,14 +71,63 @@ def canonical_task_labels(task_view: dict[str, Any], task_ids: list[str]) -> lis
 
 def _without_next(label: Any) -> Any:
     """Drop the ``| next:`` part of a finished task's goal; that step is history."""
-    return label.partition("| next:")[0].strip() or label if isinstance(label, str) else label
+    return split_goal(label)[0] or label
 
 
-def _next_from_goal(goal: str) -> str | None:
-    """Return the text after the last ``| next:`` marker in a task goal, if any."""
-    _, marker, tail = goal.rpartition("| next:")
-    tail = tail.strip()
-    return tail if marker and tail else None
+def shorten(text: Any, limit: int) -> Any:
+    """Cut a text to ``limit`` characters, ending in ``…``; other values stay as they are."""
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    return f"{mask_before_cut(text, limit - 1)}…"
+
+
+def _task_by_id(tasks: dict[str, Any], task_id: Any) -> Any:
+    return tasks.get(task_id) if isinstance(task_id, str) else None
+
+
+def _idle_time(task: Any, now: datetime) -> timedelta:
+    """Return the time since the task's last event; zero when its date cannot be used."""
+    try:
+        last = datetime.fromisoformat(task_last_activity(task)[0])
+    except (AttributeError, ValueError):
+        return timedelta()
+    return now - (last if last.tzinfo else last.replace(tzinfo=UTC))
+
+
+def stale_open_tasks(tasks: dict[str, Any], open_ids: list[str], now: datetime) -> list[dict[str, Any]]:
+    """Return the open tasks nobody touched for a week or more, longest idle first."""
+    idle = {task_id: _idle_time(tasks.get(task_id), now) for task_id in open_ids}
+    return [
+        {"task_id": task_id, "idle_days": idle[task_id].days}
+        for task_id in sorted(idle, key=lambda task_id: idle[task_id], reverse=True)
+        if idle[task_id].days >= _STALE_TASK_DAYS
+    ]
+
+
+def _stale_task_fields(task_view: dict[str, Any], open_ids: list[str], now: datetime) -> dict[str, Any]:
+    stale = stale_open_tasks(task_view.get("tasks") or {}, open_ids, now)
+    return {"stale_open_tasks": stale[:_STALE_TASKS_CAP], "stale_open_task_count": len(stale)} if stale else {}
+
+
+def build_resume_point(task: Any) -> dict[str, Any] | None:
+    """Return what the next agent needs to continue ``task``: goal, next step, last progress and handoff."""
+    if not isinstance(task, dict) or task.get("status") in _STALE_QUEUE_TASK_STATUSES:
+        return None
+    goal, step = split_goal(task.get("goal"))
+    progress = task.get("progress") or {}
+    blocked = task.get("blocked_reason") if task.get("status") == "blocked" else None
+    point = {
+        "goal": shorten(goal, 300),
+        "status": task.get("status"),
+        "owner": task.get("owner"),
+        "blocked_reason": shorten(blocked.strip(), 400) if isinstance(blocked, str) else None,
+        "next_step": shorten(step, 500),
+        "progress": progress.get("text"),
+        "progress_by": progress.get("by"),
+        "progress_at": progress.get("at"),
+        "handoff": task.get("last_handoff"),
+    }
+    return {"task_id": task.get("task_id"), **{key: value for key, value in point.items() if value}}
 
 
 def canonical_task_items(
@@ -88,7 +142,7 @@ def canonical_task_items(
     for task_id, label in zip(task_ids, canonical_task_labels(task_view, task_ids), strict=True):
         item: dict[str, Any] = {"task_id": task_id, "goal": label}
         if with_next:
-            item["next"] = _next_from_goal(label)
+            item["next"] = split_goal(label)[1]
         items.append(item)
     return items
 
@@ -343,7 +397,7 @@ def aligned_decision_view(
 
 
 def apply_canonical_task_view(
-    resume: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any]
+    resume: dict[str, Any], task_view: dict[str, Any], metrics: dict[str, Any], *, now: datetime | None = None
 ) -> dict[str, Any]:
     """Overlay the reducer-owned task counts and arrays on a resume payload.
 
@@ -361,7 +415,7 @@ def apply_canonical_task_view(
     an unrelated open task never hides work that is waiting on a decision.
     """
     if not has_canonical_tasks(task_view):
-        return resume
+        return {**resume, "resume_point": None}
     counts = canonical_task_counts(task_view)
     open_ids = canonical_open_task_ids(task_view)
     completed_ids = canonical_completed_task_ids(task_view)
@@ -376,6 +430,8 @@ def apply_canonical_task_view(
         "open_task_items": canonical_task_items(task_view, open_ids, with_next=True),
         "invalid_open_task_ids": [task_id for task_id in open_ids if task_id not in valid_ids],
         "completed_items": canonical_task_items(task_view, completed_ids),
+        "resume_point": None,
+        **_stale_task_fields(task_view, open_ids, now or datetime.now(UTC)),
     }
     global_view = updated.get("global_view")
     if isinstance(global_view, dict):
@@ -387,19 +443,30 @@ def apply_canonical_task_view(
         }
         updated["global_view"] = global_view
 
-    conflict_view = updated.get("conflict_view")
-    if isinstance(conflict_view, dict) and int(conflict_view.get("count") or 0) > 0:
-        return updated
+    tasks = task_view.get("tasks") or {}
     blocked = updated.get("blocked")
     if isinstance(blocked, list) and blocked:
+        # "Resolve blockers first": describe the task that was blocked last.
+        blocked_ids = [blocker.get("task_id") for blocker in reversed(blocked) if isinstance(blocker, dict)]
+        points = (build_resume_point(_task_by_id(tasks, task_id)) for task_id in blocked_ids)
+        updated["resume_point"] = next((point for point in points if point), None)
+        return updated
+    decision = updated.get("decision_view") if isinstance(updated.get("decision_view"), dict) else {}
+    if decision.get("required_action") in _RECENT_CONFLICT_ACTIONS:
+        candidate = select_next_open_task(task_view) or select_recoverable_task(task_view)
+        if candidate is not None:
+            updated["resume_point"] = build_resume_point(candidate)
         return updated
     if not open_ids:
+        candidate = select_recoverable_task(task_view)
+        if candidate is not None:
+            updated["resume_point"] = build_resume_point(candidate)
         return updated
 
-    decision = updated.get("decision_view") if isinstance(updated.get("decision_view"), dict) else {}
     aligned = aligned_decision_view(decision, task_view, metrics)
     updated["decision_view"] = aligned
     updated["next_step"] = aligned.get("next_step")
+    updated["resume_point"] = build_resume_point(_task_by_id(tasks, aligned.get("task_id")))
     if isinstance(global_view, dict):
         global_view["next_step"] = aligned.get("next_step")
     return updated
@@ -453,6 +520,8 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
     git_slim: dict[str, Any] | None = None
     if isinstance(git, dict):
         git_slim = {key: git[key] for key in ("branch", "head", "is_repo") if key in git}
+        if git.get("complete") is False:
+            git_slim["complete"] = False
     decision = data.get("decision_view") if isinstance(data.get("decision_view"), dict) else {}
     conflict = data.get("conflict_view") if isinstance(data.get("conflict_view"), dict) else {}
     conflict_slim = _cap_conflict_view(conflict)
@@ -486,12 +555,14 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
         "open_tasks": open_tasks,
         "open_tasks_truncated": isinstance(open_tasks_source, list) and len(open_tasks_source) > len(open_tasks),
         **tasks,
+        **{key: data[key] for key in ("stale_open_tasks", "stale_open_task_count") if key in data},
         "completed": completed,
         "completed_truncated": isinstance(completed_source, list) and len(completed_source) > len(completed),
         "blocked": _newest(data.get("blocked"), _SLIM_LIST_CAP),
         "failures": _newest(data.get("failures"), _SLIM_LIST_CAP),
         "working_files": _newest(data.get("working_files"), _SLIM_FILES_CAP),
         "next_step": data.get("next_step") or decision.get("next_step"),
+        "resume_point": data.get("resume_point"),
         "conflict_count": int(conflict.get("count") or 0),
         "conflict_view": conflict_slim,
         "git": git_slim,
@@ -499,16 +570,29 @@ def slim_resume_view(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _cap_conflict_view(conflict: dict[str, Any]) -> dict[str, Any]:
-    """Cap ``conflict_view['conflicts']`` to the top ``_SLIM_CONFLICTS_CAP`` entries."""
+    """Keep the newest ``_SLIM_CONFLICTS_CAP`` conflicts in ``conflict_view``."""
     conflicts = conflict.get("conflicts")
     if not isinstance(conflicts, list) or len(conflicts) <= _SLIM_CONFLICTS_CAP:
         return conflict
+    newest = sorted(enumerate(conflicts), key=lambda item: (_conflict_at(item[1]), item[0]))[-_SLIM_CONFLICTS_CAP:]
     return {
         **conflict,
-        "conflicts": conflicts[:_SLIM_CONFLICTS_CAP],
+        "conflicts": [item for _index, item in newest],
         "truncated": True,
         "total_conflicts": len(conflicts),
     }
+
+
+def _conflict_at(conflict: Any) -> datetime:
+    at = conflict.get("at") if isinstance(conflict, dict) else None
+    if isinstance(at, str):
+        try:
+            at = datetime.fromisoformat(at)
+        except ValueError:
+            at = None
+    if not isinstance(at, datetime):
+        return datetime.min.replace(tzinfo=UTC)
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
 
 
 def slim_intent_view(result: dict[str, Any]) -> dict[str, Any]:

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from allbrain.cli import _hooks as cli_hooks
 from allbrain.cli import main as cli_main
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
@@ -492,13 +493,13 @@ def test_plain_pre_edit_with_project_at_root_supports_cwd_and_root_relative(
 def test_candidate_lock_paths_explicit_base_dir_excludes_raw_candidate(tmp_path: Path) -> None:
     root, sub = _make_repo(tmp_path)
 
-    assert cli_main._candidate_lock_paths("app.py", root, base_dir=sub) == ["src/pkg/app.py"]
-    assert cli_main._candidate_lock_paths("../other.py", root, base_dir=sub) == ["src/other.py"]
-    assert cli_main._candidate_lock_paths(str(sub / "app.py"), root, base_dir=sub) == ["src/pkg/app.py"]
-    assert cli_main._candidate_lock_paths(str(tmp_path / "outside.py"), root, base_dir=sub) == []
-    assert cli_main._candidate_lock_paths("../../../outside.py", root, base_dir=sub) == []
-    assert cli_main._candidate_lock_paths("~/outside.py", root, base_dir=sub) == []
-    assert cli_main._candidate_lock_paths("src/pkg/app.py", root, base_dir=None) == ["src/pkg/app.py"]
+    assert cli_hooks._candidate_lock_paths("app.py", root, base_dir=sub) == ["src/pkg/app.py"]
+    assert cli_hooks._candidate_lock_paths("../other.py", root, base_dir=sub) == ["src/other.py"]
+    assert cli_hooks._candidate_lock_paths(str(sub / "app.py"), root, base_dir=sub) == ["src/pkg/app.py"]
+    assert cli_hooks._candidate_lock_paths(str(tmp_path / "outside.py"), root, base_dir=sub) == []
+    assert cli_hooks._candidate_lock_paths("../../../outside.py", root, base_dir=sub) == []
+    assert cli_hooks._candidate_lock_paths("~/outside.py", root, base_dir=sub) == []
+    assert cli_hooks._candidate_lock_paths("src/pkg/app.py", root, base_dir=None) == ["src/pkg/app.py"]
 
 
 def test_plain_pre_edit_from_subfolder_allows_same_name_file_in_subfolder(tmp_path: Path) -> None:

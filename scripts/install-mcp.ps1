@@ -16,6 +16,9 @@ param(
     [switch]$Verify,
     [switch]$DryRun,
     [switch]$Force,
+    [switch]$Hooks,
+    [switch]$Portable,
+    [string]$ToolProfile,
     [string]$Project,
     [string]$DbPath
 )
@@ -43,6 +46,9 @@ if ($Isolate) { $argsList += '--isolate' }
 if ($Verify) { $argsList += '--verify' }
 if ($DryRun) { $argsList += '--dry-run' }
 if ($Force) { $argsList += '--force' }
+if ($Hooks) { $argsList += '--hooks' }
+if ($Portable) { $argsList += '--portable' }
+if ($ToolProfile) { $argsList += @('--tool-profile', $ToolProfile) }
 if ($DbPath) { $argsList += @('--db-path', $DbPath) }
 if ($Project) { $argsList += @('--project', $Project) }
 

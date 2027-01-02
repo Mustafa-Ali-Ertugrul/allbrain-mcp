@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from typer.testing import CliRunner
 
+from allbrain.cli import _hooks as cli_hooks
 from allbrain.cli import main as cli_main
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
@@ -91,7 +93,7 @@ def test_changes_older_than_window_are_ignored(tmp_path: Path, monkeypatch: Any)
     db_file, project = _setup(tmp_path)
     _edit(db_file, project, "sess-a", "parser.py")
     later = datetime.now(UTC) + timedelta(minutes=16)
-    monkeypatch.setattr(cli_main, "_claude_now", lambda: later)
+    monkeypatch.setattr(cli_hooks, "_claude_now", lambda: later)
 
     assert _pre(db_file, project, "sess-b", "README.md") == {}
 
@@ -143,8 +145,8 @@ def test_exception_path_returns_empty_and_exit_zero(tmp_path: Path, monkeypatch:
     def boom(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("simulated failure")
 
-    monkeypatch.setattr(cli_main, "_claude_pre_edit", boom)
-    monkeypatch.setattr(cli_main, "_claude_post_tool", boom)
+    monkeypatch.setattr(cli_hooks, "_claude_pre_edit", boom)
+    monkeypatch.setattr(cli_hooks, "_claude_post_tool", boom)
 
     assert _pre(db_file, project, "sess-b", "README.md") == {}
     assert _edit(db_file, project, "sess-a", "parser.py") == {}
@@ -240,7 +242,7 @@ def test_lock_check_failure_fails_open_and_logs(tmp_path: Path, monkeypatch: Any
     def boom(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("simulated lock failure")
 
-    monkeypatch.setattr(cli_main, "_lock_conflicts", boom)
+    monkeypatch.setattr(cli_hooks, "_lock_conflicts", boom)
     result = runner.invoke(
         cli_main.app,
         ["hook", "pre-edit", "--claude", "--db-path", str(db_file)],
@@ -250,3 +252,27 @@ def test_lock_check_failure_fails_open_and_logs(tmp_path: Path, monkeypatch: Any
     assert result.exit_code == 0
     assert json.loads(result.stdout) == {}
     assert "lock check failed" in result.stderr
+
+
+def test_pre_edit_reports_only_the_first_warning_when_lock_check_and_heartbeat_fail(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    db_file, project = _setup(tmp_path)
+
+    def locked(*_args: Any, **_kwargs: Any) -> Any:
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorname = "SQLITE_BUSY"
+        raise exc
+
+    monkeypatch.setattr(cli_hooks, "_lock_conflicts", locked)
+    monkeypatch.setattr(cli_hooks.BrainRepository, "touch_session", locked)
+    result = runner.invoke(
+        cli_main.app,
+        ["hook", "pre-edit", "--claude", "--db-path", str(db_file)],
+        input=json.dumps(_tool_payload("PreToolUse", "sess-b", project, "Edit", "parser.py")),
+    )
+
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {}
+    assert lines == ["allbrain hook pre-edit: lock check failed: database is locked"]

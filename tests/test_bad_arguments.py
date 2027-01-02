@@ -254,7 +254,8 @@ def test_a_long_replay_keeps_its_end_state_and_drops_old_frames():
     started = time.process_time()
     replay = EventReplayEngine().replay(events)
     assert time.process_time() - started < 20
-    assert len(replay["final_state"]["tasks"]) == 3000
+    # Only task events make a task; the other 2,000 events merely mention one.
+    assert len(replay["final_state"]["tasks"]) == 1000
     assert replay["frames"][-1]["cursor"] == 3000
     assert len(replay["frames"]) + replay["frames_omitted"] == 3000
     assert len(json.dumps(replay["frames"])) < 2_100_000

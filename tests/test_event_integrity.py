@@ -10,6 +10,7 @@ from allbrain.events.integrity import (
     attach_integrity_hash,
     compute_integrity_hash,
     extract_integrity_hash,
+    extract_row_digest,
     verify_hash_chain,
 )
 from allbrain.storage.database import create_engine_for_path, init_db
@@ -102,10 +103,16 @@ def test_append_event_attaches_integrity_hash(tmp_path: Path) -> None:
         payload={"ok": True},
     )
     payload = json.loads(event.payload_json)
-    assert extract_integrity_hash(payload) == compute_integrity_hash(GENESIS, {"ok": True})
+    assert extract_integrity_hash(payload) == compute_integrity_hash(GENESIS, payload)
+    assert extract_row_digest(payload)
     assert "_meta" in payload
     assert "integrity_hash" not in payload  # nested under _meta, not top-level
     # Public EventRead must not expose storage integrity metadata
     public = repo.list_events(project_path=project, limit=1)[0]
     assert "integrity_hash" not in public.payload
+    assert "row_digest" not in public.payload
     assert "_meta" not in public.payload or "integrity_hash" not in public.payload.get("_meta", {})
+    assert "_meta" not in public.payload or "row_digest" not in public.payload.get("_meta", {})
+    public_event = repo.get_event(event.id)
+    assert public_event is not None
+    assert "row_digest" not in public_event.payload

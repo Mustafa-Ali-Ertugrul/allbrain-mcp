@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
+import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -94,12 +95,12 @@ def _script_directory() -> ScriptDirectory:
     return ScriptDirectory.from_config(config)
 
 
-def _create_readonly_engine(path: Path, uri: str | None = None) -> Engine:
+def _create_readonly_engine(path: Path, uri: str | None = None, *, timeout: float = 5) -> Engine:
     """Return an engine whose connections open *path* read-only, by *uri* when it was already chosen."""
     target = uri or _sqlite_readonly_uri(str(path))
 
     def _connect() -> sqlite3.Connection:
-        return sqlite3.connect(target, uri=True, timeout=5)
+        return sqlite3.connect(target, uri=True, timeout=timeout)
 
     return create_engine(URL.create("sqlite", database=str(path)), creator=_connect, poolclass=NullPool)
 
@@ -198,9 +199,11 @@ def _inspect_snapshot(
     )
 
 
-def _read_once(uri: str, base: DatabaseReport, script_dir: ScriptDirectory, verify_chain: bool) -> DatabaseReport:
+def _read_once(
+    uri: str, base: DatabaseReport, script_dir: ScriptDirectory, verify_chain: bool, *, timeout: float = 5
+) -> DatabaseReport:
     """Inspect the database at *uri* over one connection and one read transaction."""
-    engine = _create_readonly_engine(Path(base.db_path), uri)
+    engine = _create_readonly_engine(Path(base.db_path), uri, timeout=timeout)
     readable = replace(base, readable=True)
     try:
         with engine.connect() as connection:
@@ -239,7 +242,14 @@ def _file_state(path: Path) -> list[tuple[int, int] | None]:
     return state
 
 
-def _inspect_file(path: Path, base: DatabaseReport, script_dir: ScriptDirectory, verify_chain: bool) -> DatabaseReport:
+def _inspect_file(
+    path: Path,
+    base: DatabaseReport,
+    script_dir: ScriptDirectory,
+    verify_chain: bool,
+    *,
+    wait_seconds: float | None = None,
+) -> DatabaseReport:
     """Inspect an existing file, reading again if it changed under an ``immutable=1`` connection."""
     target = path.resolve()
     wal = Path(f"{target}-wal")
@@ -250,11 +260,15 @@ def _inspect_file(path: Path, base: DatabaseReport, script_dir: ScriptDirectory,
             problems=("The database file is empty, but its -wal file still holds data.",),
             hint=f"Copy {wal} to a safe place before starting AllBrain: SQLite deletes it when it opens the database.",
         )
+    deadline = None if wait_seconds is None else time.monotonic() + max(0.0, wait_seconds)
     for _attempt in range(_MAX_READ_ATTEMPTS):
+        timeout = 5.0 if deadline is None else max(0.0, deadline - time.monotonic())
         before = _file_state(target)
         uri = _sqlite_readonly_uri(str(target))
-        report = _read_once(uri, base, script_dir, verify_chain)
+        report = _read_once(uri, base, script_dir, verify_chain, timeout=timeout)
         if not uri.endswith("immutable=1") or _file_state(target) == before:
+            return report
+        if deadline is not None and time.monotonic() >= deadline:
             return report
     return replace(
         base,
@@ -263,7 +277,12 @@ def _inspect_file(path: Path, base: DatabaseReport, script_dir: ScriptDirectory,
     )
 
 
-def inspect_database(db_path: str | Path, *, verify_chain: bool = False) -> DatabaseReport:
+def inspect_database(
+    db_path: str | Path,
+    *,
+    verify_chain: bool = False,
+    wait_seconds: float | None = None,
+) -> DatabaseReport:
     """Inspect a local SQLite database strictly read-only without mutating it.
 
     Reports what ``init_db`` would do with *db_path* (without migrating,
@@ -293,7 +312,7 @@ def inspect_database(db_path: str | Path, *, verify_chain: bool = False) -> Data
         if not path.is_file():
             problem = f"Database path is not a regular file: {path}"
             return replace(base, problems=(problem,), hint="Pass the path of a SQLite database file.")
-        return _inspect_file(path, base, script_dir, verify_chain)
+        return _inspect_file(path, base, script_dir, verify_chain, wait_seconds=wait_seconds)
     except OSError as exc:
         problem = f"Could not access {path} ({type(exc).__name__})."
         return replace(base, problems=(problem,), hint="Check the path and its permissions.")

@@ -131,10 +131,12 @@ def test_non_ascii_file_names_and_staged_changes_are_reported(tmp_path: Path) ->
 def test_missing_git_program_reads_as_no_information(tmp_path: Path, monkeypatch) -> None:
     Repo.init(tmp_path)
     brain = GitBrain(tmp_path)
-    monkeypatch.setattr(parser_module.subprocess, "run", _no_such_program)
+    monkeypatch.setattr(parser_module.subprocess, "Popen", _no_such_program)
 
     assert brain.build_git_context()["files"] == []
-    assert brain.build_fingerprint()["head"] is None
+    fingerprint = brain.build_fingerprint()
+    assert fingerprint["complete"] is False
+    assert "head" not in fingerprint
 
 
 def _no_such_program(*args, **kwargs):

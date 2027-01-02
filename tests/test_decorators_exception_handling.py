@@ -7,84 +7,15 @@ it silently swallowed legitimate bugs without a traceback. The general
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import pytest
+
+from allbrain.server.tools import decorators as _mod
 
 _DECORATORS_PY = Path(__file__).resolve().parent.parent / "src" / "allbrain" / "server" / "tools" / "decorators.py"
 
 
-def _load_decorators() -> ModuleType:
-    """Import decorators.py directly, bypassing the heavy __init__ chain."""
-    saved: dict[str, object] = {}
-    for name in [
-        "allbrain",
-        "allbrain.models",
-        "allbrain.server",
-        "allbrain.server.tools",
-        "allbrain.server.tools.decorators",
-        "allbrain.security",
-        "allbrain.models.schemas",
-        "allbrain.security.redaction",
-    ]:
-        saved[name] = sys.modules.get(name)
-
-    # Ensure parent packages are importable as namespace packages
-    for name in [
-        "allbrain",
-        "allbrain.models",
-        "allbrain.server",
-        "allbrain.server.tools",
-        "allbrain.security",
-    ]:
-        if name not in sys.modules:
-            sys.modules[name] = ModuleType(name)
-            sys.modules[name].__path__ = []  # type: ignore[attr-defined]
-
-    # Stub out heavy deps that decorators.py needs at import time
-    schemas_mod = ModuleType("allbrain.models.schemas")
-
-    class _ToolResult:
-        def __init__(self, *, ok: bool, data: object = None, error: str = "", error_code: str = ""):
-            self.ok = ok
-            self.data = data
-            self.error = error
-            self.error_code = error_code
-
-    class _UserInputError(Exception):
-        pass
-
-    schemas_mod.ToolResult = _ToolResult  # type: ignore[attr-defined]
-    schemas_mod.UserInputError = _UserInputError  # type: ignore[attr-defined]
-    sys.modules["allbrain.models.schemas"] = schemas_mod
-
-    redaction_mod = ModuleType("allbrain.security.redaction")
-    redaction_mod.sanitize_text = lambda t: t  # type: ignore[attr-defined]
-    redaction_mod.sanitize_valerr_msg = lambda t: t  # type: ignore[attr-defined]
-    sys.modules["allbrain.security.redaction"] = redaction_mod
-
-    spec = importlib.util.spec_from_file_location(
-        "allbrain.server.tools.decorators",
-        str(_DECORATORS_PY),
-    )
-    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-    sys.modules["allbrain.server.tools.decorators"] = mod
-    spec.loader.exec_module(mod)  # type: ignore[union-attr]
-
-    # Restore original modules so other tests get the real implementations
-    for name, original in saved.items():
-        if original is None:
-            sys.modules.pop(name, None)
-        else:
-            sys.modules[name] = original
-
-    return mod
-
-
-_mod = _load_decorators()
 _handle_tool_errors = _mod.handle_tool_errors  # type: ignore[attr-defined]
 _ToolResult = _mod.ToolResult  # type: ignore[attr-defined]
 

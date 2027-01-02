@@ -20,6 +20,7 @@ from pathlib import Path
 from sqlalchemy.engine import Engine
 
 from allbrain.config import SANDBOX_AGENT_ID, SANDBOX_EVENT_TYPE, SANDBOX_SOURCE
+from allbrain.security.redaction import sanitize_text
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
 logger = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ def _shutdown(engine: Engine | None, repository: BrainRepository | None, db_path
     _remove_db_files(db_path, errors)
     if errors:
         for exc in errors:
-            message = f"sandbox cleanup step failed: {exc!r}"
+            message = sanitize_text(f"sandbox cleanup step failed: {exc!r}")
             logger.warning(message)
             print(message, file=sys.stderr)
 

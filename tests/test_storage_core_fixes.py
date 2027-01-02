@@ -123,6 +123,27 @@ def test_open_write_session_takes_the_postgres_lock_instead_of_the_sqlite_lock(
     ]
 
 
+def test_postgres_wait_timeout_is_a_plain_call_sending_each_statement_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    statements: list[str] = []
+
+    class FakeConnection:
+        def exec_driver_sql(self, statement: str) -> None:
+            statements.append(statement)
+
+    class FakeSession:
+        def connection(self) -> FakeConnection:
+            return FakeConnection()
+
+    monkeypatch.setattr(database_module, "_remaining_wait", lambda _engine: 2.5)
+
+    result = database_module._set_postgres_wait_timeout(FakeSession(), object())  # type: ignore[arg-type]
+
+    assert result is None
+    assert statements == ["SET LOCAL lock_timeout = '2500ms'", "SET LOCAL statement_timeout = '2500ms'"]
+
+
 def test_sqlite_write_lock_is_reentrant() -> None:
     with database_module._SQLITE_WRITE_LOCK, database_module._SQLITE_WRITE_LOCK:
         pass
@@ -454,7 +475,7 @@ def test_fast_snapshot_resume_works_with_closed_session_summary(
 
     monkeypatch.setattr(snapshots_module, "load_events_through_cursor", fail_full_scan)
 
-    resumed = resume_project_impl(context, include_git=False, use_snapshot=True, detail="full")
+    resumed = resume_project_impl(context, include_git=False, use_snapshot=True)
     assert resumed.ok, resumed.error
     assert resumed.data["snapshot_used"] is True
     assert resumed.data["goal"] == "Fast resume goal"

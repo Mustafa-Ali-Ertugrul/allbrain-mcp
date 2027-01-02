@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from allbrain.security.redaction import sanitize_payload
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._events import load_task_projection, visible_session_events
 from allbrain.storage.database import open_session
@@ -49,7 +49,7 @@ def _project_resume(context: BrainContext) -> dict[str, Any]:
     return {
         "ok": True,
         "project_id": project.id,
-        "project_path": context.project_path,
+        "project_path": sanitize_text(context.project_path),
         "event_count": len(events),
         # True: only the newest events were read, so these counts are lower bounds.
         "counts_truncated": len(events) >= _RESUME_EVENT_WINDOW,
@@ -71,11 +71,13 @@ def _tasks_graph(context: BrainContext) -> dict[str, Any]:
         batch_size=5000,
         include_quarantined=False,
     )
-    return {
-        "ok": True,
-        "task_view": task_state,
-        "agent_state": metrics,
-    }
+    return sanitize_payload(
+        {
+            "ok": True,
+            "task_view": task_state,
+            "agent_state": metrics,
+        }
+    )
 
 
 def _git_fingerprint(context: BrainContext) -> dict[str, Any]:
@@ -87,7 +89,6 @@ def _git_fingerprint(context: BrainContext) -> dict[str, Any]:
             fp = GitBrain(context.project_path).build_fingerprint()
             if fp.get("is_repo"):
                 baseline = fp
-                context.git_baseline = baseline
         except Exception:
             baseline = None
     if baseline is None:
@@ -96,10 +97,12 @@ def _git_fingerprint(context: BrainContext) -> dict[str, Any]:
             "fingerprint": None,
             "message": "No git fingerprint available",
         }
-    return {
-        "ok": True,
-        "fingerprint": baseline,
-    }
+    return sanitize_payload(
+        {
+            "ok": True,
+            "fingerprint": baseline,
+        }
+    )
 
 
 def _session_summary(context: BrainContext, session_id: int) -> dict[str, Any]:
@@ -127,15 +130,17 @@ def _session_summary(context: BrainContext, session_id: int) -> dict[str, Any]:
             "task_ids": sp.get("task_ids", []),
             "close_reason": sp.get("close_reason"),
         }
-    return {
-        "ok": True,
-        "session_id": session_id,
-        "agent_name": agent_name,
-        "status": status,
-        "event_count": len(events),
-        "event_types": sorted({e.type for e in events}),
-        **summary_data,
-    }
+    return sanitize_payload(
+        {
+            "ok": True,
+            "session_id": session_id,
+            "agent_name": agent_name,
+            "status": status,
+            "event_count": len(events),
+            "event_types": sorted({e.type for e in events}),
+            **summary_data,
+        }
+    )
 
 
 def _event_by_id(context: BrainContext, event_id: str) -> dict[str, Any]:
@@ -149,20 +154,19 @@ def _event_by_id(context: BrainContext, event_id: str) -> dict[str, Any]:
         project_path=context.project_path
     ):
         return {**_ERROR_RESPONSE, "error": "Event not found"}
-    return {
-        "ok": True,
-        "id": event.id,
-        "project_id": event.project_id,
-        "session_id": event.session_id,
-        "agent_id": event.agent_id,
-        "type": event.type,
-        "source": event.source,
-        # Defense-in-depth: re-sanitize the persisted payload before it is
-        # surfaced through the resource endpoint, so any secret that slipped
-        # past the storage-layer redaction cannot leak to clients.
-        "payload": sanitize_payload(event.payload),
-        "created_at": event.created_at,
-    }
+    return sanitize_payload(
+        {
+            "ok": True,
+            "id": event.id,
+            "project_id": event.project_id,
+            "session_id": event.session_id,
+            "agent_id": event.agent_id,
+            "type": event.type,
+            "source": event.source,
+            "payload": event.payload,
+            "created_at": event.created_at,
+        }
+    )
 
 
 _EVENT_GROUPS: dict[str, list[dict[str, Any]]] = {

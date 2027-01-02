@@ -7,7 +7,6 @@ from allbrain.domains.analysis.context import ContextBuilder
 from allbrain.domains.memory.resume.engine import ResumeEngine
 from allbrain.domains.memory.resume.protocols import EventRepository, SnapshotStore
 from allbrain.models.schemas import EventRead
-from allbrain.snapshot.adapters import SnapshotAdapter
 from allbrain.snapshot.versions import is_compatible
 
 
@@ -48,8 +47,6 @@ class IncrementalResumeEngine:
             return result
 
         snapshot = self.snapshot_repo.get_latest(project_id)
-        if snapshot is not None:
-            snapshot = SnapshotAdapter().adapt(snapshot)
         if snapshot is None or not is_compatible(snapshot.metadata):
             if not events:
                 events = self.repository.list_events(project_path=project_path, limit=limit)
@@ -59,7 +56,8 @@ class IncrementalResumeEngine:
                     "snapshot_used": False,
                     "snapshot_cursor": snapshot.event_cursor if snapshot is not None else None,
                     "delta_event_count": len(events),
-                    "snapshot_rebuild_required": snapshot is not None,
+                    "snapshot_rebuild_required": snapshot is not None
+                    or bool(getattr(self.snapshot_repo, "snapshot_rebuild_required", False)),
                 }
             )
             return result

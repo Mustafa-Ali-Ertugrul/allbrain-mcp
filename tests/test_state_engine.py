@@ -185,7 +185,16 @@ def test_finished_or_restarted_task_is_no_longer_blocked() -> None:
         make_event("3", "task_started", {"task_id": "t2", "goal": "Other"}),
         make_event("4", "task_blocked", {"task_id": "t2", "reason": "review"}),
     ]
-    for end_type in ("task_completed", "task_deleted", "task_started"):
+    for end_type in (
+        "task_completed",
+        "task_deleted",
+        "task_started",
+        "task_failed",
+        "task_assigned",
+        "task_requeued",
+        "lease_acquired",
+        "lease_expired",
+    ):
         events = [*blocked, make_event("5", end_type, {"task_id": "t1"})]
         state = StateEngine().build_state({"events": events, "git": {}})
         assert state["blocked"] == [{"task_id": "t2", "reason": "review"}], end_type

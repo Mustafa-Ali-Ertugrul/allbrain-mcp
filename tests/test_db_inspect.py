@@ -705,10 +705,8 @@ def test_protected_path_sets_fields_and_migration_hint(tmp_path: Path, monkeypat
     broken_db = tmp_path / "protected-broken.db"
     _build_broken_0013(broken_db)
 
-    protected_set = frozenset(
-        database_module._normalize_db_path(p) for p in (pending_db, unversioned_db, head_db, broken_db)
-    )
-    monkeypatch.setattr(database_module, "_KNOWN_LIVE_NORMALIZED", protected_set)
+    monkeypatch.setattr(database_module, "_REPO_ROOT", tmp_path)
+    monkeypatch.setattr(database_module, "_REPO_ROOT_NORMALIZED", database_module._normalize_db_path(tmp_path))
 
     pending_report = inspect_database(str(pending_db))
     assert pending_report.state == "pending"

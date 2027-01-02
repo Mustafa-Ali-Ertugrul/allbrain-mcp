@@ -290,7 +290,7 @@ def test_session_summary_resource_enrichment(tmp_path: Path) -> None:
 
 def test_lifecycle_session_real_git_branch(tmp_path: Path) -> None:
     ctx = make_context(tmp_path)
-    with mock.patch("allbrain.server.lifecycle_session.GitBrain") as mock_git:
+    with mock.patch("allbrain.domains.memory.gitbrain.parser.GitBrain") as mock_git:
         mock_git.return_value.build_fingerprint.return_value = {
             "branch": "feature/wave2c",
             "is_repo": True,

@@ -25,15 +25,16 @@ from allbrain.models.schemas import (
 from allbrain.security.quarantine import (
     is_quarantined,
     mark_quarantined,
+    quarantine_if_suspicious,
     scan_prompt_injection,
 )
 from allbrain.security.rate_limit import check_tool_rate
-from allbrain.security.redaction import sanitize_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._events import load_task_projection
 from allbrain.server.tools._shared import (
     audit_tool_call,
     bind_session_id,
+    brief_event,
 )
 from allbrain.server.tools._snapshot import maybe_auto_snapshot
 from allbrain.server.tools.decorators import handle_tool_errors
@@ -136,13 +137,22 @@ def _validate_batch_size(kwargs: dict[str, Any]) -> None:
             raise UserInputError("Batch exceeds maximum size of 1000000 bytes")
 
 
+_QUARANTINE_SCAN_FIELDS = ("payload", "task_hint", "file_path", "branch", "agent_id")
+
+
+def _quarantine_scan_fields(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {field: raw.get(field) for field in _QUARANTINE_SCAN_FIELDS if raw.get(field) is not None}
+
+
 def _scan_raw_batch_quarantine(raw_events: Any) -> set[int]:
     if not isinstance(raw_events, list):
         return set()
     return {
         idx
         for idx, raw in enumerate(raw_events)
-        if isinstance(raw, dict) and scan_prompt_injection(raw.get("payload", {}))
+        if isinstance(raw, dict) and scan_prompt_injection(_quarantine_scan_fields(raw))
     }
 
 
@@ -163,10 +173,9 @@ def _prepare_batch_events(
     prepared: list[tuple[SaveEventInput, int]] = []
     for idx, raw in enumerate(events_list):
         candidate = dict(raw)
-        payload = candidate.get("payload", {})
-        if isinstance(payload, dict) and (idx in quarantined_indices or scan_prompt_injection(payload)):
-            candidate["payload"] = mark_quarantined(payload)
         data = SaveEventInput.model_validate(candidate)
+        if idx in quarantined_indices:
+            data.payload = mark_quarantined(data.payload)
         if data.type == "knowledge_relation_asserted":
             from allbrain.events.relations import KnowledgeRelation
 
@@ -233,7 +242,7 @@ def _save_events_legacy(context: BrainContext, request: SaveEventsInput, quarant
             fields["session_id"] = session_id
             event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
             _release_completed_task_locks(context, db, event, data)
-            saved.append(event_to_read(event).model_dump(mode="json"))
+            saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
         audit_tool_call(
             context,
             tool_name="save_events",
@@ -285,7 +294,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                 )
                 if receipt is not None:
                     if receipt.request_hash == request_hash:
-                        return _replay_stored_batch(context, receipt, expected_count=len(prepared))
+                        return _replay_stored_batch(context, receipt, expected_count=len(prepared), db=db)
                     raise UserInputError(f"Batch key {batch_key!r} is already bound to a different request")
                 receipt = context.repository.batch_receipts.insert_receipt(
                     db,
@@ -300,7 +309,7 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
                     fields["session_id"] = session_id
                     event = context.repository.append_event(project_path=context.project_path, _session=db, **fields)
                     _release_completed_task_locks(context, db, event, data)
-                    saved.append(event_to_read(event).model_dump(mode="json"))
+                    saved.append(brief_event(event_to_read(event).model_dump(mode="json")))
                 context.repository.batch_receipts.finalize_receipt(
                     db, receipt, event_ids=[event["id"] for event in saved]
                 )
@@ -330,7 +339,13 @@ def _save_events_keyed(context: BrainContext, request: SaveEventsInput, quaranti
     return ToolResult(ok=True, data=result_data)
 
 
-def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, expected_count: int) -> ToolResult:
+def _replay_stored_batch(
+    context: BrainContext,
+    receipt: BatchReceiptRecord,
+    *,
+    expected_count: int,
+    db: Any | None = None,
+) -> ToolResult:
     """Return the original events of a completed receipt without writing.
 
     Replay is all-or-nothing: the receipt must be completed, must record
@@ -348,13 +363,17 @@ def _replay_stored_batch(context: BrainContext, receipt: BatchReceiptRecord, *, 
         or not all(isinstance(event_id, str) and event_id for event_id in event_ids)
     ):
         raise UserInputError(f"Batch key {batch_key!r} does not record a complete batch")
-    stored = context.repository.get_events(project_path=context.project_path, event_ids=event_ids)
+    stored = context.repository.events.get_events(
+        project_path=context.project_path,
+        event_ids=event_ids,
+        _session=db,
+    )
     if [event.id for event in stored] != event_ids:
         raise UserInputError(f"Batch key {batch_key!r} original events are no longer available")
     return ToolResult(
         ok=True,
         data={
-            "events": [event.model_dump(mode="json") for event in stored],
+            "events": [brief_event(event.model_dump(mode="json")) for event in stored],
             "count": len(stored),
             "batch_key": batch_key,
         },
@@ -473,23 +492,12 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     """
     check_tool_rate("save_event")
 
-    # §1 Memory poisoning defense: scan RAW payload for prompt injection
-    # BEFORE validation/sanitization, so injection patterns aren't masked first
-    raw_payload = kwargs.get("payload", {})
-    injection_matches = scan_prompt_injection(raw_payload)
-    if injection_matches:
-        logger.warning(
-            "security_event",
-            extra={
-                "event": "prompt_injection_detected",
-                "matched_patterns": injection_matches,
-                "event_type": kwargs.get("type", "unknown"),
-                "action": "quarantined",
-            },
-        )
-        kwargs["payload"] = mark_quarantined(raw_payload)
-
+    # §1 Memory poisoning defense: scan the raw metadata and payload for
+    # prompt injection BEFORE validation/sanitization, then mark the validated
+    # server-owned copy so clients never supply _meta themselves.
+    raw_fields = _quarantine_scan_fields(kwargs)
     data = SaveEventInput.model_validate(kwargs)
+    data.payload = quarantine_if_suspicious(data.payload, raw_fields, tool_name="save_event")
     if data.type == "knowledge_relation_asserted":
         from allbrain.events.relations import KnowledgeRelation
 
@@ -529,7 +537,7 @@ def save_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         # A saved event may be a quarantine_lifted promotion (or any type),
         # so drop the promoted-ids cache instead of risking stale visibility.
         context.invalidate_promoted_ids_cache()
-        result_data = event_to_read(event).model_dump(mode="json")
+        result_data = brief_event(event_to_read(event).model_dump(mode="json"))
     if released_locks:
         result_data["released_locks"] = released_locks
     if warnings:
@@ -630,12 +638,6 @@ def list_events_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         events, has_more, next_cursor = _read_event_page(
             context, data, promoted_ids, cursor=data.cursor, limit=data.limit, order=data.order
         )
-        # Defense-in-depth: redact any secrets that may exist in stored
-        # payloads (legacy or otherwise) before emitting the page, mirroring
-        # get_event and the resource layer so list_events cannot leak existing
-        # stored secrets.
-        for event in events:
-            event.payload = sanitize_payload(event.payload)
         page = ListEventsPage(
             events=events,
             next_cursor=next_cursor,
@@ -668,7 +670,6 @@ def get_event_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     ):
         return ToolResult(ok=False, error=f"Event {data.event_id} not found", error_code="not_found")
     event_data = event.model_dump(mode="json")
-    event_data["payload"] = sanitize_payload(event.payload)
     audit_tool_call(
         context,
         tool_name="get_event",
@@ -707,8 +708,6 @@ def review_quarantined_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         tool_args={"limit": data.limit},
         session_id=bound_session_id,
     )
-    for event in quarantined:
-        event.payload = sanitize_payload(event.payload)
     return ToolResult(ok=True, data=[e.model_dump(mode="json") for e in quarantined])
 
 
@@ -784,7 +783,10 @@ def _register_save_event(mcp, context: BrainContext) -> None:
             type: Event type identifier in snake_case (e.g., "task_created",
                 "task_assigned", "tool_call", "file_modified"). SCREAMING_SNAKE
                 aliases such as "TASK_CREATED" are also accepted.
-            payload: Event data as a JSON-serializable dict.
+            payload: Event data as a JSON-serializable dict. For task_started and
+                task_updated: "task_id", "goal", "next_step" (what to do next;
+                replaces only the step) and, for task_updated, "done" (what is
+                finished). The next agent gets them in `resume_point`.
             file_path: Optional source file path (for code-related events).
             source: Event source label (default "agent").
             session_id: Optional session ID to associate with.

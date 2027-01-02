@@ -150,10 +150,11 @@ def test_start_init_path_accepts_protected_db_already_at_head(
     monkeypatch.delenv("ALLBRAIN_DATABASE_URL", raising=False)
     db = tmp_path / "live-like.allbrain.db"
     _make_head_db(db)
+    monkeypatch.setattr(database_module, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(
         database_module,
-        "_KNOWN_LIVE_NORMALIZED",
-        frozenset({database_module._normalize_db_path(db)}),
+        "_REPO_ROOT_NORMALIZED",
+        database_module._normalize_db_path(tmp_path),
     )
     # conftest's guarded wrappers would reject the protected path before the
     # real guard runs, so restore the unwrapped factory for this call chain.

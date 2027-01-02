@@ -115,7 +115,7 @@ def generate_future_plans_impl(context: BrainContext, **kwargs: Any) -> ToolResu
         session_id=bound_session_id,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    return ToolResult(ok=True, data=analysis.model_dump(mode="json"))
+    return ToolResult(ok=True, data={**analysis.model_dump(mode="json"), "basis": "default_formula"})
 
 
 @handle_tool_errors
@@ -183,7 +183,7 @@ def evaluate_plan_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         session_id=bound_session_id,
     )
     maybe_auto_snapshot(context, project_path=context.project_path)
-    return ToolResult(ok=True, data=plan.model_dump(mode="json"))
+    return ToolResult(ok=True, data={**plan.model_dump(mode="json"), "basis": "default_formula"})
 
 
 _EVENT_ENVELOPE_FIELDS = frozenset({"analysis_id", "plan_id", "run_id"})
@@ -306,6 +306,8 @@ def register_tools(mcp, context: BrainContext) -> None:
         Uses recursive foresight to explore multi-step action chains. Each branch
         includes expected outcomes, risk estimates, and resource costs. Scenarios
         are grouped into best-plan, expected-plan, and safest-plan categories.
+        Plans and scores come from fixed rules and templates, not from the event
+        log, so the answer reports ``basis: "default_formula"``.
 
         Use this for strategic planning where you need to see multi-step consequences
         before committing. Use `evaluate_plan` when you already have a concrete action
@@ -342,9 +344,10 @@ def register_tools(mcp, context: BrainContext) -> None:
     ) -> dict[str, Any]:
         """Score an existing plan represented as a list of action descriptions.
 
-        Estimates success probability per step, identifies risk inflection points,
-        and computes an overall confidence score. Unlike `generate_future_plans`, this
-        evaluates a fixed plan you already have rather than exploring branches.
+        Simulates the plan with the fixed transition and prediction rules and sums
+        the per-step results. Unlike `generate_future_plans`, this evaluates a fixed
+        plan you already have rather than exploring branches. The answer reports
+        ``basis: "default_formula"`` because no event history is learned here.
 
         Use this when you have a concrete multi-step plan and need it scored against
         the world model. For open-ended plan exploration, use `generate_future_plans`.
@@ -359,8 +362,9 @@ def register_tools(mcp, context: BrainContext) -> None:
             max_horizon: Max number of actions; a longer plan is refused (default 5).
 
         Returns:
-            Plan evaluation with per-step predictions, cumulative risk,
-            predicted success probability, and recommended modifications.
+            Plan evaluation with actions, predicted_success, cumulative_risk,
+            cumulative_cost, horizon, confidence, and step_states (one world state
+            per action), plus basis="default_formula".
         """
         result = evaluate_plan_impl(
             context,

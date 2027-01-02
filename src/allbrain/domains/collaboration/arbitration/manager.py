@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.collaboration.arbitration.model import ArbitrationState, VoteRecord
 from allbrain.domains.collaboration.arbitration.scorer import (
     _stable_arbitration_id,
     weighted_resolve,
 )
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 from allbrain.events.schemas import EventType
 
 

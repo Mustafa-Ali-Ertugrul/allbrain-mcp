@@ -306,9 +306,9 @@ def test_indexed_detector_5000_intents_under_one_second() -> None:
         )
 
     detector = ContradictionDetector()
-    started = time.perf_counter()
+    started = time.process_time()  # processor time: other tests run at the same moment
     results = detector.detect(intents)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert elapsed < 1.0, f"ContradictionDetector.detect took {elapsed:.3f}s on 5,000 intents (expected < 1.0s)"
     assert isinstance(results, list)

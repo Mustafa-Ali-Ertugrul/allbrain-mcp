@@ -256,7 +256,10 @@ def test_doctor_on_healthy_database_text_and_json(
     data = json.loads(as_json.output)
     assert (data["state"], data["ok"], data["revision"]) == ("ok", True, _HEAD)
     assert "PASS  Events:    1 total" in data["checks"]
-    assert "PASS  Integrity: 1 events, hash chain verified" in data["checks"]
+    assert (
+        "PASS  Integrity: 1 events, hash chain verified; row_mismatches=0, unhashed_events=0, unsealed_events=0"
+        in data["checks"]
+    )
 
 
 def test_doctor_verify_integrity_on_tampered_head_reports_problems_and_checks(tmp_path: Path, project: Path) -> None:
@@ -500,25 +503,29 @@ def test_claude_hooks_fail_open_on_not_ready_database(event: str, case: str, tmp
     result = _claude(event, db_path, project, tmp_path)
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == {}
+    assert json.loads(result.stdout) == {}
+    assert len([line for line in result.stderr.splitlines() if line.strip()]) == 1
     assert _files(db_path) == before
 
 
 @not_ready
 @pytest.mark.parametrize("event", ["session-start", "pre-edit", "post-tool", "stop"])
-def test_plain_hooks_report_not_ready_database_as_json(event: str, case: str, tmp_path: Path, project: Path) -> None:
+def test_plain_hooks_fail_open_on_not_ready_database(event: str, case: str, tmp_path: Path, project: Path) -> None:
     db_path = _build(case, tmp_path)
     before = _files(db_path)
 
     result = _invoke("hook", event, "--db-path", db_path, "--project", project, "--file", "a.py")
 
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
-    assert data["ok"] is False
+    state = case.split("-")[0]
+    assert data["ok"] is True
+    assert data["skipped"] is True
     assert data["event"] == event
-    assert data["state"] == case.split("-")[0]
-    assert data["error"]
-    assert data["hint"]
+    assert "error" not in data
+    assert data["reason"]
+    assert state in data["reason"] or state in result.stderr
+    assert len([line for line in result.stderr.splitlines() if line.strip()]) == 1
     assert _files(db_path) == before
 
 
@@ -595,17 +602,21 @@ def test_writing_hooks_wait_for_a_concurrent_first_start(
 
 
 @not_ready
-def test_hook_still_refuses_not_ready_database_with_a_left_over_init_lock(
-    case: str, tmp_path: Path, project: Path
-) -> None:
+def test_hook_still_fails_open_with_a_left_over_init_lock(case: str, tmp_path: Path, project: Path) -> None:
     db_path = _build(case, tmp_path)
     Path(f"{db_path}.init-lock").touch()  # init_db leaves its lock file behind on purpose
     before = _files(db_path)
 
     result = _invoke("hook", "session-start", "--db-path", db_path, "--project", project)
 
-    assert result.exit_code == 1, result.output
-    assert json.loads(result.stdout)["state"] == case.split("-")[0]
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    state = case.split("-")[0]
+    assert (data["event"], data["ok"], data["skipped"]) == ("session-start", True, True)
+    assert "error" not in data
+    assert data["reason"]
+    assert state in data["reason"] or state in result.stderr
+    assert len([line for line in result.stderr.splitlines() if line.strip()]) == 1
     assert _files(db_path) == before
 
 
@@ -627,7 +638,7 @@ def test_hooks_skip_a_database_that_is_changing(
     assert (data["event"], data["ok"], data["skipped"]) == (event, True, True)
     assert "error" not in data
     assert claude.exit_code == 0
-    assert json.loads(claude.output) == {}
+    assert json.loads(claude.stdout) == {}
 
 
 @pytest.mark.parametrize("prepare", [None, _build_empty_file])
@@ -642,7 +653,7 @@ def test_claude_stop_never_creates_or_initialises_a_database(
     result = _claude("stop", db_path, project, tmp_path)
 
     assert result.exit_code == 0
-    assert json.loads(result.output) == {}
+    assert json.loads(result.stdout) == {}
     assert db_path.exists() is (prepare is not None)
     if prepare is not None:
         assert _tables(db_path) == set()
@@ -669,8 +680,11 @@ def test_hook_without_db_path_inspects_the_path_resolve_engine_opens(
 
     result = _invoke("hook", "session-start", "--project", project)
 
-    assert result.exit_code == 1, result.output
-    assert json.loads(result.stdout)["state"] == "pending"
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["skipped"] is True
+    assert data["reason"]
+    assert "pending" in data["reason"] or "pending" in result.stderr
     assert _files(db_path) == before
 
 
@@ -698,7 +712,7 @@ def test_non_sqlite_url_skips_inspection_and_keeps_init_db(
     backing = tmp_path / "backing.db"
     initialised: list[Any] = []
 
-    def fake_resolve(db_path: Path | None = None, database_url: str | None = None) -> Any:
+    def fake_resolve(db_path: Path | None = None, database_url: str | None = None, **_kwargs: Any) -> Any:
         assert database_url == "postgresql://user:hunter2@db.invalid/brain"
         return create_engine(f"sqlite:///{backing.as_posix()}")
 

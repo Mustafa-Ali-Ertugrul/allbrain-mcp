@@ -9,13 +9,14 @@ import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from allbrain.config import PathTraversalError
 from allbrain.domains.memory.memory import MemoryBuilder, MemoryRetriever, WorkflowMemoryStore
 from allbrain.domains.memory.memory.dense import load_local_encoder
+from allbrain.domains.memory.memory.memory_builder import EXTRA_KIND_EVENT_TYPES, MEMORY_EVENT_TYPES
 from allbrain.domains.memory.memory.memory_retriever import _SIMILAR_WORKFLOW_KINDS
 from allbrain.domains.memory.memory.semantic_memory import MemoryItem, _tokens, filter_query_tokens
 from allbrain.events import EventType
@@ -28,6 +29,7 @@ from allbrain.models.schemas import (
 )
 from allbrain.security.input_guard import validate_relative_project_path
 from allbrain.security.quarantine import classify_memory_payload
+from allbrain.security.redaction import sanitize_text
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import (
     audit_tool_call,
@@ -43,6 +45,20 @@ logger = logging.getLogger(__name__)
 _BUILD_MEMORY_MAX_ITEMS = 1000
 _OUTCOME_HINT_FIELDS = ("root_cause", "solution", "verification")
 _VALID_RETRIEVE_SCOPES = frozenset({"project", "global", "all"})
+_MEMORY_EVENT_KINDS = frozenset(
+    {
+        "workflow",
+        "failure_pattern",
+        "fallback_pattern",
+        "session",
+        "goal",
+        "decision",
+        "fact",
+        "rejected_alternative",
+        "runtime_final_decision",
+    }
+)
+_NOTE_ONLY_KINDS = VALID_MEMORY_KINDS - _MEMORY_EVENT_KINDS  # no event produces these
 _WEAK_MATCH_COVERAGE = 0.2
 _FEW_MATCHES_HINT = (
     "Few query words match the stored notes. If the query is in one language and the notes may be in another, search "
@@ -54,6 +70,9 @@ _FEW_MATCHES_HINT = (
 # not invalidate the cache for the next identical call.
 _GRAPH_CACHE_WATERMARK_IGNORED_TYPES = frozenset({"tool_call", "tool_call_outcome"})
 _GRAPH_CACHE_LOCK = threading.RLock()
+_SHOWN_SOURCE_IDS = 3
+
+MemoryKindArg = Annotated[str, Field(json_schema_extra={"enum": sorted(VALID_MEMORY_KINDS)})]
 
 
 def _check_memory_files(files: list[str] | None) -> list[str] | None:
@@ -76,6 +95,7 @@ class RememberInput(BaseInputModel):
     pinned: bool = False
     scope: Literal["project", "global"] = "project"
     supersedes: str | None = Field(default=None, max_length=255)
+    task_id: str | None = None
 
     @field_validator("files")
     @classmethod
@@ -86,6 +106,17 @@ class RememberInput(BaseInputModel):
     @classmethod
     def coerce_pinned(cls, value: Any) -> Any:
         return _coerce_bool(value)
+
+    @model_validator(mode="after")
+    def check_task_id(self) -> RememberInput:
+        if self.task_id is None:
+            return self
+        self.task_id = self.task_id.strip()
+        if not self.task_id or len(self.task_id) > 200 or not self.task_id.isprintable():
+            raise UserInputError("task_id must be 1-200 characters on one line")
+        if self.scope == "global":
+            raise UserInputError("task_id needs scope 'project': a task belongs to one project")
+        return self
 
 
 class SupersedeMemoryInput(BaseInputModel):
@@ -226,7 +257,9 @@ def _emit_memory_side_effects(
         )
         event_id = ev.id
     except Exception:
-        logger.debug("Lightweight memory event write failed", exc_info=True)
+        count, should_log = context.note_failure("memory_event_write")
+        if should_log:
+            logger.warning("Lightweight memory event write failed, failures=%d", count, exc_info=True)
 
     if not quarantined:
         _auto_assert_memory_relations(context, record=record, session_id=session_id, now_iso=now_iso)
@@ -272,7 +305,9 @@ def _auto_assert_memory_relations(
                 agent_id=context.agent_name,
             )
     except Exception:
-        logger.debug("Best-effort KG relation assertion for memory failed", exc_info=True)
+        count, should_log = context.note_failure("memory_kg_relation")
+        if should_log:
+            logger.warning("Best-effort KG relation assertion for memory failed, failures=%d", count, exc_info=True)
 
 
 def _retract_memory_relations(context: BrainContext, memory_id: str, *, session_id: int) -> None:
@@ -317,6 +352,7 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         title=raw_payload["title"],
         content=raw_payload["content"],
         rationale=raw_payload["rationale"],
+        labels=[kwargs.get(name) for name in ("tags", "files", "task_id")],
         tool_name="remember",
     )
     created = context.repository.memories.create_memory(
@@ -326,7 +362,7 @@ def remember_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         content=data.content,
         rationale=data.rationale,
         files=data.files,
-        tags=data.tags,
+        tags=[*(data.tags or []), *([f"task:{data.task_id}"] if data.task_id else [])],
         importance=data.importance,
         pinned=data.pinned,
         scope=data.scope,
@@ -375,6 +411,7 @@ def supersede_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         raw_title=raw_payload["title"],
         raw_content=raw_payload["content"],
         raw_rationale=raw_payload["rationale"],
+        raw_labels=[kwargs.get(name) for name in ("tags", "files")],
     )
     quarantined = created["status"] == "quarantined"
     if not quarantined:
@@ -578,12 +615,26 @@ def _search_durable_memories(
     )[:top_k]
 
 
+def _memory_event_types(kind: str | None) -> set[str] | None:
+    """Return the event types that can produce the requested kind; an unknown kind reads every type."""
+    if kind is None:
+        return set(MEMORY_EVENT_TYPES)
+    own = EXTRA_KIND_EVENT_TYPES.get(kind)
+    if own is not None:
+        return set(own)
+    if kind in _MEMORY_EVENT_KINDS:
+        return set(MEMORY_EVENT_TYPES)
+    return None
+
+
 def _normalize_event_workflow(item: dict[str, object]) -> dict[str, object]:
     entry = dict(item)
     tags = item.get("tags")
     tag_map = tags if isinstance(tags, dict) else {}
     content = item.get("content")
-    title = content.split(";", 1)[0].strip() if isinstance(content, str) else ""
+    title = ""
+    if isinstance(content, str):
+        title = (sanitize_text(content) if ";" in content else content).split(";", 1)[0].strip()
     score = item.get("importance_score")
     importance = int(round(float(score) * 5)) if isinstance(score, (int, float)) else 3
     entry["kind"] = str(tag_map.get("kind") or "workflow")
@@ -613,21 +664,25 @@ def _retrieve_event_memories(
     file_path: str | None,
     since_dt: datetime | None,
     include_embeddings: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], str, bool]:
     backend = os.environ.get("ALLBRAIN_MEMORY_BACKEND", "lexical")
     if backend not in {"lexical", "dense"}:
         raise UserInputError("ALLBRAIN_MEMORY_BACKEND must be lexical or dense")
-    if scope == "global":
+    if scope == "global" or kind in _NOTE_ONLY_KINDS:
         return [], [], backend, False
+    event_types = _memory_event_types(kind)
     if all_projects:
-        items = _memory_items_across_projects(context, limit, since=since_dt, file_path=file_path)
+        items = _memory_items_across_projects(context, limit, types=event_types, since=since_dt, file_path=file_path)
     else:
         events = context.repository.list_visible_events(
             project_path=context.project_path,
             since=since_dt,
             file_path=file_path,
+            types=event_types,
             limit=limit,
             exclude_unsafe_summaries=True,
+            _session_safety=session_safety,
         )
         items = MemoryBuilder().build(events)
     retriever = MemoryRetriever(
@@ -727,6 +782,14 @@ def _merge_workflow_results(
     return merged[:top_k]
 
 
+def _with_newest_sources(hit: dict[str, object]) -> dict[str, object]:
+    """Name only the newest source events: a long task can have hundreds."""
+    sources = hit.get("source_event_ids")
+    if not isinstance(sources, (list, tuple)) or len(sources) <= _SHOWN_SOURCE_IDS:
+        return hit
+    return {**hit, "source_event_ids": list(sources[-_SHOWN_SOURCE_IDS:]), "source_event_count": len(sources)}
+
+
 def _search_diagnostics(
     context: BrainContext,
     *,
@@ -789,6 +852,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     again with the question in both languages in one query. ``outcome_hints``
     covers both sources once per record.
     """
+    session_safety = kwargs.pop("_session_safety", None)
     opts = _parse_retrieve_args(context, kwargs)
     bound_session_id = bind_session_id(context, None)
     durable_hits = _search_durable_memories(
@@ -814,6 +878,7 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         file_path=opts["file_path"],
         since_dt=opts["since_dt"],
         include_embeddings=opts["include_embeddings"],
+        session_safety=session_safety,
     )
     merged_workflows = _merge_workflow_results(durable_hits, event_workflows, opts["top_k"])
     search = _search_diagnostics(
@@ -835,8 +900,8 @@ def retrieve_memory_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         search["hint"] = hint
     result: dict[str, object] = {
         "memories": durable_hits,
-        "similar_workflows": merged_workflows,
-        "failure_patterns": failure_patterns,
+        "similar_workflows": [_with_newest_sources(hit) for hit in merged_workflows],
+        "failure_patterns": [_with_newest_sources(hit) for hit in failure_patterns],
         "search": search,
     }
     if backend == "dense":
@@ -912,6 +977,7 @@ def _memory_items_across_projects(
     context: BrainContext,
     limit: int,
     *,
+    types: set[str] | None = None,
     since: datetime | None = None,
     file_path: str | None = None,
 ) -> list[MemoryItem]:
@@ -921,6 +987,7 @@ def _memory_items_across_projects(
         try:
             events = context.repository.list_visible_events(
                 project_path=path,
+                types=types,
                 since=since,
                 file_path=file_path,
                 limit=limit,
@@ -935,7 +1002,7 @@ def _memory_items_across_projects(
 def _register_remember(mcp: Any, context: BrainContext) -> None:
     @mcp.tool
     def remember(
-        kind: str,
+        kind: MemoryKindArg,
         title: str,
         content: str,
         rationale: str | None = None,
@@ -945,8 +1012,13 @@ def _register_remember(mcp: Any, context: BrainContext) -> None:
         pinned: bool = False,
         scope: Literal["project", "global"] = "project",
         supersedes: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Store a typed, mutable durable memory (decision, gotcha, convention, bug_root_cause, etc.)."""
+        """Store a typed, mutable durable memory (decision, gotcha, convention, bug_root_cause, etc.).
+
+        With ``task_id`` the note belongs to that task: ``get_context_pack`` shows it first
+        when the task is continued.
+        """
         return remember_impl(
             context,
             kind=kind,
@@ -959,6 +1031,7 @@ def _register_remember(mcp: Any, context: BrainContext) -> None:
             pinned=pinned,
             scope=scope,
             supersedes=supersedes,
+            task_id=task_id,
         ).model_dump(mode="json")
 
 
@@ -1035,6 +1108,8 @@ def _register_retrieve_memory(mcp: Any, context: BrainContext) -> None:
         Search compares words: if the notes may be in another language than the question, write the
         question in both languages in one query. Include exact names such as files, error texts, or
         identifiers. A weak lexical match returns ``search["hint"]`` with this advice.
+        ``kind`` is a memory kind (decision, gotcha, convention, bug_root_cause, preference,
+        rejected_alternative, fact) or an event kind such as workflow or failure_pattern.
         """
         return retrieve_memory_impl(
             context,

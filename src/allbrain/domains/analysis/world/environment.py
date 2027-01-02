@@ -12,7 +12,6 @@ import psutil
 from pydantic import ConfigDict
 
 from allbrain.domains.analysis.world.models import SimulationResult, WorldState
-from allbrain.domains.memory.gitbrain.parser import GitBrain, repo_command_overrides, safe_git_env
 
 SimulationResult.model_config = ConfigDict(extra="ignore")
 SimulationResult.model_rebuild(force=True)
@@ -25,6 +24,8 @@ _GIT_COMMAND_TIMEOUT_S = 2.0
 
 
 def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    from allbrain.domains.memory.gitbrain.parser import GitBrain, repo_command_overrides, safe_git_env
+
     env = {**safe_git_env(), **GitBrain._ENV_HARD_OVERRIDES}
     env.update(repo_command_overrides(cwd, env))
     import tempfile
@@ -72,6 +73,8 @@ def _safe_git_command(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]
 
 def _git_state(project_path: str | None = None) -> dict[str, str]:
     """Return git branch and dirty status scoped to project_path, or empty dict if not a repo."""
+    from allbrain.domains.memory.gitbrain.parser import GitBrain
+
     try:
         target = Path(project_path).resolve() if project_path else Path(os.getcwd()).resolve()
         if not target.is_dir() or not (target / ".git").exists():

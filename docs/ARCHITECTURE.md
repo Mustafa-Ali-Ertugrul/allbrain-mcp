@@ -1,9 +1,8 @@
 # AllBrain Architecture — Bounded Contexts
 
-This document maps the 73 top-level domain packages into 6 bounded
+This document maps the top-level domain packages into 6 bounded
 contexts. The `allbrain.domains.*` namespace was created in v0.3.0
-and the first context (`reasoning/`, 10 modules) was migrated in
-**v0.4.0**. Remaining contexts migrate in v0.4.1–v0.4.2.
+and all six contexts were migrated by v0.4.5.
 
 ## Design Philosophy: A Cognitive Architecture for AI Agents
 
@@ -98,20 +97,52 @@ drive decisions, and decisions create memories that update beliefs.
 
 - Bounded contexts MAY depend only on **infrastructure**: `core/`, `models/`,
   `events/`, `storage/`, `security/`, `server/`, `snapshot/`, `orchestrator/`,
-  `reducers/`, `config/`, `cli/`, `install/`, `ops/`.
-- **Cross-context imports are FORBIDDEN.** If two contexts need to
-  share logic, that logic moves into `core/` or `models/`.
+  `config/`, `cli/`, `install/`, `ops/`.
+- **Cross-context imports are allowed only when recorded in
+  `scripts/architecture_edge_baseline.txt`.** `scripts/check_architecture.py`
+  fails on every new cross-context module edge, and it also fails when a
+  baseline entry no longer exists, so the file can only shrink. Shared logic
+  belongs in `core/` (or `models/`); remove its baseline entries in the same
+  change that moves it.
+- Shared ordering (`canonical_event_sort`, `canonical_event_keys`) lives in
+  `core/ordering.py`. Contexts other than `memory` import it directly;
+  `domains/memory/foundations/ordering.py` remains as a re-export for memory
+  modules and old importers. Moving the world model classes to `core/` is a
+  2.0 item.
 
-> `orchestrator/` and `reducers/` are explicitly exempt from the rule:
-> they are cross-cutting infrastructure layers (scheduling + reducers), not
-> domains. The reducer files (`reducers/<domain>.py`) already mirror
-> these context boundaries internally.
+## Fixed-Formula Answers (`basis`)
+
+Reasoning tools add a `basis` field to their answers: `simulate_action`,
+`generate_scenarios`, `evaluate_scenarios`, `generate_counterfactual`,
+`rank_alternatives`, `evaluate_plan`, `generate_future_plans`,
+`estimate_information_gain`, and the `economic` section of
+`run_decision_pipeline`. `basis` is `"default_formula"` when the numbers come
+from fixed rules or static tables and were not learned from the event log;
+`"history"` is reserved for answers driven by learned event data.
+
+The fixed formulas in use today are:
+
+- World simulation: unknown actions get 0.85 success / 0.15 risk / 0.25 cost;
+  `deploy` without tests gets 0.35 / 0.8 / 0.4; `run_tests` gets 0.95 / 0.05 / 0.15.
+- `simulate_action`, `generate_scenarios`, `evaluate_scenarios`,
+  `generate_counterfactual`, `rank_alternatives`, `evaluate_plan`, and
+  `generate_future_plans` use those fixed transition and prediction rules;
+  scenarios use the four built-in templates and counterfactuals/foresight use
+  fixed action tables.
+- `estimate_information_gain` is a static Value of Information table lookup.
+- The decision pipeline economics bridge is a deterministic formula over the
+  objective fields (`deterministic-economic-v1`).
+
+For these tools `limit` is accepted for API compatibility but has no effect
+where the tool docstring says so; stored events are not read. Fuzzy action
+matching in the learned simulator uses a 0.6 similarity threshold, so short
+unrelated labels such as `deploy` and `implementation` do not match.
 
 ## Infrastructure (untouched)
 
 | Package | Role |
 |---|---|
-| `core/` | Event-sourcing core (state_engine, state_machine, merge) |
+| `core/` | Event-sourcing core (state_engine, state_machine, ordering) |
 | `storage/` | DB layer (database, repository, snapshot_repo) |
 | `security/` | Redaction, rate limiting, input guard |
 | `events/` | Event type definitions, domain matching |
@@ -119,7 +150,6 @@ drive decisions, and decisions create memories that update beliefs.
 | `server/` | MCP server (app, context, lifecycle, tools/) |
 | `snapshot/` | SnapshotEngine, SnapshotBuilder |
 | `orchestrator/` | Task graph, scheduling, handoff (infrastructure) |
-| `reducers/` | Cross-cutting reducer layer (infrastructure) |
 | `config.py` | Path validation, configuration |
 | `cli/` | CLI entry point |
 | `install/` | Client installer |
@@ -219,7 +249,7 @@ drive decisions, and decisions create memories that update beliefs.
 | arbitration | `allbrain.domains.collaboration.arbitration` | `allbrain.arbitration` | `ArbitrationManager` |
 | reputation | `allbrain.domains.collaboration.reputation` | `allbrain.reputation` | reputation |
 | distributed | `allbrain.domains.collaboration.distributed` | `allbrain.distributed` | distributed coordination |
-| workflow | `allbrain.domains.collaboration.workflow` | `allbrain.workflow` | `WorkflowSnapshotBuilder` |
+| workflow | `allbrain.domains.collaboration.workflow` | `allbrain.workflow` | `WorkflowEngine`, `SubtaskScheduler` |
 | workspace | `allbrain.domains.collaboration.workspace` | `allbrain.workspace` | shared workspace |
 | agents | `allbrain.domains.collaboration.agents` | `allbrain.agents` | agent management |
 | routing | `allbrain.domains.collaboration.routing` | `allbrain.routing` | routing |
@@ -254,7 +284,6 @@ graph TD
         server[server/]
         snapshot[snapshot/]
         orchestrator[orchestrator/]
-        reducers[reducers/]
     end
 
     subgraph "Bounded Contexts (v0.4.0)"
@@ -295,16 +324,17 @@ graph TD
     style memory fill:#ff922b,color:#fff
 ```
 
-> **Golden Rule:** Bounded contexts may depend ONLY on Infrastructure.
-> Context-to-context imports are forbidden.
+> **Golden Rule:** Bounded contexts may depend on Infrastructure; existing
+> cross-context imports are allowed only in the checked-in baseline and must
+> shrink over time. New cross-context imports are rejected by the checker.
 
 ## Module Coupling Ranking (v0.3.0 baseline)
 
-External importer counts (excluding each module's own package and the
-cross-cutting `reducers/` layer), plus test importers. Modules with
-the lowest coupling are the safest v0.4.0 removal candidates.
+External importer counts (excluding each module's own package and shims),
+plus test importers. Modules with the lowest coupling are the safest removal
+candidates.
 
-| src importers (excl. reducers) | test importers | module |
+| src importers | test importers | module |
 |---:|---:|---|
 | 0 | 2 | `drift` |
 | 0 | 3 | `learning_graph` |
@@ -330,3 +360,23 @@ To provide backward compatibility during the v1.0.0 release cycle, root package 
 | **Governance** | `allbrain.policy`, `governance`, `reliability`, `resilience`, `self_repair`, `soft_repair`, `adaptive_recovery`, `recovery_consensus`, `mitigation_learning`, `policy_competition`, `policy_routing`, `value_alignment` | `allbrain.domains.governance.*` |
 | **Memory** | `allbrain.memory`, `replay`, `resume`, `gitbrain`, `telemetry`, `observability`, `metrics`, `foundations`, `runtime_core`, `revision`, `ui`, `api` | `allbrain.domains.memory.*` |
 | **Collaboration** | `allbrain.collaboration`, `conflict`, `merge`, `arbitration`, `reputation`, `distributed`, `workflow`, `workspace`, `agents`, `routing` | `allbrain.domains.collaboration.*` |
+
+## 2.0 Removal List
+
+These modules are kept until 2.0.0 for compatibility. The shim-only entries
+remain reachable through deprecated root shims and are imported only by tests
+in the current tree; do not add new importers.
+
+| Module or path | Reason / status |
+|---|---|
+| `domains/memory/replay/engine_state.py` | Deprecated shim-only; tests only |
+| `domains/memory/replay/event_classifiers.py` | Deprecated shim-only; tests only |
+| `domains/memory/replay/diff_utils.py` | Deprecated shim-only; tests only |
+| `domains/memory/resume/context_builder.py` | Deprecated shim-only; tests only |
+| `domains/memory/runtime_core/simulation_steps/` | Deprecated shim-only; duplicates `simulation.py`; tests only |
+| `domains/analysis/predictive_failure/coevolution.py` | Deprecated shim-only; tests only |
+| `domains/collaboration/agents/queues/` | Deprecated shim-only; remote broker adapters are experimental |
+| `domains/collaboration/agents/adapters/mock.py` | Deprecated shim-only; tests only |
+| `domains/analysis/world` model classes | Move to `core/` in 2.0 (G5 follow-up) |
+| `domains/learning`, `domains/governance`, `domains/collaboration` | G6 candidates: advanced/experimental layers to review for leaving the default package in 2.0 |
+| Opt-in reasoning bundle (`world`, `counterfactual`, `scenarios`, `foresight`, `meta_reasoning`, `uncertainty`, `information_seeking`, `belief`, `evidence`, `calibration`, `contradiction`, `decision`, `tradeoff_engine`) | G6 candidate: keep opt-in and evaluate separating it from the default install in 2.0 |

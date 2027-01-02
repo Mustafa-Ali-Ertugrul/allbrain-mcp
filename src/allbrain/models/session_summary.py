@@ -6,6 +6,7 @@ from typing import Any
 from allbrain.events import EventType
 from allbrain.models.entities import Session, utc_now
 from allbrain.security.quarantine import filter_quarantined
+from allbrain.security.redaction import sanitize_payload
 
 _LIFECYCLE_TYPES = {
     EventType.TOOL_CALL.value,
@@ -44,7 +45,7 @@ def build_session_summary(
                 errors.append(error)
         goal = payload.get("goal") or payload.get("description") or payload.get("objective")
         if isinstance(goal, dict):
-            goal = goal.get("goal") or goal.get("description") or str(goal)
+            goal = goal.get("goal") or goal.get("description") or str(sanitize_payload(goal))
         if isinstance(goal, str) and goal:
             goals.append(goal)
         task_id = payload.get("task_id")

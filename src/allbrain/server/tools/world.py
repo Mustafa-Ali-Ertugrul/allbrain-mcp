@@ -88,6 +88,7 @@ def simulate_action_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
             "observation_event": event_to_read(observation_event).model_dump(mode="json"),
             "simulation_event": event_to_read(sim_event).model_dump(mode="json"),
             "simulation": sim_result.model_dump(mode="json"),
+            "basis": "default_formula",
         },
     )
 
@@ -128,8 +129,10 @@ def register_tools(mcp, context: BrainContext) -> None:
         runs the action through the world model's transition function. The model
         recognises only four verbs — ``deploy``, ``run_tests``, ``rollback``,
         ``scale`` — and returns fixed fallback scores (success=0.85, risk=0.15,
-        cost=0.25) for all other actions. The ``limit`` argument is accepted for
-        API consistency but has no effect.
+        cost=0.25) for all other actions. The answer reports
+        ``basis: "default_formula"`` because this tool never learns from the event
+        log. The ``limit`` argument is accepted for API consistency but has no
+        effect.
 
         Use this to preview likely outcomes before executing a real action —
         especially useful for high-risk or irreversible actions. Output is a

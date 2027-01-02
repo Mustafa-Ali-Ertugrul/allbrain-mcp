@@ -23,12 +23,12 @@ def test_words_are_split_as_before(boundary: re.Pattern[str]) -> None:
 
 @BOUNDARIES
 def test_long_capitals_take_linear_time(boundary: re.Pattern[str]) -> None:
-    started = time.perf_counter()
+    started = time.process_time()  # processor time: other tests run at the same moment
     boundary.sub(" ", "A" * 200_000)
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2
 
 
 def test_a_note_with_long_capitals_is_tokenized_quickly() -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     assert tokenize_code_aware("A" * 100_000) == ["a" * 100_000]
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2

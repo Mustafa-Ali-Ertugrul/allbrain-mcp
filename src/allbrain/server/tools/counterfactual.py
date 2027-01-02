@@ -89,6 +89,7 @@ def generate_counterfactual_impl(context: BrainContext, **kwargs: Any) -> ToolRe
         "best": best_payload,
         "decision_regret": best_payload["regret"] if best_payload else 0.0,
         "recommendation": recommendation_payload,
+        "basis": "default_formula",
     }
     audit_tool_call(
         context,
@@ -119,6 +120,7 @@ def rank_alternatives_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         data={
             "state": current_state.model_dump(mode="json"),
             "ranked": [item.model_dump(mode="json") for item in ranked],
+            "basis": "default_formula",
         },
     )
 
@@ -134,7 +136,9 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Explores what-if scenarios that branch from the specified action. Each
         counterfactual includes a probability estimate, improvement score, and regret
-        score. Use this to evaluate what might happen if a different choice were made.
+        score. Alternatives and scores come from fixed rules, not from the event log,
+        so the answer reports ``basis: "default_formula"``. Use this to evaluate what
+        might happen if a different choice were made.
 
         Use before high-stakes decisions to explore alternative choices. Less
         comprehensive than `generate_scenarios` which includes richer external context.
@@ -173,7 +177,8 @@ def register_tools(mcp, context: BrainContext) -> None:
 
         Accepts a list of action descriptions and returns them ordered by expected
         outcome quality, estimated from fixed rules and the current world state. Actions
-        the rules do not know all get the same default estimate.
+        the rules do not know all get the same default estimate. The answer reports
+        ``basis: "default_formula"`` because no event history is learned here.
 
         Use this when you have a discrete set of possible actions and need an
         ordering. For deeper per-action what-if analysis, use `generate_counterfactual`

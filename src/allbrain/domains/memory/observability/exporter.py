@@ -4,6 +4,7 @@ import hashlib
 from collections import defaultdict
 
 from allbrain.domains.memory.observability.span import Span
+from allbrain.security.redaction import sanitize_payload
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
@@ -89,4 +90,8 @@ def _attributes(span: Span) -> list[dict[str, object]]:
         "latency_ms": span.latency_ms,
         "cost_usd": span.cost_usd,
     } | span.attributes
-    return [{"key": key, "value": {"stringValue": str(value)}} for key, value in base.items() if value is not None]
+    return [
+        {"key": key, "value": {"stringValue": str(sanitize_payload(value))}}
+        for key, value in base.items()
+        if value is not None
+    ]

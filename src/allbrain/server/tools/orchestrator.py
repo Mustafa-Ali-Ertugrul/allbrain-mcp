@@ -245,7 +245,8 @@ def _register_run_decision_pipeline_tool(mcp, context: BrainContext) -> None:
         Orchestrates counterfactual reasoning, scenario generation, foresight planning,
         meta-reasoning, uncertainty estimation, and information-need detection into a
         single pipeline run. The pipeline evaluates the provided objective and returns
-        a ranked recommendation with evidence.
+        a ranked recommendation with evidence. Its economic section uses the fixed
+        deterministic formula and reports ``basis: "default_formula"``.
 
         Use this for high-stakes decisions where multiple perspectives add value. For
         simpler individual analyses, use the standalone tools (evaluate_plan,

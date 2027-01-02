@@ -3,26 +3,45 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import Field
 
+from allbrain.core.tokens import estimate_tokens
 from allbrain.models.schemas import ContextPackInput, ToolResult
+from allbrain.security.redaction import mask_before_cut, sanitize_payload
 from allbrain.server.context import BrainContext
 from allbrain.server.tools._shared import audit_tool_call, bind_session_id
-from allbrain.server.tools.decorators import handle_tool_errors
+from allbrain.server.tools.decorators import cache_project_lookups, handle_tool_errors
 from allbrain.server.tools.knowledge_graph import capture_knowledge_graph
 from allbrain.server.tools.memory import retrieve_memory_impl
+from allbrain.server.tools.projections import build_resume_point, shorten
 from allbrain.server.tools.sessions import build_session_report
 from allbrain.server.tools.snapshots import resume_project_impl
 from allbrain.server.tools.tasks import get_task_graph_impl
 
 _AUDIT_EVENT_TYPES: frozenset[str] = frozenset({"tool_call", "tool_call_outcome"})
+# Bookkeeping of the queue and the scheduler: it says nothing about the work itself.
+_PLUMBING_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "lease_acquired",
+        "lease_renewed",
+        "lease_released",
+        "queue_item_enqueued",
+        "queue_item_dequeued",
+        "selection_decision",
+    }
+)
+# Notes were written to be read, so they get more room than the texts put together from events.
+_MEMORY_TEXT_CAPS = {"memories": 2000, "similar_workflows": 600, "failure_patterns": 600}
+_COMPLETED_CAP = 5
 _EVIDENCE_EVENT_TYPES: frozenset[str] = frozenset({"task_completed", "evidence_recorded"})
 _PREVIEW_MAX_CHARS = 180
+_PREVIEWS = 10  # Only the newest events show their payload; list_events and get_event have the rest.
+_RESUME_TEXTS = frozenset({"goal", "blocked_reason", "next_step", "progress"})
+_MEMORY_EVENT_LIMIT = 2000
 
 
 class GraphContextPackInput(ContextPackInput):
@@ -61,6 +80,7 @@ def _event_records(data: Any) -> list[Any]:
 def _payload_preview(payload: Any, *, max_chars: int = _PREVIEW_MAX_CHARS) -> str | None:
     if not isinstance(payload, dict) or not payload:
         return None
+    payload = sanitize_payload(payload)
     parts: list[str] = []
     running = 0
     # Stored payloads have sorted keys, so a long nested value could hide the short facts after it.
@@ -77,8 +97,12 @@ def _payload_preview(payload: Any, *, max_chars: int = _PREVIEW_MAX_CHARS) -> st
         return None
     joined = "; ".join(parts)
     if len(joined) > max_chars:
-        return f"{joined[: max_chars - 1]}…"
+        return f"{mask_before_cut(joined, max_chars - 1)}…"
     return joined
+
+
+def _without_nulls(entry: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in entry.items() if value is not None}
 
 
 def _filter_events(
@@ -95,15 +119,17 @@ def _filter_events(
         if cutoff is not None and created is not None and not _within_window(created, cutoff=cutoff):
             continue
         filtered.append(
-            {
-                "id": event.get("id"),
-                "type": event.get("type"),
-                "created_at": event.get("created_at"),
-                "source": event.get("source"),
-                "task_hint": event.get("task_hint"),
-                "file_path": event.get("file_path"),
-                "payload_preview": _payload_preview(event.get("payload")),
-            }
+            _without_nulls(
+                {
+                    "id": event.get("id"),
+                    "type": event.get("type"),
+                    "created_at": event.get("created_at"),
+                    "source": event.get("source"),
+                    "task_hint": event.get("task_hint"),
+                    "file_path": event.get("file_path"),
+                    "payload_preview": _payload_preview(event.get("payload")) if len(filtered) < _PREVIEWS else None,
+                }
+            )
         )
         if len(filtered) >= limit:
             break
@@ -264,13 +290,16 @@ def _load_recent_events(
     cutoff: datetime,
     event_limit: int,
     exclude_audit: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> tuple[list[Any], bool]:
-    exclude_types = set(_AUDIT_EVENT_TYPES) if exclude_audit else None
+    exclude_types = set(_AUDIT_EVENT_TYPES | _PLUMBING_EVENT_TYPES) if exclude_audit else None
     chronological = context.repository.list_visible_events(
         project_path=context.project_path,
         since=cutoff,
         exclude_types=exclude_types,
         limit=event_limit,
+        exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     if any(getattr(event, "source", None) != "git_observer" for event in chronological):
         return list(reversed(chronological)), False
@@ -279,6 +308,8 @@ def _load_recent_events(
         project_path=context.project_path,
         exclude_types=exclude_types,
         limit=fallback_limit,
+        exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     meaningful = [event for event in fallback_pool if getattr(event, "source", None) != "git_observer"]
     if meaningful:
@@ -316,6 +347,7 @@ def _load_file_events(
     event_limit: int,
     exclude_audit: bool,
     window_fallback: bool,
+    session_safety: dict[int, bool] | None = None,
 ) -> list[Any]:
     exclude_types = set(_AUDIT_EVENT_TYPES) if exclude_audit else None
     events = context.repository.list_visible_events(
@@ -323,6 +355,8 @@ def _load_file_events(
         since=None if window_fallback else cutoff,
         exclude_types=exclude_types,
         limit=_file_history_scan_limit(event_limit),
+        exclude_unsafe_summaries=True,
+        _session_safety=session_safety,
     )
     return [event for event in events if getattr(event, "file_path", None)]
 
@@ -375,12 +409,16 @@ def _refresh_returned_page_freshness(pack: dict[str, Any]) -> None:
     staleness["returned_event_count"] = len(returned)
 
 
+def _pack_text(pack: dict[str, Any]) -> str:
+    return json.dumps(pack, ensure_ascii=False, default=str)
+
+
 def _pack_size(pack: dict[str, Any]) -> int:
-    return len(json.dumps(pack, ensure_ascii=False, default=str))
+    return len(_pack_text(pack))
 
 
 _FILE_HISTORY_MAX_FILES = 8
-_FILE_HISTORY_MAX_EVENTS_PER_FILE = 5
+_FILE_HISTORY_MAX_EVENTS_PER_FILE = 3
 
 
 def _file_history(
@@ -402,13 +440,15 @@ def _file_history(
             entries = by_file[path] = []
             file_order.append(path)
         entries.append(
-            {
-                "id": event.id,
-                "type": event.type,
-                "source": event.source,
-                "created_at": event.created_at.isoformat(),
-                "task_hint": event.task_hint,
-            }
+            _without_nulls(
+                {
+                    "id": event.id,
+                    "type": event.type,
+                    "source": event.source,
+                    "created_at": event.created_at.isoformat(),
+                    "task_hint": event.task_hint,
+                }
+            )
         )
     history: list[dict[str, Any]] = []
     for path in file_order[:max_files]:
@@ -530,7 +570,7 @@ def _shorten_entries(items: list[Any], *, max_items: int, max_chars: int) -> lis
             for key in ("content", "rationale"):
                 value = entry.get(key)
                 if isinstance(value, str) and len(value) > max_chars:
-                    entry[key] = f"{value[: max_chars - 1]}…"
+                    entry[key] = shorten(value, max_chars)
         shortened.append(entry)
     return shortened
 
@@ -586,6 +626,12 @@ def _shrink_project_lists(project: Any, *, max_items: int) -> list[str]:
             changed.append(f"project.{key}")
             if key == "open_tasks" and "open_tasks_truncated" in project:
                 project["open_tasks_truncated"] = True
+            if key == "completed":
+                project["completed_truncated"] = True
+    stale = project.get("stale_open_tasks")
+    if isinstance(stale, list) and len(stale) > max_items:
+        project["stale_open_tasks"] = stale[:max_items]  # Oldest first here: the front matters.
+        changed.append("project.stale_open_tasks")
     return changed
 
 
@@ -671,19 +717,31 @@ def _trim_stage_5_drop_memory_and_shrink_project(pack: dict[str, Any]) -> list[s
     return changed + _shrink_project_lists(pack.get("project"), max_items=2)
 
 
-def _trim_stage_6_shrink_pinned_and_locks(pack: dict[str, Any]) -> list[str]:
+def _trim_stage_6_shorten_resume_point(pack: dict[str, Any]) -> list[str]:
+    """Keep where to continue in short form; the lists of the handoff can be read from its event."""
+    point = pack.get("resume_point")
+    if not isinstance(point, dict):
+        return []
+    short = {key: shorten(value, 120) if key in _RESUME_TEXTS else value for key, value in point.items()}
+    if "handoff" in point:
+        short["handoff"] = {k: shorten(v, 120) for k, v in point["handoff"].items() if not isinstance(v, list)}
+    pack["resume_point"] = short
+    return ["resume_point"] if short != point else []
+
+
+def _trim_stage_7_shrink_pinned_and_locks(pack: dict[str, Any]) -> list[str]:
     return _shrink_pinned_memories(pack, max_items=1, max_chars=100) + _shrink_active_locks(pack, max_items=3)
 
 
-def _trim_stage_7_drop_pinned(pack: dict[str, Any]) -> list[str]:
+def _trim_stage_8_drop_pinned(pack: dict[str, Any]) -> list[str]:
     return _shrink_pinned_memories(pack, max_items=0, max_chars=100)
 
 
-def _trim_stage_8_drop_project_lists(pack: dict[str, Any]) -> list[str]:
+def _trim_stage_9_drop_project_lists(pack: dict[str, Any]) -> list[str]:
     return _shrink_project_lists(pack.get("project"), max_items=0)
 
 
-def _trim_stage_9_drop_locks(pack: dict[str, Any]) -> list[str]:
+def _trim_stage_10_drop_locks(pack: dict[str, Any]) -> list[str]:
     """Locks protect files another agent is working on, so they go last."""
     return _shrink_active_locks(pack, max_items=0)
 
@@ -695,24 +753,19 @@ _TRIM_STAGES = (
     _trim_stage_3_clear_events_and_shrink_memory,
     _trim_stage_4_shorten_pinned,
     _trim_stage_5_drop_memory_and_shrink_project,
-    _trim_stage_6_shrink_pinned_and_locks,
-    _trim_stage_7_drop_pinned,
-    _trim_stage_8_drop_project_lists,
-    _trim_stage_9_drop_locks,
+    _trim_stage_6_shorten_resume_point,
+    _trim_stage_7_shrink_pinned_and_locks,
+    _trim_stage_8_drop_pinned,
+    _trim_stage_9_drop_project_lists,
+    _trim_stage_10_drop_locks,
 )
-
-_TOKEN_CHARS = 4
-
-
-def _estimate_tokens(size_chars: int) -> int:
-    return math.ceil(size_chars / _TOKEN_CHARS)
 
 
 def _sync_token_count(pack: dict[str, Any]) -> int:
     """Set ``token_count`` from the serialized pack size, including the field itself."""
     pack["token_count"] = 0
     for _ in range(8):
-        estimated = _estimate_tokens(_pack_size(pack))
+        estimated = estimate_tokens(_pack_text(pack))
         if estimated == pack["token_count"]:
             return estimated
         pack["token_count"] = estimated
@@ -786,6 +839,13 @@ def _assemble_context_pack(
     events: list[Any],
 ) -> dict[str, Any]:
     """Assemble the context pack dict from already-loaded source data."""
+    project_point = project.get("resume_point") if project else None
+    resume_point = build_resume_point(task) if data.task_id else project_point
+    if project:
+        project = {key: value for key, value in project.items() if key != "resume_point"}
+        completed = project.get("completed")
+        if isinstance(completed, list) and len(completed) > _COMPLETED_CAP:
+            project |= {"completed": completed[-_COMPLETED_CAP:], "completed_truncated": True}
     pack: dict[str, Any] = {
         "pack_version": 1,
         "generated_at": now.isoformat(),
@@ -802,6 +862,7 @@ def _assemble_context_pack(
         }
         if task
         else None,
+        "resume_point": resume_point,
         "project": project,
         "pinned_memories": pinned_memories,
         "active_locks": active_locks,
@@ -829,6 +890,27 @@ def _assemble_context_pack(
     )
     pack["verification"] = _verification_evidence(events=events, task_id=data.task_id)
     return pack
+
+
+def _focus_task_id(pack: dict[str, Any]) -> str | None:
+    """Return the requested task, else the one the project continues with."""
+    point = pack.get("resume_point")
+    return pack.get("task_id") or (point.get("task_id") if isinstance(point, dict) else None)
+
+
+def _pack_memory(context: BrainContext, found: dict[str, Any], task_id: str | None) -> dict[str, Any]:
+    """Put the notes tied to the task first and cut long texts; ``retrieve_memory`` returns them whole."""
+    memory = dict(found)
+    if task_id:
+        notes = context.repository.memories.list_task_notes(context.project_path, task_id)
+        hits = memory.get("memories") or []
+        by_id = {hit["id"]: hit for hit in hits}
+        bound = {note["id"]: {**by_id.get(note["id"], note), "bound_to_task": True} for note in notes}
+        memory["memories"] = [*bound.values(), *(hit for hit in hits if hit["id"] not in bound)]
+    for key, cap in _MEMORY_TEXT_CAPS.items():
+        items = memory.get(key) or []
+        memory[key] = _shorten_entries(items, max_items=len(items), max_chars=cap)
+    return memory
 
 
 def _collect_signal_fields(
@@ -865,6 +947,7 @@ def _collect_signal_fields(
 
 
 @handle_tool_errors
+@cache_project_lookups
 def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     data = GraphContextPackInput.model_validate(kwargs)
     bound_session_id = bind_session_id(context, None)
@@ -873,14 +956,16 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     knowledge_graph = capture_knowledge_graph(
         context,
         limit=data.limit,
-        full_history=data.full_history,
+        full_history=True,
         exclude_audit=data.exclude_audit,
     )
+    session_safety: dict[int, bool] = {}
     events, window_fallback = _load_recent_events(
         context,
         cutoff=cutoff,
         event_limit=data.event_limit,
         exclude_audit=data.exclude_audit,
+        session_safety=session_safety,
     )
     resume = resume_project_impl(
         context, detail="slim", include_git=data.include_git, use_snapshot=True, limit=data.limit
@@ -889,13 +974,15 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
     task = _resolve_task_focus(context, data.task_id, data.limit)
     query = _memory_query(explicit=data.query, task=task, project=project)
     mem_scope = "all" if data.include_global_memory else "project"
+    memory_limit = _MEMORY_EVENT_LIMIT if "limit" not in data.model_fields_set else data.limit
     memory = retrieve_memory_impl(
         context,
         query=query,
-        limit=data.limit,
+        limit=memory_limit,
         top_k=data.top_k,
         scope=mem_scope,
         include_embeddings=False,
+        _session_safety=session_safety,
     )
     session_pool_limit = max(data.session_limit, data.session_detail_limit)
     session_pool = build_session_report(
@@ -920,6 +1007,7 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         event_limit=data.event_limit,
         exclude_audit=data.exclude_audit,
         window_fallback=window_fallback,
+        session_safety=session_safety,
     )
     staleness = _build_staleness(
         source_events=events,
@@ -953,6 +1041,8 @@ def get_context_pack_impl(context: BrainContext, **kwargs: Any) -> ToolResult:
         file_events=file_events,
         events=events,
     )
+    if memory.ok and isinstance(memory.data, dict):
+        pack["memory"] = _pack_memory(context, memory.data, _focus_task_id(pack))
     pack = _trim_pack_to_budget(pack, data.max_tokens)
     audit_tool_call(
         context, tool_name="get_context_pack", tool_args=data.model_dump(mode="json"), session_id=bound_session_id
@@ -966,7 +1056,7 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
         task_id: str | None = None,
         query: str | None = None,
         window_hours: int = 24,
-        limit: int = 500,
+        limit: int | None = None,
         include_git: bool = True,
         top_k: int = 5,
         event_limit: int = 30,
@@ -984,21 +1074,26 @@ def register_tools(mcp: Any, context: BrainContext) -> None:
         temporal knowledge graph, and recent meaningful events. Supports optional
         ``max_tokens`` budget trimming; when even full trimming cannot reach the
         budget the response reports ``token_budget_exceeded: true``.
+
+        ``exclude_audit`` (default) leaves tool audit events and queue, lease and
+        selection bookkeeping out of ``recent_events``; its newest 10 entries show a
+        payload preview. Long memory texts are cut; ``retrieve_memory`` returns them whole.
         """
-        result = get_context_pack_impl(
-            context,
-            task_id=task_id,
-            query=query,
-            window_hours=window_hours,
-            limit=limit,
-            include_git=include_git,
-            top_k=top_k,
-            event_limit=event_limit,
-            session_limit=session_limit,
-            session_detail_limit=session_detail_limit,
-            full_history=full_history,
-            max_tokens=max_tokens,
-            exclude_audit=exclude_audit,
-            include_global_memory=include_global_memory,
-        )
+        args: dict[str, Any] = {
+            "task_id": task_id,
+            "query": query,
+            "window_hours": window_hours,
+            "include_git": include_git,
+            "top_k": top_k,
+            "event_limit": event_limit,
+            "session_limit": session_limit,
+            "session_detail_limit": session_detail_limit,
+            "full_history": full_history,
+            "max_tokens": max_tokens,
+            "exclude_audit": exclude_audit,
+            "include_global_memory": include_global_memory,
+        }
+        if limit is not None:
+            args["limit"] = limit
+        result = get_context_pack_impl(context, **args)
         return result.model_dump(mode="json")

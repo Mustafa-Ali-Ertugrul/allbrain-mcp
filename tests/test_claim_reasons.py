@@ -128,7 +128,9 @@ def test_a_reopened_task_is_not_called_completed(agents: tuple[BrainContext, Bra
     SITUATIONS["already_completed"](codex)
     _event(codex, "task_updated")
 
-    assert _miss(codex)["code"] == "not_queued"
+    answer = claim_task_impl(codex, task_id="t").model_dump(mode="json")
+    assert answer["ok"] and answer["data"] and answer["data"]["task_id"] == "t"
+    assert "reason" not in answer
 
 
 def test_a_task_reopened_after_the_last_attempt_did_not_fail(agents: tuple[BrainContext, BrainContext]) -> None:
@@ -139,7 +141,9 @@ def test_a_task_reopened_after_the_last_attempt_did_not_fail(agents: tuple[Brain
     assert complete_task_impl(codex, output="done", **_hit(codex)).ok
     _event(codex, "task_updated")
 
-    assert _miss(codex)["code"] == "not_queued"
+    answer = claim_task_impl(codex, task_id="t").model_dump(mode="json")
+    assert answer["ok"] and answer["data"] and answer["data"]["task_id"] == "t"
+    assert answer["data"]["attempts"] == 1
 
 
 @pytest.mark.parametrize("finish", ["completed", "deleted"])

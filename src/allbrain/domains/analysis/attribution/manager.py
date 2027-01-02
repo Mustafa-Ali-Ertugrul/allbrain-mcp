@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.attribution.allocator import allocate_credit
 from allbrain.domains.analysis.attribution.counterfactual import estimate_signal_impact
 from allbrain.domains.analysis.attribution.estimator import (
@@ -13,7 +14,6 @@ from allbrain.domains.analysis.attribution.matrix import detect_importance_chang
 from allbrain.domains.analysis.attribution.model import (
     ATTRIBUTION_COUNTERFACTUAL_INTERVAL,
 )
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 
 
 class AttributionManager:

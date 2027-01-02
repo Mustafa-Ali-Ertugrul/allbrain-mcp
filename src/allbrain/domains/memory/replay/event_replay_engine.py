@@ -58,6 +58,7 @@ from allbrain.domains.reasoning.tradeoff_engine.reducer import TradeoffReducer
 from allbrain.domains.reasoning.uncertainty.projection import UncertaintyProjection
 from allbrain.events import EventType
 from allbrain.models.schemas import EventRead
+from allbrain.orchestrator.task_state import TASK_EVENT_TYPES, TaskStateReducer
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +262,8 @@ class EventReplayEngine:
                 "unknown_event_count": 0,
             },
         }
+        task_reducer = TaskStateReducer()
+        task_reducer_state: dict[str, Any] = {"tasks": {}, "dependencies": [], "handoffs": []}
         reducers: list[tuple[str, Any]] = [
             ("belief", BeliefReducer()),
             ("contradiction", ContradictionReducer()),
@@ -304,11 +307,11 @@ class EventReplayEngine:
         ]
         event_buffers: dict[str, list[EventRead]] = {key: [] for _matches, key, _rebuild in _BUFFER_DISPATCH}
         for event in ordered[:cursor]:
-            _ingest_pre_cursor(state, event, reducers, event_buffers)
+            _ingest_pre_cursor(state, event, reducers, event_buffers, task_reducer, task_reducer_state)
         _flush_pre_cursor(state, reducers, event_buffers, cursor)
         frames: list[dict[str, Any]] = []
         for index, event in enumerate(ordered[cursor:end], start=cursor):
-            self._apply(state, event, reducers, event_buffers)
+            self._apply(state, event, reducers, event_buffers, task_reducer, task_reducer_state)
             frames.append(
                 {
                     "cursor": index + 1,
@@ -347,9 +350,11 @@ class EventReplayEngine:
         event: EventRead,
         reducers: list[tuple[str, Any]],
         event_buffers: dict[str, list[EventRead]],
+        task_reducer: TaskStateReducer,
+        task_reducer_state: dict[str, Any],
     ) -> None:
         _apply_reducers(state, event, reducers)
-        _apply_pre_cursor_state(state, event)
+        _apply_pre_cursor_state(state, event, task_reducer, task_reducer_state)
         for matches, buffer_key, rebuild in _BUFFER_DISPATCH:
             if matches(event):
                 event_buffers[buffer_key].append(event)
@@ -844,7 +849,9 @@ _BUFFER_DISPATCH: tuple[tuple[Any, str, Any], ...] = (
 )
 
 
-def _apply_pre_cursor_state(state: dict[str, Any], event: EventRead) -> None:
+def _apply_pre_cursor_state(
+    state: dict[str, Any], event: EventRead, task_reducer: TaskStateReducer, task_reducer_state: dict[str, Any]
+) -> None:
     if str(getattr(event, "type", "")) == EventType.BELIEF_DRIFT_DETECTED.value:
         payload = getattr(event, "payload", None)
         if isinstance(payload, dict):
@@ -853,7 +860,7 @@ def _apply_pre_cursor_state(state: dict[str, Any], event: EventRead) -> None:
                 context_key = "default"
             prev = state["drift"].get(context_key, {"context_key": context_key, "count": 0})
             state["drift"][context_key] = {"context_key": context_key, "count": int(prev.get("count", 0)) + 1}
-    _apply_pre_cursor_task(state, event)
+    _apply_pre_cursor_task(state, event, task_reducer, task_reducer_state)
     if not _is_known_event(event.type):
         state.setdefault("unknown_events", []).append({"id": event.id, "type": event.type})
         foundations = state.setdefault(
@@ -872,27 +879,28 @@ def _apply_pre_cursor_state(state: dict[str, Any], event: EventRead) -> None:
         )
 
 
-def _apply_pre_cursor_task(state: dict[str, Any], event: EventRead) -> None:
+def _apply_pre_cursor_task(
+    state: dict[str, Any], event: EventRead, task_reducer: TaskStateReducer, task_reducer_state: dict[str, Any]
+) -> None:
+    if event.type not in TASK_EVENT_TYPES:
+        return
     task_id = event.payload.get("task_id")
     if not isinstance(task_id, str) or not task_id:
         return
-    task = state["tasks"].setdefault(task_id, {"task_id": task_id, "status": "unknown"})
-    if event.type == EventType.TASK_CREATED.value:
-        task["status"] = "created"
-        task["goal"] = event.payload.get("goal")
-    elif event.type == EventType.TASK_ASSIGNED.value:
-        task["status"] = "assigned"
-        task["agent_id"] = event.payload.get("agent_id") or event.agent_id
-    elif event.type == EventType.TASK_STARTED.value:
-        task["status"] = "started"
-    elif event.type == EventType.TASK_COMPLETED.value:
-        task["status"] = "completed"
-    elif event.type == EventType.TASK_FAILED.value:
-        task["status"] = "failed"
-        task["failure"] = event.payload.get("reason") or event.payload.get("error")
+    task_reducer.apply_event(task_reducer_state, event)
+    reduced_task = task_reducer_state["tasks"].get(task_id)
+    if reduced_task is None:
+        return
+    task = {
+        "task_id": task_id,
+        "status": reduced_task["status"],
+        "goal": reduced_task.get("goal"),
+        "agent_id": reduced_task.get("owner"),
+        "failure": reduced_task.get("failure"),
+    }
+    state["tasks"][task_id] = task
+    if event.type == EventType.TASK_FAILED.value and task["status"] == "failed":
         state["failures"].append({"task_id": task_id, "event_id": event.id, "reason": task["failure"]})
-    elif event.type == EventType.TASK_BLOCKED.value:
-        task["status"] = "blocked"
 
 
 def _ingest_pre_cursor(
@@ -900,10 +908,12 @@ def _ingest_pre_cursor(
     event: EventRead,
     reducers: list[tuple[str, Any]],
     event_buffers: dict[str, list[EventRead]],
+    task_reducer: TaskStateReducer,
+    task_reducer_state: dict[str, Any],
 ) -> None:
     for _key, reducer in reducers:
         _apply_reducer(reducer, event)
-    _apply_pre_cursor_state(state, event)
+    _apply_pre_cursor_state(state, event, task_reducer, task_reducer_state)
     for matches, buffer_key, _rebuild in _BUFFER_DISPATCH:
         if matches(event):
             event_buffers[buffer_key].append(event)

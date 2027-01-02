@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from allbrain.core import StateEngine
@@ -36,7 +37,13 @@ class MultiAgentResumeEngine:
         include_git: bool,
         use_snapshot: bool,
         threshold: float = 0.7,
+        newest_event_at: datetime | None = None,
     ) -> dict[str, Any]:
+        """Build the layered resume.
+
+        ``newest_event_at`` is the time of the project's newest event; pass it when *events* is only a selection,
+        because it decides which conflicts are recent.
+        """
         global_state = self.incremental_engine.resume(
             project_path=project_path,
             project_id=project_id,
@@ -50,7 +57,14 @@ class MultiAgentResumeEngine:
         resolved = self.resolver.resolve(conflicts, events, agent_view)
         merged_events = self.merge_engine.merge(events, resolved)
         merged_state = self.state_engine.build_state({"events": merged_events, "git": global_state.get("git", {})})
-        decision_view = self._decision_view(global_state=global_state, conflicts=conflicts, resolved=resolved)
+        if newest_event_at is None:
+            newest_event_at = max((_as_utc(event.created_at) for event in events), default=None)
+        decision_view = self._decision_view(
+            global_state=global_state,
+            conflicts=conflicts,
+            resolved=resolved,
+            newest_event_at=newest_event_at,
+        )
         layered = {
             "global_view": global_state,
             "agent_view": agent_view,
@@ -62,12 +76,35 @@ class MultiAgentResumeEngine:
         return global_state | {"next_step": decision_view["next_step"]} | layered
 
     def _decision_view(
-        self, *, global_state: dict[str, Any], conflicts: list[dict[str, Any]], resolved: list[dict[str, Any]]
+        self,
+        *,
+        global_state: dict[str, Any],
+        conflicts: list[dict[str, Any]],
+        resolved: list[dict[str, Any]],
+        newest_event_at: datetime | None = None,
     ) -> dict[str, Any]:
-        if conflicts:
-            first = conflicts[0]
-            target = first.get("file") or first.get("task") or first["level"]
-            unresolved = [item for item in resolved if item.get("status") != "resolved"]
+        recent_conflicts = [
+            conflict
+            for conflict in conflicts
+            if (conflict_at := _conflict_time(conflict.get("at"))) is not None
+            and newest_event_at is not None
+            and timedelta() <= _as_utc(newest_event_at) - conflict_at <= timedelta(hours=24)
+        ]
+        if recent_conflicts:
+            newest = max(
+                recent_conflicts,
+                key=lambda conflict: (
+                    _conflict_time(conflict.get("at")) or datetime.min.replace(tzinfo=UTC),
+                    _conflict_key(conflict),
+                ),
+            )
+            target = newest.get("file") or newest.get("task") or newest.get("level", "conflict")
+            recent_keys = {_conflict_key(conflict) for conflict in recent_conflicts}
+            unresolved = [
+                item
+                for item in resolved
+                if _conflict_key(item.get("conflict") or {}) in recent_keys and item.get("status") != "resolved"
+            ]
             return {
                 "next_step": f"resolve conflict in {target}",
                 "required_action": "manual_conflict_review" if unresolved else "resolve_conflict",
@@ -80,3 +117,26 @@ class MultiAgentResumeEngine:
             "resolved_conflicts": resolved,
             "confidence": 1.0,
         }
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _conflict_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return _as_utc(parsed)
+
+
+def _conflict_key(conflict: dict[str, Any]) -> tuple[str, ...]:
+    evidence = conflict.get("evidence_event_ids")
+    if not isinstance(evidence, list):
+        return ()
+    return tuple(str(event_id) for event_id in evidence)

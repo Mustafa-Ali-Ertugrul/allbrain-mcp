@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from allbrain.core.ordering import canonical_event_sort
 from allbrain.domains.analysis.causal.estimator import estimate_treatment_effect
 from allbrain.domains.analysis.causal.intervention import top_alternatives
-from allbrain.domains.memory.foundations.ordering import canonical_event_sort
 
 
 class CausalManager:

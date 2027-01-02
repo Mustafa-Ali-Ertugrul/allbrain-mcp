@@ -149,6 +149,23 @@ reconciliation. Use a temporary project and database for an isolated test.
 clients. If those clients disagree, it refuses before stopping any servers;
 pass `--db-path <file>` to choose the database explicitly. No history is merged.
 
+### Lifecycle hooks
+
+`allbrain install --claude --hooks` adds AllBrain hooks to
+`<project>/.claude/settings.json`: `SessionStart`, `PreToolUse`, `PostToolUse`,
+`Stop` and `SessionEnd`. Every command runs `allbrain hook <event> --claude`:
+open tasks are shown at session start, the edit tools `Edit`, `Write`,
+`MultiEdit` and `NotebookEdit` are checked against path locks and recorded as
+`file_modified`, `Stop` can ask the agent once per turn to save its task record,
+and `SessionEnd` closes the session with a summary. Cursor and Codex get only a
+template file under `.allbrain/hooks/`. If you installed hooks with an older
+version, run the hook installation again: old entries without `--claude` are
+replaced and your own hooks stay. `allbrain uninstall` removes the AllBrain
+hook entries and templates of the selected clients again and keeps foreign
+hooks and the rest of `.allbrain`. When the database is locked or unusable, a
+hook waits about 5 seconds at most, answers with neutral JSON and exits 0. See
+[Lifecycle hooks](https://github.com/Mustafa-Ali-Ertugrul/allbrain-mcp/blob/main/docs/setup.md#lifecycle-hooks).
+
 ### Tool profiles
 
 Start with `--tool-profile minimal` (3 tools) and expand when needed:
