@@ -348,6 +348,8 @@ _ASSIGNMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTE_RUN_RE = {quote: re.compile(rf"(?<!\\)\\*+{quote}|\n") for quote in "\"'"}
+_SINGLE_STOP_RE = re.compile(r"""(?P<boundary>"(?=[,:\}\]]))|(?P<quote>(?<!\\)\\*+'|\n)""")
+_UNQUOTED_TOKEN_RE = re.compile(r"[^\s,;\"'`]+")
 _ASSIGNMENT_FOLLOW_RE = re.compile(r"[ \t]*[=:]")
 _ASSIGNMENT_REJECT_LIMIT = 64  # After this many rejected matches at one end, mask the rest of the run (fail closed).
 # "dbPassword" and "PGPASSWORD" name a secret; "token" and "key" count only as a word of their own ("accessToken").
@@ -420,20 +422,68 @@ def is_secret_value(name: str, value: str, *, quoted: bool) -> bool:
     return _is_word_only_secret(name, value, key, quoted=quoted)
 
 
-def _closing_quote(text: str, start: int, opening: str) -> tuple[int, int] | None:
+def _json_boundary_start(text: str, quote: int, floor: int) -> int:
+    while quote > floor and text[quote - 1] == "\\":
+        quote -= 1
+    return quote
+
+
+def _closing_quote(text: str, start: int, opening: str) -> tuple[tuple[int, int] | None, int | None]:
     """Return where the value that ``opening`` starts ends, and the position after its closing quote.
 
     Each level of JSON nesting doubles the backslashes and adds one, so a quote with ``k`` of them is closed by
     ``k + n * (k + 1)`` backslashes with an even ``n``; an odd ``n`` is a quote inside the value.
     """
     depth = len(opening) - 1
-    for found in _QUOTE_RUN_RE[opening[-1]].finditer(text, start):
+    if opening[-1] == "'":
+        for found in _SINGLE_STOP_RE.finditer(text, start):
+            if found.group("boundary") is not None:
+                return None, _json_boundary_start(text, found.start(), start)
+            if found.group() == "\n":
+                return None, None
+            extra = len(found.group()) - 1 - depth
+            if extra < 0:
+                return None, None
+            if extra % (2 * (depth + 1)) == 0:
+                return (found.end() - 1 - depth, found.end()), None
+        return None, None
+    boundary = None
+    for found in _QUOTE_RUN_RE['"'].finditer(text, start):
+        if found.group() == "\n":
+            return None, boundary
+        if boundary is None and found.end() < len(text) and text[found.end()] in ",:}]":
+            boundary = _json_boundary_start(text, found.end() - 1, start)
         extra = len(found.group()) - 1 - depth
-        if found.group() == "\n" or extra < 0:
-            return None
+        if extra < 0:
+            return None, boundary
         if extra % (2 * (depth + 1)) == 0:
-            return found.end() - 1 - depth, found.end()
-    return None
+            return (found.end() - 1 - depth, found.end()), None
+    return None, boundary
+
+
+def _unclosed_value(text: str, start: int, boundary: int | None) -> str | None:
+    if boundary is not None and (raw := text[start:boundary]).split() == [raw]:
+        return raw
+    token = _UNQUOTED_TOKEN_RE.match(text, start)
+    if token is None or (boundary is not None and token.end() > boundary):
+        return None
+    raw = token.group()
+    return raw.rstrip("\\") if token.end() < len(text) and text[token.end()] in "\"'" else raw
+
+
+def _quoted_assignment(text: str, match: re.Match[str]) -> tuple[int, int, int, str, bool, str] | None:
+    opening = match.group("open")
+    start = match.end()
+    closing, boundary = _closing_quote(text, start, opening)
+    if closing is not None:
+        raw_end, stop = closing
+        return start, raw_end, stop, text[start:raw_end], True, MASK
+    raw = _unclosed_value(text, start, boundary)
+    if raw is None:
+        return None
+    value = raw.rstrip(")]}>.:")
+    stop = start + len(raw)
+    return start, stop, stop, value, False, MASK
 
 
 def _assignment_hides_nested_match(text: str, *, start: int, end: int, raw_end: int, stop: int, quoted: bool) -> bool:
@@ -460,23 +510,22 @@ def mask_assignments(text: str) -> str:
     rejected = 0
     while (match := _ASSIGNMENT_RE.search(text, search_from)) is not None:
         name = match.group("name")
-        opening = match.group("open")
-        quoted = opening is not None
-        if opening is not None:
-            start = match.end()
-            closing = _closing_quote(text, start, opening)
-            if closing is None:
-                search_from = match.start() + 1
-                continue
-            raw_end, stop = closing
-            value = text[start:raw_end]
-        else:
-            raw_unquoted = match.group("unquoted")
+        if match.group("open") is None:
+            raw = match.group("unquoted")
             if match.end() < len(text) and text[match.end()] in "\"'":
-                raw_unquoted = raw_unquoted.rstrip("\\")
-            value = raw_unquoted.rstrip(")]}>.:")
+                raw = raw.rstrip("\\")
             start = match.start("unquoted")
-            raw_end = stop = start + len(raw_unquoted)
+            stop = start + len(raw)
+            keyq = match.group("keyq")
+            sep = match.group("sep")
+            mask = f"{keyq}{MASK}{keyq}" if keyq and sep.strip() == ":" else MASK
+            parts: tuple[int, int, int, str, bool, str] | None = (start, stop, stop, raw.rstrip(")]}>.:"), False, mask)
+        else:
+            parts = _quoted_assignment(text, match)
+        if parts is None:
+            search_from = match.start() + 1
+            continue
+        start, raw_end, stop, value, quoted, mask = parts
         end = start + len(value)
         if (
             _is_secret_name(name)
@@ -485,7 +534,7 @@ def mask_assignments(text: str) -> str:
                 text, start=start, end=end, raw_end=raw_end, stop=stop, quoted=quoted
             )
         ):
-            pieces.extend((text[last:start], MASK))
+            pieces.extend((text[last:start], mask))
             last = end
             search_from = stop
             rejected_end, rejected = -1, 0
@@ -609,6 +658,12 @@ def _mask_embedded_url_userinfo(text: str, found_types: dict[str, int]) -> str:
 
 def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
     """Mask sensitive query params and userinfo of every URL in the text, then pattern-mask."""
+    original = text
+    first = original[:1]
+    if first.isspace():
+        first = original.lstrip()[:1]
+    json_candidate = first in _JSON_START
+    before = dict(found_types) if json_candidate else {}
     if "//" in text and "@" in text:
         text = _mask_embedded_url_userinfo(text, found_types)
     if "=" in text and any(separator in text for separator in "?&#"):
@@ -617,6 +672,8 @@ def _mask_url_or_text(text: str, found_types: dict[str, int]) -> str:
     masked = mask_assignments(text)
     if masked != text:
         found_types["assignment"] = found_types.get("assignment", 0) + 1
+    if json_candidate and masked != original:
+        return _repair_json(original, masked, found_types, before)
     return masked
 
 
@@ -640,6 +697,99 @@ def _mask_secrets_patterns(text: str, found_types: dict[str, int]) -> str:
             found_types[secret_type] = found_types.get(secret_type, 0) + 1
             text = pattern.sub(MASK, text)
     return text
+
+
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_JSON_START = ("{", "[", '"')
+
+
+def _same_json_string(original: str, masked: Any) -> bool:
+    if not isinstance(masked, str):
+        return False
+    if original == masked:
+        return True
+    if not original.lstrip().startswith(_JSON_START):
+        return True
+    try:
+        original_inner = json.loads(original)
+    except (json.JSONDecodeError, RecursionError):
+        return True
+    try:
+        masked_inner = json.loads(masked)
+    except (json.JSONDecodeError, RecursionError):
+        return False
+    return _same_json_shape(original_inner, masked_inner)
+
+
+def _same_json_dict(original: dict[str, Any], masked: Any) -> bool:
+    return masked == MASK or (
+        isinstance(masked, dict)
+        and list(original) == list(masked)
+        and all(_same_json_shape(original[key], masked[key]) for key in original)
+    )
+
+
+def _same_json_list(original: list[Any], masked: Any) -> bool:
+    return masked == MASK or (
+        isinstance(masked, list)
+        and len(original) == len(masked)
+        and all(_same_json_shape(a, b) for a, b in zip(original, masked, strict=True))
+    )
+
+
+def _same_json_shape(original: Any, masked: Any) -> bool:
+    if isinstance(original, str):
+        return _same_json_string(original, masked)
+    if isinstance(original, dict):
+        return _same_json_dict(original, masked)
+    if isinstance(original, list):
+        return _same_json_list(original, masked)
+    if isinstance(original, bool) or original is None:
+        return type(masked) is type(original) and masked == original
+    if isinstance(masked, int | float) and not isinstance(masked, bool):
+        return True
+    return masked == MASK
+
+
+def _reaches_depth_limit(obj: Any, max_depth: int) -> bool:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if depth >= max_depth:
+            return True
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list | tuple):
+            stack.extend((child, depth + 1) for child in value)
+    return False
+
+
+def _repair_json(original: str, masked: str, found_types: dict[str, int], before: dict[str, int]) -> str:
+    try:
+        parsed = json.loads(original)
+    except (json.JSONDecodeError, RecursionError):
+        return masked
+    try:
+        masked_parsed = json.loads(masked)
+    except RecursionError:
+        return masked
+    except json.JSONDecodeError:
+        pass
+    else:
+        try:
+            if _same_json_shape(parsed, masked_parsed):
+                return masked
+        except RecursionError:
+            return masked
+    max_depth = _get_max_sanitize_depth()
+    if _reaches_depth_limit(parsed, max_depth):
+        return masked
+    repaired_types = dict(before)
+    repaired = _sanitize_payload_impl(parsed, repaired_types, max_depth=max_depth)
+    found_types.clear()
+    found_types.update(repaired_types)
+    separators = (",", ":") if re.search(r"[,:]\s", _JSON_STRING_RE.sub("", original)) is None else (", ", ": ")
+    return json.dumps(repaired, ensure_ascii=original.isascii(), separators=separators)
 
 
 def unique_keys(taken: dict[Any, Any]) -> Callable[[Any], Any]:
