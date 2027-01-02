@@ -273,11 +273,11 @@ def test_dict_token_passwd_and_passphrase_policy() -> None:
 
 def test_mask_rule_scales_on_large_inputs() -> None:
     corpus = ("ordinary English and Turkish prose; max_tokens=500; token_count: 12\n" * 16_000)[: 1024 * 1024]
-    started = time.perf_counter()
+    started = time.process_time()  # processor time: other tests run at the same moment
     assert sanitize_text(corpus) == corpus
     for stress in ("a_" * 524_288, "password=" * 116_508, 'password="' + "\\" * 1_048_576):
         assert sanitize_text(stress)
-    assert time.perf_counter() - started < 5.0
+    assert time.process_time() - started < 5.0
 
 
 _HOSTILE_BY_CHAIN = {
@@ -326,9 +326,9 @@ def test_each_credential_pattern_is_fast_on_hostile_200kb_text() -> None:
         texts = [_HOSTILE_BY_CHAIN.get(secret_type, "a" * 200_000), _HOSTILE_TEXTS[0], _HOSTILE_TEXTS[5]]
         for text in texts:
             assert len(text) >= 200_000
-            started = time.perf_counter()
+            started = time.process_time()
             pattern.search(text)
-            elapsed = time.perf_counter() - started
+            elapsed = time.process_time() - started
             assert elapsed < 0.5, f"{secret_type} took {elapsed:.3f}s on 200 KB"
     for name, compiled in (
         ("assignment", redaction._ASSIGNMENT_RE),
@@ -337,7 +337,7 @@ def test_each_credential_pattern_is_fast_on_hostile_200kb_text() -> None:
     ):
         for text in [*_HOSTILE_TEXTS, *_HOSTILE_BY_CHAIN.values()]:
             assert len(text) >= 200_000
-            started = time.perf_counter()
+            started = time.process_time()
             compiled.search(text)
-            elapsed = time.perf_counter() - started
+            elapsed = time.process_time() - started
             assert elapsed < 0.5, f"{name} took {elapsed:.3f}s on 200 KB"

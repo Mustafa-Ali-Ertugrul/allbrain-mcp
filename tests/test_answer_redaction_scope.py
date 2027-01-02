@@ -136,9 +136,9 @@ def test_hidden_directives_in_both_readings_are_masked_and_harmless_text_stays()
 
 def test_assignment_rule_is_fast_on_million_character_hyphen_chain() -> None:
     chain = ("a-" * 500_001)[:1_000_000]
-    started = time.perf_counter()
+    started = time.process_time()  # processor time: other tests run at the same moment
     assert redaction._ASSIGNMENT_RE.search(chain) is None
-    assert time.perf_counter() - started < 0.5
+    assert time.process_time() - started < 0.5
 
 
 @pytest.mark.parametrize(

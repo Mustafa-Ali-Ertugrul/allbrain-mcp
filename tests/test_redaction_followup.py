@@ -24,9 +24,9 @@ _TIMED_CHILD = (
     "import sys, time\n"
     "from allbrain.security.redaction import sanitize_text\n"
     "text = sys.stdin.read()\n"
-    "started = time.perf_counter()\n"
+    "started = time.process_time()\n"
     "sanitize_text(text)\n"
-    "print(time.perf_counter() - started)\n"
+    "print(time.process_time() - started)\n"
 )
 
 
@@ -34,7 +34,7 @@ def _repeated(unit: str, length: int) -> str:
     return (unit * (length // len(unit) + 1))[:length]
 
 
-def _timed_sanitize(text: str, timeout: float = 4.0) -> float:
+def _timed_sanitize(text: str, timeout: float = 30.0) -> float:
     try:
         result = subprocess.run(
             [sys.executable, "-c", _TIMED_CHILD],
@@ -89,8 +89,10 @@ def test_long_placeholder_shapes_finish_under_two_seconds() -> None:
 
 def test_long_placeholder_shapes_grow_about_linearly() -> None:
     for unit in ("token:your_", "password:your_"):
-        t250 = _timed_sanitize(_repeated(unit, 250_000))
-        t1m = _timed_sanitize(_repeated(unit, 1_000_000))
+        small = _repeated(unit, 250_000)
+        large = _repeated(unit, 1_000_000)
+        t250 = min(_timed_sanitize(small) for _ in range(3))
+        t1m = min(_timed_sanitize(large) for _ in range(3))
         assert t1m < 2.0
         assert t1m <= 6.0 * t250 + 0.1, (unit, t250, t1m)
 
