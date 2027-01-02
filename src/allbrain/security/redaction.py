@@ -329,7 +329,7 @@ _ASSIGNMENT_NAME_SUFFIXES = "|".join(
         {
             *(_sensitive_name_pattern(name) for name in _SENSITIVE_FIELD_NAMES),
             "token",
-            r"access[_-]?key(?:[_-]id)?",
+            r"access[_-]?key(?:[_-]?id)?",
             r"auth[_-]?key",
         },
         key=len,
@@ -400,7 +400,7 @@ def _is_word_only_secret(name: str, value: str, key: str, *, quoted: bool) -> bo
 def _is_secret_name(name: str) -> bool:
     """True when the field rules or any reading of *name* name a credential."""
     return _key_rule(name, False) >= 2 or any(
-        _SECRET_NAME_RE.search(form) and form not in _SAFE_KEY_DENYLIST for form in _key_variants(name)
+        _SECRET_NAME_RE.search(form) and form.lstrip("_") not in _SAFE_KEY_DENYLIST for form in _key_variants(name)
     )
 
 
@@ -471,9 +471,12 @@ def mask_assignments(text: str) -> str:
             raw_end, stop = closing
             value = text[start:raw_end]
         else:
-            value = match.group("unquoted").rstrip(")]}>.:")
+            raw_unquoted = match.group("unquoted")
+            if match.end() < len(text) and text[match.end()] in "\"'":
+                raw_unquoted = raw_unquoted.rstrip("\\")
+            value = raw_unquoted.rstrip(")]}>.:")
             start = match.start("unquoted")
-            raw_end = stop = match.end()
+            raw_end = stop = start + len(raw_unquoted)
         end = start + len(value)
         if (
             _is_secret_name(name)
@@ -524,7 +527,7 @@ def _key_rule(key: str, for_query: bool) -> int:
     matched_token = False
     matched_credential = False
     for normalized in variants:
-        if normalized in _SAFE_KEY_DENYLIST:
+        if normalized.lstrip("_") in _SAFE_KEY_DENYLIST:
             continue
         if normalized == "token":
             return 2
@@ -580,12 +583,17 @@ def _is_sensitive_key(key: str, *, value: Any = None, for_query: bool = False) -
 def _mask_query_pairs(text: str, found_types: dict[str, int]) -> str:
     def _replace(match: re.Match[str]) -> str:
         separator, name, value = match.groups()
+        trailing = ""
+        if match.end() < len(text) and text[match.end()] in "\"'":
+            stripped = value.rstrip("\\")
+            trailing = value[len(stripped) :]
+            value = stripped
         plain = unquote_plus(value)
         if _is_sensitive_key(unquote_plus(name), value=plain, for_query=True) or (
             plain != value and _matches_any_secret_pattern(plain)
         ):
             found_types["query_param"] = found_types.get("query_param", 0) + 1
-            return f"{separator}{name}={MASK}"
+            return f"{separator}{name}={MASK}{trailing}"
         return match.group(0)
 
     return _QUERY_PAIR_RE.sub(_replace, text)
