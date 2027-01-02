@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 import allbrain.config as config
+import allbrain.install as installer
 from allbrain import ops
 from allbrain.cli import main as cli_main
+from allbrain.install import probe
 from allbrain.ops import clients as ops_clients
 from allbrain.storage import BrainRepository, create_engine_for_path, init_db
 
@@ -63,11 +71,24 @@ CASES = [
     "install_good_dry_run",
     "install_invalid_json",
     "install_invalid_toml",
+    "install_write_failure",
+    "install_locked_fallback_failure",
     "uninstall_dry_run",
     "uninstall_failure",
+    "uninstall_failure_no_duplicate_path",
+    "uninstall_write_failure_continues",
     "uninstall_delete_existing_dry_run",
     "uninstall_delete_empty_dir_dry_run",
     "uninstall_legacy_subfolder_dry_run",
+    "events_markup_agent",
+    "start_markup_path",
+    "start_sandbox_markup_path",
+    "verify_markup_path",
+    "start_invalid_profile_markup",
+    "uninstall_unknown_client_markup",
+    "doctor_table_markup",
+    "probe_error_cut_before_mask",
+    "probe_detail_cut_before_mask",
 ]
 
 
@@ -108,19 +129,19 @@ def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(ops, "kill_allbrain_processes", forbidden_kill)
 
 
-def _seed_db(db_path: Path, project: Path) -> None:
+def _seed_db(db_path: Path, project: Path, *, agent: str = "agent-a") -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine_for_path(db_path)
     init_db(engine)
     repository = BrainRepository(engine)
     try:
-        session = repository.create_session(project, "agent-a")
+        session = repository.create_session(project, agent)
         repository.append_event(
             project_path=str(project),
             session_id=session.id or 0,
             type="task_started",
             source="agent",
-            agent_id="agent-a",
+            agent_id=agent,
             payload={"note": "ordinary event"},
         )
     finally:
@@ -128,15 +149,41 @@ def _seed_db(db_path: Path, project: Path) -> None:
         engine.dispose()
 
 
-def _allbrain_mcp_config(project: Path, db_path: Path) -> None:
-    config_path = project / ".mcp.json"
-    config_path.write_text(
+def _write_mcp_config(path: Path, db_path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps({"mcpServers": {"allbrain": {"command": "allbrain", "args": ["start", "--db-path", str(db_path)]}}}),
         encoding="utf-8",
     )
 
 
-def _combined_output(result: object) -> str:
+def _allbrain_mcp_config(project: Path, db_path: Path) -> None:
+    _write_mcp_config(project / ".mcp.json", db_path)
+
+
+def _run_probe_case(case: str, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    stream = io.StringIO()
+    if case == "probe_error_cut_before_mask":
+        secret_text = "x" * 280 + " sk-" + MARKER + "A" * 40
+
+        async def fail_probe(_server: dict[str, object], _results: list[object]) -> None:
+            raise RuntimeError(secret_text)
+
+        monkeypatch.setattr(probe, "_probe", fail_probe)
+    else:
+        content = "x" * 180 + " sk-" + MARKER + "A" * 40
+
+        async def add_failure(_server: dict[str, object], results: list[object]) -> None:
+            detail = probe.envelope_ok(SimpleNamespace(is_error=True, content=content))[1]
+            results.append(("events", "save_event", False, detail))
+
+        monkeypatch.setattr(probe, "_probe", add_failure)
+    with contextlib.redirect_stdout(stream):
+        code = probe.main([json.dumps({"command": "x", "args": []})])
+    return SimpleNamespace(exit_code=code, output=stream.getvalue(), stderr="", exception=None)
+
+
+def _combined_output(result: Any) -> str:
     text = result.output + (getattr(result, "stderr", "") or "")
     exception = getattr(result, "exception", None)
     if exception is not None:
@@ -158,6 +205,8 @@ def test_cli_output_masks_secret_paths(case: str, tmp_path: Path, monkeypatch: p
     broken_input = project / "broken.jsonl"
     broken_input.write_text("not json\n", encoding="utf-8")
     expect_folder = True
+    before_config: str | None = None
+    before_cursor: str | None = None
 
     if case == "status_good_text":
         _seed_db(db, project)
@@ -363,10 +412,98 @@ def test_cli_output_masks_secret_paths(case: str, tmp_path: Path, monkeypatch: p
         sub.mkdir()
         _allbrain_mcp_config(sub, db)
         args, expected = ["uninstall", "claude", "--dry-run", "--project", str(sub)], 0
+    elif case == "install_write_failure":
+        target = project / ".mcp.json"
+        _allbrain_mcp_config(project, db)
+        before_config = target.read_text(encoding="utf-8")
+
+        def fail_write_bytes(self: Path, _data: bytes) -> int:
+            raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "write_bytes", fail_write_bytes)
+        args, expected = (
+            ["install", "--claude", "--project", str(project), "--db-path", str(db), "--force"],
+            1,
+        )
+    elif case == "install_locked_fallback_failure":
+        target = project / ".mcp.json"
+        _allbrain_mcp_config(project, db)
+        before_config = target.read_text(encoding="utf-8")
+        real_write_bytes = Path.write_bytes
+        write_failed = {"done": False}
+
+        def locked_replace(_src: object, dst: object) -> None:
+            raise PermissionError(13, "locked", str(dst))
+
+        def partial_then_fail(self: Path, data: bytes) -> int:
+            if self.name == target.name and not write_failed["done"]:
+                write_failed["done"] = True
+                real_write_bytes(self, b"partial")
+                raise OSError("disk full")
+            return real_write_bytes(self, data)
+
+        monkeypatch.setattr(installer.os, "replace", locked_replace)
+        monkeypatch.setattr(Path, "write_bytes", partial_then_fail)
+        args, expected = (
+            ["install", "--claude", "--project", str(project), "--db-path", str(db), "--force"],
+            1,
+        )
+    elif case == "uninstall_failure_no_duplicate_path":
+        (project / ".mcp.json").write_text("{ invalid json\n", encoding="utf-8")
+        args, expected = ["uninstall", "claude", "--project", str(project)], 1
+    elif case == "uninstall_write_failure_continues":
+        _allbrain_mcp_config(project, db)
+        _write_mcp_config(project / ".cursor" / "mcp.json", db)
+        before_config = (project / ".mcp.json").read_text(encoding="utf-8")
+        before_cursor = (project / ".cursor" / "mcp.json").read_text(encoding="utf-8")
+
+        def fail_write_bytes(self: Path, _data: bytes) -> int:
+            raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "write_bytes", fail_write_bytes)
+        args, expected = ["uninstall", "claude", "cursor", "--project", str(project)], 1
+    elif case == "events_markup_agent":
+        _seed_db(db, project, agent="[/red]")
+        args, expected, expect_folder = ["events", "--project", str(project), "--db-path", str(db)], 0, False
+    elif case in {"start_markup_path", "start_sandbox_markup_path", "verify_markup_path"}:
+        bracket = tmp_path / "work[old]" / SECRET_FOLDER
+        (bracket / ".git").mkdir(parents=True)
+        bracket_db = bracket / "allbrain.db"
+
+        class FakeServer:
+            def run(self, **_kwargs: object) -> None:
+                return None
+
+        if case == "verify_markup_path":
+            monkeypatch.setattr(installer, "verify", lambda *_args, **_kwargs: None)
+            args, expected = ["verify", "--project", str(bracket), "--db-path", str(bracket_db)], 0
+        else:
+            monkeypatch.setattr(cli_main, "create_mcp_server", lambda *_args, **_kwargs: FakeServer())
+            if case == "start_markup_path":
+                args, expected = ["start", "--project", str(bracket), "--db-path", str(bracket_db)], 0
+            else:
+                args, expected = ["start", "--sandbox", "--project", str(bracket)], 0
+    elif case == "start_invalid_profile_markup":
+        args, expected, expect_folder = ["start", "--tool-profile", "[/red]"], 2, False
+    elif case == "uninstall_unknown_client_markup":
+        args, expected, expect_folder = ["uninstall", "[/red]"], 2, False
+    elif case == "doctor_table_markup":
+        _seed_db(db, project)
+        connection = sqlite3.connect(db)
+        try:
+            connection.execute('CREATE TABLE "[odd]" (x INTEGER)')
+            connection.commit()
+        finally:
+            connection.close()
+        args, expected, expect_folder = ["doctor", "--project", str(project), "--db-path", str(db)], 0, False
+    elif case in {"probe_error_cut_before_mask", "probe_detail_cut_before_mask"}:
+        args = None
+        expected = 1
+        expect_folder = False
     else:
         raise AssertionError(f"unhandled case: {case}")
 
-    result = runner.invoke(cli_main.app, args)
+    result = _run_probe_case(case, monkeypatch) if args is None else runner.invoke(cli_main.app, args)
     text = _combined_output(result)
 
     assert result.exit_code == expected, (case, text)
@@ -391,3 +528,25 @@ def test_cli_output_masks_secret_paths(case: str, tmp_path: Path, monkeypatch: p
         assert db.is_file()
     if case == "uninstall_delete_empty_dir_dry_run":
         assert (project / "emptydir").is_dir()
+    if case in {"start_markup_path", "start_sandbox_markup_path", "verify_markup_path"}:
+        assert "[old]" in text, (case, text)
+    if case in {"events_markup_agent", "start_invalid_profile_markup", "uninstall_unknown_client_markup"}:
+        assert "[/red]" in text, (case, text)
+    if case == "doctor_table_markup":
+        assert "[odd]" in text, (case, text)
+    if case == "uninstall_failure_no_duplicate_path":
+        failed_lines = list(dict.fromkeys(line for line in text.splitlines() if "Failed claude:" in line))
+        assert len(failed_lines) == 1, (case, text)
+        assert failed_lines[0].count("proj_db_password") == 1, (case, text)
+    if case in {"install_write_failure", "install_locked_fallback_failure"}:
+        assert "Cannot safely write config at" in text, (case, text)
+        assert before_config is not None
+        assert (project / ".mcp.json").read_text(encoding="utf-8") == before_config
+        assert list(project.glob("*.tmp")) == []
+    if case == "uninstall_write_failure_continues":
+        assert "Cannot safely write config at" in text, (case, text)
+        assert "Failed claude:" in text and "Failed cursor:" in text, (case, text)
+        assert before_config is not None and before_cursor is not None
+        assert (project / ".mcp.json").read_text(encoding="utf-8") == before_config
+        assert (project / ".cursor" / "mcp.json").read_text(encoding="utf-8") == before_cursor
+        assert list(project.rglob("*.tmp")) == []

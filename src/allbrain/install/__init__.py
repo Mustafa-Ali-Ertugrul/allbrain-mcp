@@ -209,19 +209,30 @@ def write_config_text(path: Path, text: str) -> None:
     that a client holds open is it written in place; callers keep a ``.bak`` for that case.
     """
     target = Path(os.path.realpath(path))  # a symlinked config stays a symlink
-    old = target.read_bytes() if target.exists() else b""
-    if b"\r\n" in old:
-        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    data = (b"\xef\xbb\xbf" if old.startswith(b"\xef\xbb\xbf") else b"") + text.encode("utf-8")
     temporary = target.with_name(f"{target.name}.allbrain-{os.getpid()}.tmp")
     try:
+        existed = target.exists()
+        old = target.read_bytes() if existed else b""
+        if b"\r\n" in old:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        data = (b"\xef\xbb\xbf" if old.startswith(b"\xef\xbb\xbf") else b"") + text.encode("utf-8")
         _drop_link(temporary).write_bytes(data)
         if target.exists():
             shutil.copymode(target, temporary)
         try:
             os.replace(temporary, target)
         except PermissionError:  # Windows: a client holds the file open and forbids renaming over it
-            target.write_bytes(data)
+            try:
+                target.write_bytes(data)
+            except OSError:
+                with suppress(OSError):
+                    if existed:
+                        target.write_bytes(old)
+                    else:
+                        target.unlink(missing_ok=True)
+                raise
+    except OSError as exc:
+        raise SystemExit(_shown(f"Cannot safely write config at {path}: {exc}")) from exc
     finally:
         _remove_temporary(temporary)
 
@@ -1130,7 +1141,7 @@ def _uninstall_part(path: Path, action: Callable[[], bool], failures: list[str])
     except (Exception, SystemExit) as exc:
         detail = exc.code if isinstance(exc, SystemExit) and exc.code else exc
         reason = " ".join(str(detail).split()) or type(exc).__name__
-        failures.append(reason if str(path) in reason else f"{path}: {reason}")
+        failures.append(reason if _shown(path) in reason else f"{path}: {reason}")
         return False
 
 

@@ -230,7 +230,7 @@ def _save_demo_event(project: Path = Path("."), db_path: Path | None = None) -> 
             payload={"description": task_desc, "source": "cli-onboard"},
             agent_id="cli-onboard",
         )
-        console.print(f"[green][OK] Event saved[/green] [dim](id: {event.id})[/dim]")
+        console.print(f"[green][OK] Event saved[/green] [dim](id: {escape(sanitize_text(str(event.id)))})[/dim]")
         console.print("  Restart your MCP client and call [bold]list_events()[/bold] to see it.")
     finally:
         engine.dispose()
@@ -366,7 +366,10 @@ def start(
     """Start AllBrain MCP server (stdio)."""
     valid_profiles = {"minimal", "coding", "research", "memory", "collaboration", "reasoning", "core", "full"}
     if tool_profile is not None and tool_profile not in valid_profiles:
-        console.print(f"[red]Invalid tool profile: {tool_profile!r}. Choose from {sorted(valid_profiles)}[/red]")
+        console.print(
+            f"[red]Invalid tool profile: {escape(repr(tool_profile))}. "
+            f"Choose from {escape(str(sorted(valid_profiles)))}[/red]"
+        )
         raise typer.Exit(code=2)
     if sandbox:
         db_path_source = ctx.get_parameter_source("db_path")
@@ -440,7 +443,7 @@ def run_mcp_server(
                 reconciled = reconcile_stale_sessions(context)
                 if reconciled:
                     console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-                console.log(f"AllBrain MCP started (sandbox) for {sanitize_text(str(project_path))}")
+                console.log(f"AllBrain MCP started (sandbox) for {escape(sanitize_text(str(project_path)))}")
                 server = create_mcp_server(context, tool_profile=tool_profile)
                 patch_stdio_newlines_for_windows()
             server.run(transport="stdio", show_banner=False)
@@ -463,7 +466,7 @@ def run_mcp_server(
             reconciled = reconcile_stale_sessions(context)
             if reconciled:
                 console.log(f"Reconciled {len(reconciled)} stale AllBrain session(s)")
-            console.log(f"AllBrain MCP started for {sanitize_text(str(project_path))}")
+            console.log(f"AllBrain MCP started for {escape(sanitize_text(str(project_path)))}")
             server = create_mcp_server(context, tool_profile=tool_profile)
             patch_stdio_newlines_for_windows()
         except Exception:
@@ -585,7 +588,7 @@ def verify(
 
     resolved_db = _resolve_db(db_path)
     project_path = find_project_root(project).resolve()
-    console.log(sanitize_text(f"Verifying AllBrain at {project_path} (db: {resolved_db})"))
+    console.log(escape(sanitize_text(f"Verifying AllBrain at {project_path} (db: {resolved_db})")))
     _verify(package_repo_root(), project_path, agent=agent, db_path=resolved_db)
 
 
@@ -759,10 +762,11 @@ def events(
         return
 
     for ev in rows:
-        when = str(ev.created_at)[:19] if ev.created_at else "-"
-        event_type = sanitize_text(str(ev.type))
-        agent = sanitize_text(str(ev.agent_id)) if ev.agent_id else "-"
-        console.print(f"[dim]{when}[/dim]  [bold]{event_type:<24}[/bold]  agent={agent}  id={str(ev.id)[:8]}")
+        when = escape(sanitize_text(str(ev.created_at)[:19] if ev.created_at else "-"))
+        event_type = escape(f"{sanitize_text(str(ev.type)):<24}")
+        agent = escape(sanitize_text(str(ev.agent_id))) if ev.agent_id else "-"
+        event_id = escape(sanitize_text(str(ev.id))[:8])
+        console.print(f"[dim]{when}[/dim]  [bold]{event_type}[/bold]  agent={agent}  id={event_id}")
 
 
 @app.command()
@@ -893,7 +897,7 @@ def _run_doctor_db_checks(
         health = False
 
     tables = sa_inspect(engine).get_table_names()
-    console.print(f"PASS  Tables:    {', '.join(t for t in tables if not t.startswith('_'))}")
+    console.print(f"PASS  Tables:    {escape(sanitize_text(', '.join(t for t in tables if not t.startswith('_'))))}")
 
     with engine.connect() as conn:
         active_count = conn.execute(
@@ -1170,7 +1174,10 @@ def _select_uninstall_clients(clients: list[str] | None, all_clients: bool, flag
     if clients:
         unknown = [c for c in clients if c not in CLIENTS]
         if unknown:
-            console.print(f"[red]Unknown client(s): {', '.join(unknown)}. Choose from {', '.join(CLIENTS)}[/red]")
+            console.print(
+                f"[red]Unknown client(s): {escape(sanitize_text(', '.join(unknown)))}. "
+                f"Choose from {escape(sanitize_text(', '.join(CLIENTS)))}[/red]"
+            )
             raise typer.Exit(code=2)
 
     selected_flags = [name.removeprefix("--") for name, on in flags_map.items() if on]

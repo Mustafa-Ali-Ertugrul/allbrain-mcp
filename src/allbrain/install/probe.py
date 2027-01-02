@@ -11,7 +11,7 @@ import json
 import sys
 from typing import Any
 
-from allbrain.security.redaction import sanitize_text
+from allbrain.security.redaction import mask_before_cut, sanitize_text
 
 CheckResult = tuple[str, str, bool, str]
 
@@ -31,10 +31,10 @@ def _envelope_data(result: Any) -> dict[str, Any]:
 def envelope_ok(result: Any) -> tuple[bool, str]:
     """Pass only when the MCP call succeeded and the AllBrain envelope says ``ok``."""
     if getattr(result, "is_error", False):
-        return False, str(getattr(result, "content", result))[:200]
+        return False, mask_before_cut(str(getattr(result, "content", result)), 200)
     payload = _envelope(result)
     if payload.get("ok") is not True:
-        return False, str(payload.get("error") or "tool returned ok=false")[:200]
+        return False, mask_before_cut(str(payload.get("error") or "tool returned ok=false"), 200)
     return True, "ok"
 
 
@@ -65,7 +65,7 @@ async def run_checks(client: Any, *, expect_context_pack: bool = True) -> list[C
         try:
             result = await client.call_tool(name, arguments)
         except Exception as exc:
-            return None, False, str(exc)[:200]
+            return None, False, mask_before_cut(str(exc), 200)
         return result, *envelope_ok(result)
 
     try:
@@ -73,7 +73,7 @@ async def run_checks(client: Any, *, expect_context_pack: bool = True) -> list[C
         results.append(("tools", "list_tools", bool(names), f"{len(names)} tool(s)"))
     except Exception as exc:
         names = set()
-        results.append(("tools", "list_tools", False, str(exc)[:200]))
+        results.append(("tools", "list_tools", False, mask_before_cut(str(exc), 200)))
 
     test_event = {"type": "file_modified", "source": "verify", "payload": {"check": "product_verify", "test": True}}
     saved, saved_ok, detail = await call("save_event", test_event)
@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         asyncio.run(_probe(server, results))
     except Exception as exc:
-        error = str(exc)[:300] or type(exc).__name__
+        error = mask_before_cut(str(exc), 300) or type(exc).__name__
     print("Component Check Result Detail")
     print("-" * 60)
     failed = 0

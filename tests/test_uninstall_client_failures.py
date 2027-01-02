@@ -248,8 +248,10 @@ def test_install_hooks_cleans_temporary_file_when_settings_are_read_only(tmp_pat
     os.chmod(settings, stat.S_IREAD)
     try:
         if os.name == "nt":
-            with pytest.raises(OSError):
+            with pytest.raises(SystemExit) as exc_info:
                 installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
+            assert "Cannot safely write config at" in str(exc_info.value)
+            assert str(settings) in str(exc_info.value)
             assert settings.read_text(encoding="utf-8") == before
         else:
             installer.install_hooks("claude", project, db_path=tmp_path / "hooks.db", force=True)
