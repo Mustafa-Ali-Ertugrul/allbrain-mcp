@@ -143,8 +143,10 @@ def test_a_failed_write_leaves_the_old_config(tmp_path, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(install.os, "replace", crash)
-    with pytest.raises(OSError):
+    with pytest.raises(SystemExit) as exc_info:
         install.write_json(path, {"mcpServers": {}}, False)
+    assert "Cannot safely write config at" in str(exc_info.value)
+    assert "disk full" in str(exc_info.value)
     assert path.read_text(encoding="utf-8") == '{"mcpServers": {"other": {}}}'
     assert os.listdir(tmp_path) == ["mcp.json"]
 
