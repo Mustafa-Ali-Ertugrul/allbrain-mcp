@@ -536,6 +536,9 @@ async def test_collaboration_tools_are_counted_by_the_middleware(
     import allbrain.security.rate_limit as rate_limit
     from allbrain.server import create_mcp_server
 
+    # Freeze the clock so a slow runner cannot let the 1-second burst window slide.
+    monkeypatch.setattr(rate_limit._BURST_LIMITER, "_clock", lambda: 0.0)
+    monkeypatch.setattr(rate_limit._MINUTE_LIMITER, "_clock", lambda: 0.0)
     rate_limit.reset_rate_limits()
     monkeypatch.setattr(rate_limit._BURST_LIMITER, "_max", 1)
     context = make_context(tmp_path)

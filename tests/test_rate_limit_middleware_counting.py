@@ -19,6 +19,9 @@ def _error_code(result) -> str | None:
 
 
 def _set_burst_limit(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    # Freeze the clock so a slow runner cannot let the 1-second burst window slide.
+    monkeypatch.setattr(rate_limit._BURST_LIMITER, "_clock", lambda: 0.0)
+    monkeypatch.setattr(rate_limit._MINUTE_LIMITER, "_clock", lambda: 0.0)
     monkeypatch.setattr(rate_limit._BURST_LIMITER, "_max", limit)
     monkeypatch.setattr(rate_limit._MINUTE_LIMITER, "_max", 1000)
     reset_rate_limits()

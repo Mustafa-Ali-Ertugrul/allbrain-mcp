@@ -213,11 +213,14 @@ class TestRateLimiterConcurrency:
         assert len(allowed) == max_events, f"Expected exactly {max_events} allowed, got {len(allowed)}"
         assert len(denied) == thread_count * attempts_per_thread - max_events
 
-    def test_check_tool_rate_from_two_threads_respects_the_burst_limit(self) -> None:
+    def test_check_tool_rate_from_two_threads_respects_the_burst_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import threading
 
-        from allbrain.security.rate_limit import _BURST_LIMITER
+        from allbrain.security.rate_limit import _BURST_LIMITER, _MINUTE_LIMITER
 
+        # Freeze the clock so a slow runner cannot let the 1-second burst window slide.
+        monkeypatch.setattr(_BURST_LIMITER, "_clock", lambda: 0.0)
+        monkeypatch.setattr(_MINUTE_LIMITER, "_clock", lambda: 0.0)
         reset_rate_limits()
         old_max = _BURST_LIMITER._max
         _BURST_LIMITER._max = 10

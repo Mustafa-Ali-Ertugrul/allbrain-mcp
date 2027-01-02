@@ -336,6 +336,9 @@ def test_middleware_enforce_rate_limit_checks_every_tool(monkeypatch: pytest.Mon
 async def test_async_mcp_middleware_rate_limit_and_audit_quarantine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Freeze the clock so a slow runner cannot let the 1-second burst window slide.
+    monkeypatch.setattr(rate_limit._BURST_LIMITER, "_clock", lambda: 0.0)
+    monkeypatch.setattr(rate_limit._MINUTE_LIMITER, "_clock", lambda: 0.0)
     rate_limit.reset_rate_limits()
     ctx = make_context(tmp_path)
     ctx.central_audit_enabled = True
