@@ -22,6 +22,7 @@ from rich.console import Console
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
+from allbrain.security.redaction import sanitize_payload, sanitize_text
 from allbrain.storage import database
 
 if TYPE_CHECKING:
@@ -157,7 +158,7 @@ def _read_failure(exc: DBAPIError) -> str:
     The Python driver's decoding error has none and quotes the stored text.
     """
     detail = str(exc.orig) if hasattr(exc.orig, "sqlite_errorname") else "stored text is not valid UTF-8"
-    return f"SQLite could not read the database: {detail}"
+    return sanitize_text(f"SQLite could not read the database: {detail}")
 
 
 @contextmanager
@@ -193,19 +194,19 @@ def print_foreign_key_warnings(engine: Engine, console: Console) -> None:
 
 def print_report(console: Console, report: DatabaseReport) -> None:
     """Print why an existing database is not ready and what to do about it."""
-    _print_line(console, f"State:    {report.state}", "red")
-    _print_line(console, f"Revision: {report.revision or 'none'} (head: {report.head})")
+    _print_line(console, f"State:    {sanitize_text(str(report.state))}", "red")
+    _print_line(
+        console, f"Revision: {sanitize_text(str(report.revision or 'none'))} (head: {sanitize_text(report.head)})"
+    )
     for problem in report.problems:
-        _print_line(console, f"Problem:  {problem}")
-    _print_line(console, f"Hint:     {report.hint}")
+        _print_line(console, f"Problem:  {sanitize_text(str(problem))}")
+    _print_line(console, f"Hint:     {sanitize_text(str(report.hint))}")
 
 
 def print_status_report(
     console: Console, report: DatabaseReport, *, project: str, backups: list[Path], json_output: bool
 ) -> None:
     """Print ``status`` for a database that is not ready; counts are omitted because they were not read."""
-    from allbrain.security.redaction import sanitize_payload, sanitize_text
-
     if json_output:
         data = {"project": project, "database": report.db_path, **report.to_dict()}
         data["backups"] = [item.name for item in backups[-5:]]
@@ -256,5 +257,6 @@ def run_doctor(
     recorder = Console(file=buffer, force_terminal=False, width=100_000)
     ok = checks_pass(recorder)
     data = report.to_dict() if report is not None else {}
-    typer.echo(json.dumps({**data, "ok": ok, "checks": buffer.getvalue().splitlines()}, indent=2))
+    payload = sanitize_payload({**data, "ok": ok, "checks": buffer.getvalue().splitlines()})
+    typer.echo(json.dumps(payload, indent=2))
     return ok

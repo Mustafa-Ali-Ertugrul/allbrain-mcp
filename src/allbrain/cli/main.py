@@ -479,7 +479,7 @@ def _require_ready_database(db_path: Path | None, database_url: str | None) -> d
     """Exit with the reason unless a read-only command may open the database as it is."""
     check = diagnostics.check_database(db_path, database_url)
     if check.missing:
-        console.print(f"[red]Database not found: {check.target}[/red]")
+        console.print(f"[red]Database not found: {escape(sanitize_text(str(check.target)))}[/red]")
         raise typer.Exit(code=1)
     if check.refusal is not None:
         diagnostics.print_report(console, check.refusal)
@@ -563,13 +563,13 @@ def repair_history(
     repairer = HistoryRepairer(engine, project_path=project_path, target_path=resolved_db)
     with diagnostics.safe_read(console):
         report = repairer.inspect(sources)
-    console.print_json(data={"mode": "apply" if apply else "dry-run", **report})
+    console.print_json(data=sanitize_payload({"mode": "apply" if apply else "dry-run", **report}))
     if not apply:
         engine.dispose()
         return
     backup = backup_sqlite(resolved_db)
     result = repairer.apply(sources)
-    console.print_json(data={"backup": str(backup), **result})
+    console.print_json(data=sanitize_payload({"backup": str(backup), **result}))
     engine.dispose()
 
 
@@ -632,7 +632,7 @@ def _print_status_summary(
     if backups:
         console.print(f"Backups:  {len(backups)}")
         for item in backups[-3:]:
-            console.print(f"          {item.name}")
+            console.print(f"          {escape(sanitize_text(item.name))}")
     else:
         console.print("Backups:  none")
 
@@ -776,7 +776,7 @@ def processes(
     procs = list_allbrain_processes()
     console.print(f"Found {len(procs)} AllBrain MCP process(es)")
     for proc in procs:
-        console.print(f"  pid={proc['pid']} {str(proc.get('cmdline', ''))[:120]}")
+        console.print(f"  pid={proc['pid']} {escape(sanitize_text(str(proc.get('cmdline', '')))[:120])}")
 
     if not kill or dry_run:
         if dry_run:
@@ -798,7 +798,7 @@ def backup(
 
     resolved_db = _resolve_db(db_path)
     if not resolved_db.exists():
-        console.print(f"[red]Database not found: {resolved_db}[/red]")
+        console.print(f"[red]Database not found: {escape(sanitize_text(str(resolved_db)))}[/red]")
         raise typer.Exit(code=1)
 
     if output and output.exists() and output.samefile(resolved_db):
@@ -810,7 +810,7 @@ def backup(
 
         shutil.copy2(str(dest), str(output))
         dest = output
-    console.print(f"Backup saved: {dest}")
+    console.print(f"Backup saved: {escape(sanitize_text(str(dest)))}")
 
 
 def _doctor_clients(*, project: Path, json_output: bool, db_path: Path | None = None) -> None:
@@ -836,7 +836,7 @@ def _run_integrity_check(engine: Any, project: Path | None, enabled: bool = True
         with engine.connect() as conn:
             result = conn.execute(sqla_text("PRAGMA integrity_check")).scalar()
         if result != "ok":
-            console.print(f"[red]FAIL  Integrity: {result}[/red]")
+            console.print(f"[red]FAIL  Integrity: {escape(sanitize_text(str(result)))}[/red]")
             ok = False
 
     repository = BrainRepository(engine, owns_engine=False)
@@ -881,15 +881,15 @@ def _run_doctor_db_checks(
     health = True
     if db_file is not None and db_file.exists():
         size = db_file.stat().st_size
-        console.print(f"PASS  DB file:  {db_file.name} ({size / 1024:.1f} KB)")
+        console.print(f"PASS  DB file:  {escape(sanitize_text(db_file.name))} ({size / 1024:.1f} KB)")
     else:
-        console.print(f"PASS  Database: {engine.url.render_as_string(hide_password=True)}")
+        console.print(f"PASS  Database: {escape(sanitize_text(engine.url.render_as_string(hide_password=True)))}")
 
     try:
         with engine.connect():
             console.print("PASS  Connection: ok")
     except Exception as exc:
-        console.print(f"[red]FAIL  Connection: {exc}[/red]")
+        console.print(f"[red]FAIL  Connection: {escape(sanitize_text(str(exc)))}[/red]")
         health = False
 
     tables = sa_inspect(engine).get_table_names()
@@ -951,7 +951,7 @@ def doctor(
     resolved_db = _resolve_db(db_path)
     check = diagnostics.check_database(resolved_db, effective_url, verify_chain=verify_integrity)
     if check.missing and not json_output:
-        console.print(f"[red]FAIL  Database not found: {check.target}[/red]")
+        console.print(f"[red]FAIL  Database not found: {escape(sanitize_text(str(check.target)))}[/red]")
         raise typer.Exit(code=1)
 
     def run_checks(out: Console) -> bool:
@@ -997,10 +997,10 @@ def _check_migrations(engine: Any, console: Console = console) -> bool:
             if exc.code == 0:
                 console.print("PASS  Migrations: up to date")
                 return True
-            console.print(f"[red]FAIL  Migrations: {buf.getvalue().strip()}[/red]")
+            console.print(f"[red]FAIL  Migrations: {escape(sanitize_text(buf.getvalue().strip()))}[/red]")
             return False
         except Exception as exc:
-            console.print(f"[yellow]INFO  Migration check: {exc}[/yellow]")
+            console.print(f"[yellow]INFO  Migration check: {escape(sanitize_text(str(exc)))}[/yellow]")
             return True
         finally:
             sys.stderr = old_stderr
@@ -1040,7 +1040,7 @@ def _doctor_inventory(*, project: Path, verify: bool, json_output: bool) -> None
     client = _live_inventory_client(project)
     result = verify_inventory_against_server(client)
     if json_output:
-        console.print_json(data=result)
+        console.print_json(data=sanitize_payload(result))
     else:
         console.print("Inventory verification against live MCP server:")
         console.print(f"  Resources matched: {len(result['resources']['matched'])}")
@@ -1095,12 +1095,12 @@ def restart(
     project_path = find_project_root(project).resolve()
     shared_db = resolve_shared_database(project_path, db_path) if reinstall or verify_after else None
     if shared_db is not None:
-        console.print(f"Shared DB: {sanitize_text(str(shared_db))}")
+        console.print(f"Shared DB: {escape(sanitize_text(str(shared_db)))}")
 
     procs = list_allbrain_processes()
     console.print(f"Found {len(procs)} AllBrain MCP process(es)")
     for proc in procs:
-        console.print(f"  pid={proc['pid']} {proc['cmdline'][:140]}")
+        console.print(f"  pid={proc['pid']} {escape(sanitize_text(str(proc['cmdline']))[:140])}")
 
     if dry_run:
         console.print("[yellow]Dry-run: not killing processes or rewriting configs.[/yellow]")
@@ -1195,21 +1195,21 @@ def _delete_database_files(db_path: Path | None, dry_run: bool) -> None:
                 continue
             label = "database" if path == db else "database sidecar"
             if dry_run:
-                console.print(f"  Would delete {label}: {escape(str(path))}")
+                console.print(f"  Would delete {label}: {escape(sanitize_text(str(path)))}")
             else:
                 path.unlink()
-                console.print(f"  Deleted {label}: {escape(str(path))}")
+                console.print(f"  Deleted {label}: {escape(sanitize_text(str(path)))}")
         data_dir = db.parent
         if data_dir.exists() and not list(data_dir.iterdir()):
             if dry_run:
-                console.print(f"  Would remove empty directory: {data_dir}")
+                console.print(f"  Would remove empty directory: {escape(sanitize_text(str(data_dir)))}")
             else:
                 data_dir.rmdir()
-                console.print(f"  Removed empty directory: {data_dir}")
+                console.print(f"  Removed empty directory: {escape(sanitize_text(str(data_dir)))}")
     except OSError as exc:
         console.print(
-            f"[red]Could not delete database files: {exc}. Close running AllBrain processes "
-            "(allbrain processes --kill) and retry.[/red]"
+            f"[red]Could not delete database files: {escape(sanitize_text(str(exc)))}. "
+            "Close running AllBrain processes (allbrain processes --kill) and retry.[/red]"
         )
         raise typer.Exit(code=1) from exc
 
@@ -1246,13 +1246,14 @@ def _warn_legacy_subfolder_configs(selected: list[str], raw_project: Path, proje
     if not found:
         return
     console.print(
-        f"Note: uninstall targeted the git root ({project_root}) and left existing subfolder config(s) untouched:",
+        "Note: uninstall targeted the git root "
+        f"({sanitize_text(str(project_root))}) and left existing subfolder config(s) untouched:",
         style="yellow",
         markup=False,
         soft_wrap=True,
     )
     for name, path in found:
-        console.print(f"  - {name}: {path}", markup=False, soft_wrap=True)
+        console.print(f"  - {name}: {sanitize_text(str(path))}", markup=False, soft_wrap=True)
     console.print(
         "[yellow]Remove the 'allbrain' entry from those file(s) manually if they are from "
         "an earlier subfolder install.[/yellow]"
@@ -1292,7 +1293,7 @@ def uninstall(
 
     if delete_data and not dry_run:
         resolved_db = _resolve_db(db_path)
-        console.print(f"  Database to delete: {resolved_db}")
+        console.print(f"  Database to delete: {escape(sanitize_text(str(resolved_db)))}")
         if not yes:
             try:
                 confirmed = typer.confirm("Delete this database?", default=False)
@@ -1317,7 +1318,7 @@ def uninstall(
         except (Exception, SystemExit) as exc:
             detail = exc.code if isinstance(exc, SystemExit) and exc.code else exc
             reason = " ".join(str(detail).split()) or type(exc).__name__
-            typer.echo(f"  Failed {name}: {reason}", err=True)
+            typer.echo(f"  Failed {name}: {sanitize_text(reason)}", err=True)
             failed.append(name)
 
     if os.path.normcase(os.path.realpath(raw_project)) != os.path.normcase(os.path.realpath(project_root)):
@@ -1433,7 +1434,7 @@ def import_cmd(
                     try:
                         backup_path = backup_sqlite(target_db_path)
                     except Exception as exc:
-                        console.print(f"[red]Backup failed; import aborted: {exc}[/red]")
+                        console.print(f"[red]Backup failed; import aborted: {escape(sanitize_text(str(exc)))}[/red]")
                         raise typer.Exit(code=1) from exc
         init_db(engine)
         result = import_project_jsonl(engine, input_path, project_path, records=records)

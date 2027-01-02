@@ -27,6 +27,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, DBAPIError, NoSuchModuleError
 
 from allbrain.config import PathTraversalError, allbrain_home, default_db_path
+from allbrain.security.redaction import sanitize_text
 from allbrain.storage.database import LIVE_MIGRATION_ENV_VAR, LiveDatabaseError, UnknownDatabaseRevisionError
 from allbrain.storage.merge_preflight import UnsafeMergeError
 
@@ -175,12 +176,13 @@ def format_startup_error(
         # The URL is never shown: a badly quoted password can end up in any part of it.
         label, command = "the configured database URL", "allbrain doctor --database-url <the same URL>"
     else:
-        label = str(db_file)
-        command = f"allbrain doctor --db-path {_shell_quote(label)}"
-    cause = _cause(exc, _configured_url(database_url))
+        label = sanitize_text(str(db_file))
+        command = f"allbrain doctor --db-path {_shell_quote(str(db_file))}"
+    cause = sanitize_text(_cause(exc, _configured_url(database_url)))
     if len(cause) > _MAX_CAUSE_CHARS:
         cause = cause[:_MAX_CAUSE_CHARS] + "..."
-    return _CONTROL_CHARS.sub(" ", f"AllBrain startup failed ({cause}); db={label}; next: {command}")
+    line = _CONTROL_CHARS.sub(" ", f"AllBrain startup failed ({cause}); db={label}; next: {command}")
+    return sanitize_text(line)
 
 
 def append_startup_log(log_path: Path, line: str, max_bytes: int = _MAX_LOG_BYTES) -> None:

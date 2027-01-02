@@ -11,6 +11,8 @@ import json
 import sys
 from typing import Any
 
+from allbrain.security.redaction import sanitize_text
+
 CheckResult = tuple[str, str, bool, str]
 
 
@@ -122,10 +124,10 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
     for component, name, ok, detail in results:
         failed += 0 if ok else 1
-        print(f"{component:<12} {name:<18} {'PASS' if ok else 'FAIL':<6} {detail}")
+        print(f"{component:<12} {name:<18} {'PASS' if ok else 'FAIL':<6} {sanitize_text(str(detail))}")
     if error is not None:
         stage = "after the checks" if results else "before any check ran"
-        print(f"\nFAIL: probe error {stage} (server did not start or the connection dropped): {error}")
+        print(f"\nFAIL: probe error {stage} (server did not start or the connection dropped): {sanitize_text(error)}")
         return 1
     print(f"\n{'PASS' if failed == 0 else 'FAIL'}: {len(results) - failed}/{len(results)} checks passed")
     return 1 if failed else 0

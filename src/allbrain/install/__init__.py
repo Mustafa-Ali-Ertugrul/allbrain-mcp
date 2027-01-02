@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from allbrain.config import find_project_root
+from allbrain.security.redaction import sanitize_text
 
 CLIENTS = (
     "codex",
@@ -42,6 +43,10 @@ CLIENTS = (
 _PROJECT_LOCAL_CLIENTS = frozenset({"codex", "claude", "opencode", "gemini", "vscode", "cursor", "kiro"})
 MCP_JSON_BACKUP_SUFFIX = ".bak"
 MCP_JSON_HASH_REL = Path(".allbrain") / "mcp.json.sha256"
+
+
+def _shown(value: object) -> str:
+    return sanitize_text(str(value))
 
 
 def package_repo_root() -> Path:
@@ -99,9 +104,9 @@ def load_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, OSError, UnicodeError) as exc:
-        raise SystemExit(f"Cannot safely merge invalid JSON at {path}: {exc}") from exc
+        raise SystemExit(_shown(f"Cannot safely merge invalid JSON at {path}: {exc}")) from exc
     if not isinstance(value, dict):
-        raise SystemExit(f"Expected a JSON object at {path}")
+        raise SystemExit(_shown(f"Expected a JSON object at {path}"))
     return value
 
 
@@ -149,10 +154,10 @@ def backup_config_file(path: Path, dry_run: bool) -> Path | None:
         return None
     backup = path.with_name(path.name + MCP_JSON_BACKUP_SUFFIX)
     if dry_run:
-        print(f"  Would backup {path} -> {backup}")
+        print(_shown(f"  Would backup {path} -> {backup}"))
     else:
         shutil.copy2(path, _drop_link(backup))
-        print(f"  Backed up {path} -> {backup}")
+        print(_shown(f"  Backed up {path} -> {backup}"))
     return backup
 
 
@@ -162,12 +167,12 @@ def confirm_config_update(path: Path, *, force: bool) -> bool:
         return True
     if not sys.stdin.isatty():
         print(
-            f"  Existing config at {path} will be merged (non-interactive; use --force to silence).",
+            _shown(f"  Existing config at {path} will be merged (non-interactive; use --force to silence)."),
             file=sys.stderr,
         )
         return True
     try:
-        answer = input(f"  Existing config will be updated; continue? [{path}] [Y/n]: ").strip().lower()
+        answer = input(_shown(f"  Existing config will be updated; continue? [{path}] [Y/n]: ")).strip().lower()
     except EOFError:
         return True
     return answer in ("", "y", "yes")
@@ -177,7 +182,7 @@ def write_mcp_json_hash(project: Path, config: dict[str, Any], dry_run: bool) ->
     """Persist sha256 of the merged ``.mcp.json`` under ``.allbrain/mcp.json.sha256``."""
     hash_path = project / MCP_JSON_HASH_REL
     digest = config_sha256(config)
-    print(f"  {'Would write' if dry_run else 'Wrote'} integrity hash {hash_path}")
+    print(_shown(f"  {'Would write' if dry_run else 'Wrote'} integrity hash {hash_path}"))
     if not dry_run:
         hash_path.parent.mkdir(parents=True, exist_ok=True)
         _drop_link(hash_path).write_text(digest + "\n", encoding="utf-8")
@@ -225,7 +230,7 @@ def write_json(path: Path, value: dict[str, Any], dry_run: bool) -> None:
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_config_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
-    print(f"  {'Would update' if dry_run else 'Updated'} {path}")
+    print(_shown(f"  {'Would update' if dry_run else 'Updated'} {path}"))
 
 
 def merge_server(
@@ -247,9 +252,9 @@ def merge_server(
     config = load_json(path)
     servers = config.setdefault(container, {})
     if not isinstance(servers, dict):
-        raise SystemExit(f"Expected '{container}' to be an object in {path}")
+        raise SystemExit(_shown(f"Expected '{container}' to be an object in {path}"))
     if existed and not confirm_config_update(path, force=force):
-        print(f"  Skipped {path}")
+        print(_shown(f"  Skipped {path}"))
         return
 
     if existed:
@@ -398,7 +403,7 @@ def _validate_codex_update(original_data: dict[str, Any], updated_data: dict[str
             if not servers:
                 document.pop("mcp_servers")
     if original_data != updated_data:
-        raise SystemExit(f"Cannot safely update TOML at {path}: unrelated configuration would change")
+        raise SystemExit(_shown(f"Cannot safely update TOML at {path}: unrelated configuration would change"))
 
 
 def install_codex(
@@ -419,7 +424,7 @@ def install_codex(
             old = path.read_text(encoding="utf-8-sig")
             original_data = tomllib.loads(old)
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
-            raise SystemExit(f"Cannot safely update invalid TOML at {path}: {exc}") from exc
+            raise SystemExit(_shown(f"Cannot safely update invalid TOML at {path}: {exc}")) from exc
     else:
         old = ""
         original_data = {}
@@ -449,11 +454,11 @@ def install_codex(
     try:
         updated_data = tomllib.loads(updated)
     except tomllib.TOMLDecodeError as exc:
-        raise SystemExit(f"Cannot safely update TOML at {path}: {exc}") from exc
+        raise SystemExit(_shown(f"Cannot safely update TOML at {path}: {exc}")) from exc
     _validate_codex_update(original_data, updated_data, path)
 
     if existed and not confirm_config_update(path, force=force):
-        print(f"  Skipped {path}")
+        print(_shown(f"  Skipped {path}"))
         return
     if existed:
         backup_config_file(path, dry_run)
@@ -461,7 +466,7 @@ def install_codex(
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_config_text(path, updated)
-    print(f"  {'Would update' if dry_run else 'Updated'} {path}")
+    print(_shown(f"  {'Would update' if dry_run else 'Updated'} {path}"))
 
 
 def client_agent(name: str) -> str:
@@ -509,23 +514,23 @@ def _read_toml_location_profile(path: Path) -> tuple[bool, str | None]:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
-        raise SystemExit(f"Cannot safely read existing config at {path}: {exc}") from exc
+        raise SystemExit(_shown(f"Cannot safely read existing config at {path}: {exc}")) from exc
     servers = data.get("mcp_servers")
     if servers is None:
         return False, None
     if not isinstance(servers, dict):
-        raise SystemExit(f"Expected 'mcp_servers' to be a table in {path}")
+        raise SystemExit(_shown(f"Expected 'mcp_servers' to be a table in {path}"))
     if "allbrain" not in servers:
         return False, None
     entry = servers["allbrain"]
     if not isinstance(entry, dict):
-        raise SystemExit(f"Expected 'mcp_servers.allbrain' to be a table in {path}")
+        raise SystemExit(_shown(f"Expected 'mcp_servers.allbrain' to be a table in {path}"))
     raw_args = entry.get("args", [])
     if not isinstance(raw_args, list):
-        raise SystemExit(f"Expected 'mcp_servers.allbrain.args' to be a list in {path}")
+        raise SystemExit(_shown(f"Expected 'mcp_servers.allbrain.args' to be a list in {path}"))
     profile = _extract_from_args(raw_args).get("tool_profile")
     if profile == "":
-        raise SystemExit(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly")
+        raise SystemExit(_shown(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly"))
     return True, profile
 
 
@@ -536,22 +541,22 @@ def _read_json_location_profile(path: Path, container: str) -> tuple[bool, str |
     if container not in config:
         return False, None
     if not isinstance(config[container], dict):
-        raise SystemExit(f"Expected '{container}' to be an object in {path}")
+        raise SystemExit(_shown(f"Expected '{container}' to be an object in {path}"))
     table = next((table for table in server_tables(config, container) if "allbrain" in table), None)
     if table is None:
         return False, None
     entry = table["allbrain"]
     if not isinstance(entry, dict):
-        raise SystemExit(f"Expected '{container}.allbrain' to be an object in {path}")
+        raise SystemExit(_shown(f"Expected '{container}.allbrain' to be an object in {path}"))
     raw_args = entry.get("args")
     if raw_args is not None and not isinstance(raw_args, list):
-        raise SystemExit(f"Expected '{container}.allbrain.args' to be a list in {path}")
+        raise SystemExit(_shown(f"Expected '{container}.allbrain.args' to be a list in {path}"))
     raw_command = entry.get("command")
     if raw_command is not None and not isinstance(raw_command, (str, list)):
-        raise SystemExit(f"Expected '{container}.allbrain.command' to be a string or list in {path}")
+        raise SystemExit(_shown(f"Expected '{container}.allbrain.command' to be a string or list in {path}"))
     profile = _parse_json_allbrain(entry).get("tool_profile")
     if profile == "":
-        raise SystemExit(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly")
+        raise SystemExit(_shown(f"Empty --tool-profile value in {path}; fix it or pass --tool-profile explicitly"))
     return True, profile
 
 
@@ -564,7 +569,7 @@ def _existing_client_profile(name: str, project: Path) -> tuple[bool, str | None
         try:
             exists = path.exists()
         except OSError as exc:
-            raise SystemExit(f"Cannot safely read existing config at {path}: {exc}") from exc
+            raise SystemExit(_shown(f"Cannot safely read existing config at {path}: {exc}")) from exc
         if not exists:
             continue
         try:
@@ -575,7 +580,7 @@ def _existing_client_profile(name: str, project: Path) -> tuple[bool, str | None
         except SystemExit as exc:
             if index > 0:
                 raise SystemExit(
-                    f"{exc} (fix it or pass --tool-profile explicitly to avoid changing your profile)"
+                    _shown(f"{exc} (fix it or pass --tool-profile explicitly to avoid changing your profile)")
                 ) from exc
             raise
         if configured:
@@ -623,10 +628,10 @@ def install_client(
 ) -> None:
     resolved_profile, preserved_legacy, inherited_from = _resolve_client_tool_profile(name, project, tool_profile)
     if preserved_legacy:
-        origin = f" from {inherited_from}" if inherited_from is not None else ""
+        origin = f" from {_shown(inherited_from)}" if inherited_from is not None else ""
         print(f"  Preserving existing profile (full){origin}; pass --tool-profile coding to switch.")
     elif inherited_from is not None:
-        print(f"  Preserving existing profile ({resolved_profile}) from {inherited_from}.")
+        print(_shown(f"  Preserving existing profile ({resolved_profile}) from {inherited_from}."))
     if dry_run:
         label = resolved_profile if resolved_profile is not None else "full (existing default)"
         print(f"  Tool profile: {label}")
@@ -734,20 +739,20 @@ def _install_claude_hooks(
     path = project_dir / ".claude" / "settings.json"
     existed = path.exists()
     if existed and not confirm_config_update(path, force=force):
-        print(f"  Skipped {path}")
+        print(_shown(f"  Skipped {path}"))
         return {"client": "claude", "path": str(path), "installed": False, "skipped": True}
 
     backup = backup_config_file(path, dry_run) if existed else None
     config = load_json(path)
     hooks_section = config.setdefault("hooks", {})
     if not isinstance(hooks_section, dict):
-        raise SystemExit(f"Expected 'hooks' to be an object in {path}")
+        raise SystemExit(_shown(f"Expected 'hooks' to be an object in {path}"))
 
     desired = _build_claude_hooks(db_path)
     for event_name, hook_entry in desired.items():
         existing = hooks_section.get(event_name, [])
         if not isinstance(existing, list):
-            raise SystemExit(f"Expected 'hooks.{event_name}' to be a list in {path}")
+            raise SystemExit(_shown(f"Expected 'hooks.{event_name}' to be a list in {path}"))
         hooks_section[event_name] = [*_without_allbrain_hooks(existing), hook_entry]
 
     write_json(path, config, dry_run)
@@ -843,12 +848,12 @@ def _is_allbrain_template(path: Path) -> bool:
 def _uninstall_claude_hooks(project_dir: Path, *, dry_run: bool) -> bool:
     path = project_dir / ".claude" / "settings.json"
     if not path.exists():
-        print(f"  Skipped claude hooks: settings not found ({path})")
+        print(_shown(f"  Skipped claude hooks: settings not found ({path})"))
         return False
     config = load_json(path)
     hooks_section = config.get("hooks")
     if not isinstance(hooks_section, dict):
-        print(f"  Skipped claude hooks: no AllBrain hooks ({path})")
+        print(_shown(f"  Skipped claude hooks: no AllBrain hooks ({path})"))
         return False
     updated: dict[str, Any] = {}
     removed_events: list[str] = []
@@ -862,7 +867,7 @@ def _uninstall_claude_hooks(project_dir: Path, *, dry_run: bool) -> bool:
                 entries = cleaned
         updated[event_name] = entries
     if not removed_events:
-        print(f"  Skipped claude hooks: no AllBrain hooks ({path})")
+        print(_shown(f"  Skipped claude hooks: no AllBrain hooks ({path})"))
         return False
     backup_config_file(path, dry_run)
     if updated:
@@ -870,22 +875,24 @@ def _uninstall_claude_hooks(project_dir: Path, *, dry_run: bool) -> bool:
     else:
         config.pop("hooks", None)
     write_json(path, config, dry_run)
-    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hooks ({', '.join(removed_events)}) from {path}")
+    print(
+        _shown(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hooks ({', '.join(removed_events)}) from {path}")
+    )
     return True
 
 
 def _uninstall_template_hooks(client: str, project_dir: Path, *, dry_run: bool) -> bool:
     path = project_dir / ".allbrain" / "hooks" / f"{client}-hooks.json"
     if not path.exists():
-        print(f"  Skipped {client} hooks: template not found ({path})")
+        print(_shown(f"  Skipped {client} hooks: template not found ({path})"))
         return False
     if not _is_allbrain_template(path):
-        print(f"  Kept {path}: not an AllBrain hook template")
+        print(_shown(f"  Kept {path}: not an AllBrain hook template"))
         return False
     backup_config_file(path, dry_run)
     if not dry_run:
         path.unlink()
-    print(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hook template {path}")
+    print(_shown(f"  {'Would remove' if dry_run else 'Removed'} AllBrain hook template {path}"))
     return True
 
 
@@ -943,9 +950,9 @@ def _warn_split_databases(project: Path, database: Path, installing: list[str]) 
         return
     others = [group for group in groups if group["key"] != target]
     for group in others:
-        print(f"  Warning: {', '.join(group['clients'])} already use a different database: {group['path']}")
+        print(_shown(f"  Warning: {', '.join(group['clients'])} already use a different database: {group['path']}"))
     if others:
-        print(f"  This install uses {database}; pass --db-path with one file to share memory across clients.")
+        print(_shown(f"  This install uses {database}; pass --db-path with one file to share memory across clients."))
 
 
 def resolve_shared_database(project: Path, db_path: Path | None) -> Path:
@@ -959,7 +966,7 @@ def resolve_shared_database(project: Path, db_path: Path | None) -> Path:
     groups = database_usage(project)
     if len(groups) > 1:
         listing = "; ".join(f"{group['path']} ({', '.join(group['clients'])})" for group in groups)
-        raise SystemExit(f"Clients use different databases: {listing}. Pass --db-path to choose one.")
+        raise SystemExit(_shown(f"Clients use different databases: {listing}. Pass --db-path to choose one."))
     return Path(groups[0]["path"]) if groups else db_for("", False)
 
 
@@ -1026,8 +1033,10 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("uv was not found on PATH: https://docs.astral.sh/uv/")
     shared_db = _resolve_main_db(args, project, repo)
     print(
-        f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n"
-        f"  Shared DB: {shared_db or False}\n  Portable: {portable}"
+        _shown(
+            f"AllBrain MCP installer\n  Server:  {repo}\n  Project: {project}\n"
+            f"  Shared DB: {shared_db or False}\n  Portable: {portable}"
+        )
     )
     if shared_db is not None:
         _warn_split_databases(project, shared_db, selected)
@@ -1060,7 +1069,7 @@ def _strip_codex_allbrain(text: str) -> str:
     try:
         tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        raise SystemExit(f"Cannot safely update invalid TOML: {exc}") from exc
+        raise SystemExit(_shown(f"Cannot safely update invalid TOML: {exc}")) from exc
     cleaned = _drop_codex_allbrain_tables(text).rstrip()
     if cleaned and not cleaned.endswith("\n"):
         cleaned += "\n"
@@ -1068,39 +1077,39 @@ def _strip_codex_allbrain(text: str) -> str:
         try:
             tomllib.loads(cleaned)
         except tomllib.TOMLDecodeError as exc:
-            raise SystemExit(f"Cannot safely update TOML: {exc}") from exc
+            raise SystemExit(_shown(f"Cannot safely update TOML: {exc}")) from exc
     return cleaned
 
 
 def uninstall_codex(project: Path, dry_run: bool, *, force: bool = True) -> bool:
     path = project / ".codex" / "config.toml"
     if not path.exists():
-        print(f"  Skipped codex: config not found ({path})")
+        print(_shown(f"  Skipped codex: config not found ({path})"))
         return False
     old = path.read_text(encoding="utf-8-sig")
     try:
         cleaned = _strip_codex_allbrain(old)
     except SystemExit as exc:
-        raise SystemExit(f"Cannot safely update TOML at {path}: {exc.code}") from exc
+        raise SystemExit(_shown(f"Cannot safely update TOML at {path}: {exc.code}")) from exc
     if cleaned.strip() == old.strip():
-        print(f"  Skipped codex: no allbrain entry ({path})")
+        print(_shown(f"  Skipped codex: no allbrain entry ({path})"))
         return False
     backup_config_file(path, dry_run)
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_config_text(path, cleaned)
-    print(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}")
+    print(_shown(f"  {'Would remove' if dry_run else 'Removed'} allbrain from {path}"))
     return True
 
 
 def remove_server(path: Path, container: str, dry_run: bool, *, force: bool = True) -> bool:
     if not path.exists():
-        print(f"  Skipped: config not found ({path})")
+        print(_shown(f"  Skipped: config not found ({path})"))
         return False
     config = load_json(path)
     tables = server_tables(config, container)
     if not any("allbrain" in table for table in tables):
-        print(f"  Skipped: no allbrain entry ({path})")
+        print(_shown(f"  Skipped: no allbrain entry ({path})"))
         return False
     backup_config_file(path, dry_run)
     for table in tables:
@@ -1147,7 +1156,7 @@ def _uninstall_local_client(name: str, project: Path, dry_run: bool, *, force: b
         return None
     removed = _uninstall_part(hooks_path, lambda: uninstall_hooks(name, project, dry_run=dry_run), failures) or removed
     if failures:
-        raise SystemExit("; ".join(failures))
+        raise SystemExit(_shown("; ".join(failures)))
     return bool(removed)
 
 
